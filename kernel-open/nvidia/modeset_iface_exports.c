@@ -71,6 +71,7 @@ extern int nv_rs_modeset_acquire_rm_sysmem_pages(u32 h_client, u32 h_memory,
                                                  struct page ***out_pages,
                                                  u32 *out_page_count,
                                                  u64 *out_size,
+                                                 u32 *out_cache,
                                                  u64 *out_pin_token);
 extern int nv_rs_modeset_read_semsurf(u32 h_client, u32 h_semsurf,
                                       u64 index, u64 *out_value);

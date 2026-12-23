@@ -8582,14 +8582,17 @@ EXPORT_SYMBOL(nv_rs_rmapi_register_kms_pages);
  *
  * Caller holds `nv_rs_rmapi_lock` (strict lock order: nv_rs_rm_api_lock -> nv_rs_rmapi_lock ->
  * nv_rs_rmapi_alloc_lock). On success, caller owns `*out_pages` (put_page on each page + kvfree)
- * and must subsequently release `*out_pin_token` with `nv_rs_rmapi_os_release_kms_pages()`. */
+ * and must subsequently release `*out_pin_token` with `nv_rs_rmapi_os_release_kms_pages()`.
+ * `*out_cache` is the pages' cache type (nv_rs_rmapi_user_cache); every CPU mapping has to use it. */
 int nv_rs_rmapi_os_acquire_kms_pages(u64 token, u64 expected_bytes,
                                      struct page ***out_pages,
                                      u32 *out_page_count,
+                                     u32 *out_cache,
                                      u64 *out_pin_token);
 int nv_rs_rmapi_os_acquire_kms_pages(u64 token, u64 expected_bytes,
                                      struct page ***out_pages,
                                      u32 *out_page_count,
+                                     u32 *out_cache,
                                      u64 *out_pin_token)
 {
     struct nv_rs_rmapi_alloc *alloc;
@@ -8598,11 +8601,12 @@ int nv_rs_rmapi_os_acquire_kms_pages(u64 token, u64 expected_bytes,
     u32 pin_rc;
     int ret = 0;
 
-    if (!out_pages || !out_page_count || !out_pin_token ||
+    if (!out_pages || !out_page_count || !out_cache || !out_pin_token ||
         expected_bytes == 0 || (expected_bytes & (PAGE_SIZE - 1)))
         return -EINVAL;
     *out_pages = NULL;
     *out_page_count = 0;
+    *out_cache = 0;
     *out_pin_token = 0;
 
     if ((expected_bytes >> PAGE_SHIFT) > (u64)UINT_MAX)
@@ -8615,7 +8619,7 @@ int nv_rs_rmapi_os_acquire_kms_pages(u64 token, u64 expected_bytes,
         ret = -ENOENT;
         goto out_unlock;
     }
-    if (alloc->external_dma || alloc->coherent_cpu || alloc->kernel_uc || !alloc->writable) {
+    if (alloc->external_dma || alloc->coherent_cpu || !alloc->writable) {
         ret = -EOPNOTSUPP;
         goto out_unlock;
     }
@@ -8656,6 +8660,7 @@ int nv_rs_rmapi_os_acquire_kms_pages(u64 token, u64 expected_bytes,
     }
     *out_pages = pages;
     *out_page_count = nr_pages;
+    *out_cache = nv_rs_rmapi_user_cache(alloc);
     *out_pin_token = token;
 out_unlock:
     mutex_unlock(&nv_rs_rmapi_alloc_lock);

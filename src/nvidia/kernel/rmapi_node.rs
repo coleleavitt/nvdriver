@@ -545,6 +545,7 @@ unsafe extern "C" {
         expected_bytes: u64,
         out_pages: *mut *mut core::ffi::c_void,
         out_page_count: *mut u32,
+        out_cache: *mut u32,
         out_pin_token: *mut u64,
     ) -> i32;
     #[cfg(not(nv_rs_edu_guest))]
@@ -8883,12 +8884,14 @@ pub(crate) unsafe fn acquire_modeset_rm_sysmem_pages(
     out_pages: *mut *mut core::ffi::c_void,
     out_page_count: *mut u32,
     out_size: *mut u64,
+    out_cache: *mut u32,
     out_pin_token: *mut u64,
 ) -> i32 {
     unsafe {
         if out_pages.is_null()
             || out_page_count.is_null()
             || out_size.is_null()
+            || out_cache.is_null()
             || out_pin_token.is_null()
         {
             return -22; // -EINVAL
@@ -8896,6 +8899,7 @@ pub(crate) unsafe fn acquire_modeset_rm_sysmem_pages(
         *out_pages = ptr::null_mut();
         *out_page_count = 0;
         *out_size = 0;
+        *out_cache = 0;
         *out_pin_token = 0;
         if h_client == 0 || h_memory == 0 {
             return -22; // -EINVAL
@@ -8927,6 +8931,7 @@ pub(crate) unsafe fn acquire_modeset_rm_sysmem_pages(
             bytes,
             out_pages,
             out_page_count,
+            out_cache,
             out_pin_token,
         );
         if rc == 0 {

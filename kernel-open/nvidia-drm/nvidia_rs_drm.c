@@ -826,6 +826,37 @@ static void nv_rs_gem_free_object(struct drm_gem_object *obj)
 	drm_dev_put(dev);
 }
 
+/* The protection a CPU mapping of the memory's system pages needs, so that all their mappings have one cache type. */
+static pgprot_t nv_rs_kms_pages_prot(const struct nv_rs_kms_memory *mem, pgprot_t prot)
+{
+	switch (mem->cpu_cache) {
+	case 2:
+		return pgprot_writecombine(prot);
+	case 1:
+		return pgprot_noncached(prot);
+	default:
+		return prot;
+	}
+}
+
+/* Runs when another device attaches to the exported DMA-BUF. Memory without system pages is refused here, where the
+ * importer's import fails: refused later, in nv_rs_gem_get_sg_table(), it fails the GPU work of a compositor that had
+ * accepted the buffer. An import by this device does not attach and is not affected (stock divergence SD-95). */
+static int nv_rs_gem_pin(struct drm_gem_object *obj)
+{
+	struct nv_rs_gem_object *nv_gem = to_nv_gem(obj);
+	int idx, ret = -ENODEV;
+
+	if (nv_gem->kind == NV_RS_GEM_USERMEMORY)
+		return nv_gem->user_pages ? 0 : -EINVAL;
+	if (nv_gem->kind != NV_RS_GEM_NVKMS)
+		return -EINVAL;
+	if (nv_rs_kms_enter(nv_gem->nv_dev, &idx) && nv_gem->kms_mem)
+		ret = nv_gem->kms_mem->pages ? 0 : -EOPNOTSUPP;
+	nv_rs_kms_exit(idx);
+	return ret;
+}
+
 static struct sg_table *nv_rs_gem_get_sg_table(struct drm_gem_object *obj)
 {
 	struct nv_rs_gem_object *nv_gem = to_nv_gem(obj);
@@ -889,7 +920,7 @@ static int nv_rs_gem_vmap_locked(struct nv_rs_gem_object *nv_gem, struct iosys_m
 			if (!mem->kmap_addr) {
 				vaddr = vmap(mem->pages,
 					     mem->page_count,
-					     VM_MAP, PAGE_KERNEL);
+					     VM_MAP, nv_rs_kms_pages_prot(mem, PAGE_KERNEL));
 				if (!vaddr)
 					return -ENOMEM;
 				mem->kmap_addr = vaddr;
@@ -1025,6 +1056,7 @@ static int nv_rs_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma
 
 	if (nv_gem->kind == NV_RS_GEM_NVKMS) {
 		struct nv_rs_kms_memory *mem;
+		pgprot_t prot = vma->vm_page_prot;
 		bool bar1 = false;
 		int idx, ret = 0;
 
@@ -1069,22 +1101,24 @@ static int nv_rs_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma
 			bar1 = true;
 		} else if (!mem->pages) {
 			ret = -EINVAL;
+		} else {
+			prot = nv_rs_kms_pages_prot(mem, vm_get_page_prot(vma->vm_flags));
 		}
 nvkms_out:
 		nv_rs_kms_exit(idx);
 		if (ret || bar1)
 			return ret;
 		/* System pages are inserted by PFN from the fault itself (nv_rs_gem_vm_fault), on a VM_IO | VM_PFNMAP
-		 * VMA as stock's drm_gem_mmap_obj() sets up. The protection stays cacheable, as the kernel's vmap of the
-		 * same pages (nv_rs_gem_vmap_locked, PAGE_KERNEL): a write-combined user alias of cacheable pages is not
-		 * coherent with it where the architecture honours the attribute (arm64). */
+		 * VMA as stock's drm_gem_mmap_obj() sets up. The protection is that of the kernel's vmap of the same
+		 * pages (nv_rs_gem_vmap_locked): a write-combined user alias of cacheable pages is not coherent with it
+		 * where the architecture honours the attribute (arm64). */
 		vma->vm_ops = &nv_rs_gem_vm_ops;
 #if defined(NV_RS_HAVE_VM_FLAGS_SET)
 		vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
 #else
 		vma->vm_flags |= VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP;
 #endif
-		vma->vm_page_prot = vm_get_page_prot(vma->vm_flags);
+		vma->vm_page_prot = prot;
 		return 0;
 	} else if (!nv_gem->user_pages) {
 		return -EINVAL;
@@ -1218,6 +1252,7 @@ static const struct drm_gem_object_funcs nv_rs_gem_object_funcs = {
 	.open         = nv_rs_gem_open_object,
 	.close        = nv_rs_gem_close_object,
 	.export       = drm_gem_prime_export,
+	.pin          = nv_rs_gem_pin,
 	.get_sg_table = nv_rs_gem_get_sg_table,
 #ifdef NV_RS_HAVE_DRM_IOSYS_MAP
 	.vmap         = nv_rs_gem_vmap,
@@ -2837,7 +2872,7 @@ static int nv_rs_ioctl_prime_fence_ctx_create(struct drm_device *dev, void *data
 	} else if (mem->pages) {
 		if (!mem->kmap_addr) {
 			void *vaddr = vmap(mem->pages, mem->page_count,
-					   VM_MAP, PAGE_KERNEL);
+					   VM_MAP, nv_rs_kms_pages_prot(mem, PAGE_KERNEL));
 
 			if (!vaddr) {
 				kfree(nv_gem);

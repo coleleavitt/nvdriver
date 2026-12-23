@@ -710,6 +710,16 @@ a new entry starts at SD-26.
   `nv_rs_ioctl_syncobj_get_syncfd`).
 - **Status:** open.
 
+### SD-95: another device's DMA-BUF attach fails for memory without system pages
+- **Stock:** 580.178.04 `nvidia-drm-gem.c` sets no `.pin` in its GEM object functions, so another device's attach
+  succeeds and `nv_drm_gem_prime_get_sg_table` fails when the importer maps the buffer.
+- **nvdriver:** `nv_rs_gem_pin` refuses the attach. An import by the same device does not attach and still works.
+- **Why:** i915 imports without mapping, so the failure otherwise comes from the importer's later GPU work.
+- **Stock's likely reason:** none known.
+- **Suspect it when:** another driver cannot import a video memory DMA-BUF that it never maps.
+- **Code:** `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_gem_pin`).
+- **Status:** open.
+
 ### SD-89: a head is detached with two updates, the window first
 - **Stock:** `nvEvoDetachConnector` (580.178.04 `nvkms-evo.c:302-347`) turns the layers of the head off (`BlankHeadEvo`,
   `:255-300`) and detaches the head in one update. `nvEvoUpdateC3` (`nvkms-evo3.c:3121`) interlocks the channels with
