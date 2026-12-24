@@ -765,6 +765,10 @@ static bool nvlink = true;
 module_param(nvlink, bool, 0444);
 MODULE_PARM_DESC(nvlink, "Automatically bring up GV100 NVLink 2.0 (MINION + AN0 discovery + ACTIVE + HSHUB) on all NVLink GPUs (default: 1)");
 bool nv_rs_nvlink_enabled(void) { return nvlink; }
+static bool gsp_sleep_selftest;
+module_param(gsp_sleep_selftest, bool, 0444);
+MODULE_PARM_DESC(gsp_sleep_selftest, "Development only: after each boot GSP-RM saves itself as for a sleep and boots again from there (GB20x, 580; default: 0)");
+bool nv_rs_gsp_sleep_selftest(void) { return gsp_sleep_selftest; }
 static bool unlock_ada_tensor;
 module_param(unlock_ada_tensor, bool, 0444);
 MODULE_PARM_DESC(unlock_ada_tensor, "Opt-in Turing/Ampere/Ada pre-GSP SM speed-select FP32-accumulate Tensor Core unlock (alias: unlock_tensor_fp32_acc; default: 0)");

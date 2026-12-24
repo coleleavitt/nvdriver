@@ -89,6 +89,7 @@ unsafe extern "C" {
     fn nv_rs_acpi_invalidate_gpu(gpu_id: u32);
     /// Retires the UVM page tables in the GPU's kernel-side video memory (uvm_node.c); before `mem.fini`.
     fn nv_rs_uvm_vid_area_ending(gpu_id: u32);
+    fn nv_rs_gsp_sleep_selftest() -> bool;
     /// `uvm_node.c`: waits for an HMM invalidation still using the GPU's record, after it left its slot.
     fn nv_rs_uvm_gpu_unpublished(gpu_id: u32);
     /// `uvm_node.c`: the GPU's DMA is confirmed stopped; the HMM pages held for its lost page trees go.
@@ -4088,6 +4089,12 @@ impl Ga10xGpu {
         let mut s =
             fw::parse_static_info_for_zero_fb(&b[..fw::static_info::BYTES], zero_fb_allowed)
                 .map_err(|_| EIO)?;
+        if !self.gsp.is_null() {
+            use fw::static_info::{FRTS_OFFSET, NON_WPR_HEAP_OFFSET};
+            let offsets = [NON_WPR_HEAP_OFFSET, FRTS_OFFSET].map(|at| fw::rd64(b, at).unwrap_or(0));
+            // SAFETY: the GSP state lives as long as `self`, and no reference to it is held here.
+            unsafe { (*self.gsp).wpr_offsets = offsets };
+        }
         if !self.is_gb20x() {
             s.pma = Default::default();
         }
@@ -4441,9 +4448,86 @@ impl Ga10xGpu {
             hi | u64::from(hubs & 0xff) << 48 | u64::from(gen4) << 63,
         );
     }
+    /// GSP-RM saves itself and boots from the save area, before the kernel side has any object in it.
+    #[inline(never)]
+    fn sleep_selftest(&mut self, info: &fw::StaticInfo) -> Result<(), i32> {
+        use nv_rs_core::gpu::gsp_sleep;
+        const MEMORY: u32 = 0xcaf0_0510;
+        // registered before the save and freed after it: GSP-RM knows it only if it restored its objects
+        const KEPT: u32 = MEMORY + 1;
+        // NV0080_CTRL_CMD_FB_GET_COMPBIT_STORE_INFO, `Size` first; stock saves the store when GCOFF is supported
+        let mut store = [0u8; 80];
+        let comptags = if info.gcx.gcoff_rtd3 {
+            self.rm_control(info.client, info.device, 0x0080_1306, &mut store)
+        } else {
+            Ok(0)
+        };
+        let comptag_bytes = fw::rd64(&store, 0).unwrap_or(0);
+        let code = |r: Result<u32, i32>| r.map_or_else(|e| e as u64, u64::from);
+        ga10x_gsp::note(
+            self.pci,
+            b"sleep self-test: GCOFF supported, compression store (status or errno, bytes)\0",
+            u64::from(info.gcx.gcoff_rtd3),
+            code(comptags),
+            comptag_bytes,
+            0,
+        );
+        if comptags != Ok(0) || comptag_bytes >= 1 << 30 {
+            return Ok(());
+        }
+        // SAFETY: `boot_rm` runs with a live GSP; no other reference to it is held across these calls.
+        let gsp = unsafe { &mut *self.gsp };
+        if let Err(e) = gsp.sleep_prepare(info, comptag_bytes) {
+            ga10x_gsp::error(self.pci, b"sleep self-test: no save area, skipped (errno)\0", e as u64, 0, 0, 0);
+            return Ok(());
+        }
+        let registered = gsp.sleep_register_heap(info.client, info.subdevice, MEMORY);
+        let kept = gsp.sleep_register_heap(info.client, info.subdevice, KEPT);
+        let meta = gsp.sleep_meta();
+        let mut params = gsp_sleep::fbsr_init_params(info.client, MEMORY, false, meta);
+        let init = match registered {
+            Ok(0) => self.rm_control(info.client, info.subdevice, gsp_sleep::CMD_FBSR_INIT, &mut params),
+            other => other,
+        };
+        // GSP-RM holds its own reference from here (`_fbsrInitGsp` frees the object too)
+        let released = self.rm_free(info.client, info.subdevice, MEMORY);
+        ga10x_gsp::note(
+            self.pci,
+            b"sleep self-test: register memory, second object, FBSR_INIT, free (status or errno)\0",
+            code(registered),
+            code(kept),
+            code(init),
+            code(released),
+        );
+        if (kept, init) != (Ok(0), Ok(0)) {
+            return Ok(());
+        }
+        // SAFETY: as above
+        let gsp = unsafe { &mut *self.gsp };
+        gsp.sleep_unload()?;
+        gsp.sleep_resume()?;
+        let after = self.static_info()?;
+        let same = (after.client, after.device, after.subdevice, after.heap_base, after.heap_limit)
+            == (info.client, info.device, info.subdevice, info.heap_base, info.heap_limit);
+        let freed = self.rm_free(info.client, info.subdevice, KEPT);
+        ga10x_gsp::note(
+            self.pci,
+            b"sleep self-test: PASSED if 1, 0 (same static info, free of the object made before it)\0",
+            u64::from(same),
+            code(freed),
+            0,
+            0,
+        );
+        if same { Ok(()) } else { Err(EIO) }
+    }
+
     #[inline(never)]
     fn boot_rm(&mut self) -> Result<(), i32> {
         let info = self.static_info()?;
+        // SAFETY: reads a module parameter.
+        if unsafe { nv_rs_gsp_sleep_selftest() } {
+            self.sleep_selftest(&info)?;
+        }
         let mut pci = PciInfo::default();
         if unsafe { nv_rs_ga10x_pci_info(self.pci, &mut pci) } != 0 {
             return Err(ENODEV);

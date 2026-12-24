@@ -50,6 +50,7 @@ int nv_rs_boot_input_sha256(const void *buffer, size_t bytes, u8 out[32]);
 bool nv_rs_live_pci_irq(void);
 bool nv_rs_uvm_pma_window_enabled(void);
 bool nv_rs_unlock_ada_tensor(void);
+bool nv_rs_gsp_sleep_selftest(void);
 void nv_rs_ada_tensor_unlock_log(u32 gpu_id, u8 status, u32 plm, u32 ss0, u32 ss1);
 bool nv_rs_unlock_nvenc_sessions(void);
 bool nv_rs_disable_cuda_p2(void);

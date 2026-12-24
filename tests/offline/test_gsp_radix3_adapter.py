@@ -20,7 +20,8 @@ typedef uintptr_t dma_addr_t;
 #define PAGE_SIZE (1UL << PAGE_SHIFT)
 #define GFP_KERNEL 0
 #define __GFP_ZERO 1
-#define DMA_TO_DEVICE 0
+enum dma_data_direction { DMA_BIDIRECTIONAL, DMA_TO_DEVICE };
+#define IMAGE_DIR (expected_fw ? DMA_TO_DEVICE : DMA_BIDIRECTIONAL)
 #define DMA_MAPPING_ERROR UINTPTR_MAX
 #define BUILD_BUG_ON(x) _Static_assert(!(x), "invalid page size")
 #define min_t(type,a,b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
@@ -82,7 +83,7 @@ static struct page *alloc_page(int flags) {
 #define page_address(p) ((p)->bytes)
 static dma_addr_t dma_map_page(struct device *d, struct page *p, size_t off,
                                size_t n, int dir) {
-    (void)d; assert(off == 0 && n == PAGE_SIZE && dir == DMA_TO_DEVICE);
+    (void)d; assert(off == 0 && n == PAGE_SIZE && dir == IMAGE_DIR);
     /* Check content at map time, before firmware can see the address. */
     if (expected_fw) {
         assert(mapped_bytes < expected_len);
@@ -98,7 +99,7 @@ static bool dma_mapping_error(struct device *d, dma_addr_t a) {
     (void)d; return a == DMA_MAPPING_ERROR;
 }
 static void dma_unmap_page(struct device *d, dma_addr_t a, size_t n, int dir) {
-    (void)d; assert(a != DMA_MAPPING_ERROR && n == PAGE_SIZE && dir == DMA_TO_DEVICE);
+    (void)d; assert(a != DMA_MAPPING_ERROR && n == PAGE_SIZE && dir == IMAGE_DIR);
     --mappings;
 }
 static void *dma_alloc_coherent(struct device *d, size_t n, dma_addr_t *a, int f) {
@@ -192,6 +193,21 @@ static int exercise(size_t len, int injected) {
     free(fw);
     return calls;
 }
+/* Without an image: zeroed pages that the device may write (GSP-RM saves itself there). */
+static void save_area(size_t len) {
+    struct nv_rs_pci pci = {0};
+    u64 dma = 0; void *handle = NULL;
+    calls = fail_at = zero_pages = full_pages = 0; bulk_calls = 0; expected_fw = NULL;
+    assert(nv_rs_gsp_radix3_alloc(&pci, NULL, len, &dma, &handle) == 0);
+    radix_state = NULL;
+    struct nv_rs_gsp_radix3 *r = handle;
+    assert(full_pages == 0 && zero_pages == (int)r->num_data && bulk_calls == 0);
+    for (size_t i = 0; i < r->num_data * (PAGE_SIZE / 4096); ++i)
+        assert(nv_rs_gsp_radix3_page(r, i) == r->data_dmas[i*4096/PAGE_SIZE] + i*4096%PAGE_SIZE);
+    assert(nv_rs_gsp_radix3_page(r, r->num_data * (PAGE_SIZE / 4096)) == 0);
+    nv_rs_gsp_radix3_free(r);
+    assert(leases == 0 && allocations == 0 && mappings == 0);
+}
 static void retained_queue(void) {
     struct nv_rs_pci pci = {0};
     struct nv_rs_gsp_queue *q = calloc(1, sizeof(*q));
@@ -210,6 +226,7 @@ int main(int argc, char **argv) {
     retained_queue();
     exercise(1,0); exercise(PAGE_SIZE,0); exercise(PAGE_SIZE+1,0);
     exercise(2*1024*1024+7,0);
+    if (strcmp(mode, "prefix")) save_area(3*PAGE_SIZE+1);
     /* Large planned image, failure before any data page exists. */
     exercise(72*1024*1024+7,9);
 

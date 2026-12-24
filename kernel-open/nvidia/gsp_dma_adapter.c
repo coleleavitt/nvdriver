@@ -33,6 +33,7 @@ struct nv_rs_gsp_radix3 {
 	size_t num_lvl1;
 	void *lvl0_cpu;
 	dma_addr_t lvl0_dma;
+	enum dma_data_direction dir;
 	struct nv_rs_retained retained;
 };
 
@@ -55,7 +56,7 @@ void nv_rs_gsp_radix3_free(void *handle)
 		dma_free_coherent(r->dev, NV_GSP_PAGE_SIZE,
 				  r->lvl2_cpu[i], r->lvl2_dmas[i]);
 	for (i = 0; i < r->num_data; ++i) {
-		dma_unmap_page(r->dev, r->data_dmas[i], PAGE_SIZE, DMA_TO_DEVICE);
+		dma_unmap_page(r->dev, r->data_dmas[i], PAGE_SIZE, r->dir);
 		__free_page(r->data_pages[i]);
 	}
 	kvfree(r->lvl1_cpu);
@@ -97,6 +98,18 @@ void nv_rs_gsp_radix3_abandon_pci(void *handle)
 	}
 }
 
+/* The bus address of 4 KiB page `index` of the data; 0 past its end. */
+u64 nv_rs_gsp_radix3_page(const void *handle, size_t index)
+{
+	const struct nv_rs_gsp_radix3 *r = handle;
+	size_t offset = index << NV_GSP_PAGE_SHIFT;
+
+	if (!r || (offset >> PAGE_SHIFT) >= r->num_data)
+		return 0;
+	return (u64)r->data_dmas[offset >> PAGE_SHIFT] + (offset & (PAGE_SIZE - 1));
+}
+
+/* Without `fw_bytes` the pages are zeroed and the device may write them. */
 int nv_rs_gsp_radix3_alloc(struct nv_rs_pci *pci, const u8 *fw_bytes,
 			   size_t fw_len, u64 *out_lvl0_dma, void **out_handle)
 {
@@ -106,7 +119,7 @@ int nv_rs_gsp_radix3_alloc(struct nv_rs_pci *pci, const u8 *fw_bytes,
 	BUILD_BUG_ON(PAGE_SIZE < NV_GSP_PAGE_SIZE ||
 		     (PAGE_SIZE & (NV_GSP_PAGE_SIZE - 1)));
 
-	if (!pci || !fw_bytes || fw_len == 0 || !out_lvl0_dma || !out_handle)
+	if (!pci || fw_len == 0 || !out_lvl0_dma || !out_handle)
 		return -EINVAL;
 	if (fw_len > SIZE_MAX - PAGE_SIZE)
 		return -EFBIG;
@@ -136,6 +149,7 @@ int nv_rs_gsp_radix3_alloc(struct nv_rs_pci *pci, const u8 *fw_bytes,
 	}
 	r->pci = pci;
 	r->dev = nv_rs_pci_device(pci);
+	r->dir = fw_bytes ? DMA_TO_DEVICE : DMA_BIDIRECTIONAL;
 
 	r->data_pages = kvcalloc(num_host_pages, sizeof(*r->data_pages), GFP_KERNEL);
 	r->data_dmas = kvcalloc(num_host_pages, sizeof(*r->data_dmas), GFP_KERNEL);
@@ -155,7 +169,7 @@ int nv_rs_gsp_radix3_alloc(struct nv_rs_pci *pci, const u8 *fw_bytes,
 		/* Full pages are overwritten before mapping; only the last
 		 * partial page needs allocation-time zero padding. */
 		struct page *pg = alloc_page(GFP_KERNEL |
-					     (chunk < PAGE_SIZE ? __GFP_ZERO : 0));
+					     (!fw_bytes || chunk < PAGE_SIZE ? __GFP_ZERO : 0));
 		dma_addr_t dma;
 		if (!pg) {
 			nv_rs_gsp_radix3_free(r);
@@ -163,8 +177,9 @@ int nv_rs_gsp_radix3_alloc(struct nv_rs_pci *pci, const u8 *fw_bytes,
 		}
 		/* Private normal memory until dma_map_page publishes it. The
 		 * zeroed allocation also preserves padding on the final page. */
-		memcpy(page_address(pg), fw_bytes + off, chunk);
-		dma = dma_map_page(r->dev, pg, 0, PAGE_SIZE, DMA_TO_DEVICE);
+		if (fw_bytes)
+			memcpy(page_address(pg), fw_bytes + off, chunk);
+		dma = dma_map_page(r->dev, pg, 0, PAGE_SIZE, r->dir);
 		if (dma_mapping_error(r->dev, dma)) {
 			__free_page(pg);
 			nv_rs_gsp_radix3_free(r);

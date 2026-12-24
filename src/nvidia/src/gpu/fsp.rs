@@ -278,6 +278,14 @@ pub fn write_cot_packet_for_family(
     wr64(p, 852, args_dma)
 }
 
+/// Turns the message of a normal boot into that of a resume from a system sleep: FRTS is part of what GSP-RM saved, so
+/// FSP must not make a new one (`kgspBootstrap_GH100`, boot modes other than normal).
+pub fn cot_packet_for_resume(packet: &mut [u8]) -> Result<()> {
+    let p = span_mut(packet, 8, COT_BYTES)?;
+    wr64(p, 24, 0)?;
+    wr32(p, 32, 0)
+}
+
 /// Writes the single-packet `GB20x` FSP chain-of-trust message.
 pub fn write_cot_packet(
     out: &mut [u8],
@@ -533,6 +541,12 @@ mod tests {
         assert!(p[8 + 468..8 + 468 + 96].iter().all(|&b| b == 0x22));
         assert!(p[8 + 468 + 96..8 + 852].iter().all(|&b| b == 0));
         assert_eq!(rd64(&p, 8 + 852).unwrap(), 0x1_2345_7000);
+
+        let normal = p;
+        cot_packet_for_resume(&mut p).unwrap();
+        assert!(p[8 + 24..8 + 36].iter().all(|&b| b == 0));
+        assert_eq!(p[..8 + 24], normal[..8 + 24]);
+        assert_eq!(p[8 + 36..], normal[8 + 36..]);
     }
 
     #[test]

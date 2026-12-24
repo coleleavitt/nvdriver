@@ -1,0 +1,178 @@
+//! GSP-RM saves itself to system memory for a sleep and goes on from there (580 GSP ABI, GPUs that boot through FSP).
+//! The formats are in `nv_rs_core::gpu::gsp_sleep`.
+use super::*;
+use nv_rs_core::gpu::gsp_sleep;
+
+impl Radix3 {
+    /// Zeroed system memory that GSP-RM may write, under a radix3 table.
+    fn alloc_save_area(pci: *mut c_void, bytes: u64) -> Result<Self, i32> {
+        let (mut addr, mut handle) = (0u64, ptr::null_mut());
+        // SAFETY: `pci` is the live adapter handle; a null image asks for zeroed pages.
+        let rc = unsafe { nv_rs_gsp_radix3_alloc(pci, ptr::null(), bytes as usize, &mut addr, &mut handle) };
+        if rc != 0 {
+            return Err(rc);
+        }
+        Ok(Self { addr, bytes, handle })
+    }
+
+    fn page(&self, index: u64) -> u64 {
+        // SAFETY: `handle` is null or a live table of this type.
+        unsafe { nv_rs_gsp_radix3_page(self.handle, index as usize) }
+    }
+}
+
+/// The system memory a sleep needs besides that for the clients' video memory.
+#[derive(Clone, Copy)]
+pub(crate) struct SaveArea {
+    /// WPR2, under the table that `meta` points to.
+    wpr: Radix3,
+    /// GSP-RM's own video memory below WPR2, and the VGA workspace.
+    heap: Radix3,
+    /// `GspFwSRMeta`.
+    meta: DmaBuf,
+}
+
+impl SaveArea {
+    pub(super) fn free(&mut self, dma: &mut LinuxDma) {
+        self.wpr.free();
+        self.heap.free();
+        self.meta.free(dma);
+    }
+
+    pub(super) fn abandon_pci(&mut self) {
+        self.wpr.abandon_pci();
+        self.heap.abandon_pci();
+    }
+}
+
+impl Ga10xGsp {
+    /// Allocates the save area. GSP-RM's own video memory begins after the client heap of `info`; `comptag_bytes` is
+    /// the size of its compression backing store.
+    #[inline(never)]
+    pub(crate) fn sleep_prepare(&mut self, info: &fw::StaticInfo, comptag_bytes: u64) -> Result<(), i32> {
+        if self.gmc || !fsp::boots_through_cot(self.fw_family) || fw::is_zero_fb_family(self.fw_family) {
+            return Err(EOPNOTSUPP);
+        }
+        let mut page = Bytes::zeroed(gsp_sleep::SR_META_BYTES)?;
+        let page = page.get();
+        for off in (0..page.len()).step_by(4) {
+            let word = self.wpr_meta.try_rd32(&self.dma, off as u64)?;
+            fw::wr32(page, off, word).map_err(fw_errno)?;
+        }
+        let [non_wpr_heap, frts] = self.wpr_offsets;
+        gsp_sleep::set_layout_offsets(page, non_wpr_heap, frts);
+        let sizes = gsp_sleep::save_area_bytes(page).zip(gsp_sleep::heap_bytes(page, info.heap_limit + 1));
+        self.note(
+            b"sleep: non-WPR heap, FRTS, WPR2 bytes to save, heap bytes to save\0",
+            non_wpr_heap,
+            frts,
+            sizes.map_or(0, |s| s.0),
+            sizes.map_or(0, |s| s.1),
+        );
+        let (wpr, heap) = sizes.ok_or(EINVAL)?;
+        let heap = heap.checked_add(fw::align_up(comptag_bytes, GSP_PAGE)).ok_or(EINVAL)?;
+        let flags = page[0xf1];
+        self.save.free(&mut self.dma);
+        self.save.wpr = Radix3::alloc_save_area(self.pci, wpr)?;
+        self.save.heap = Radix3::alloc_save_area(self.pci, heap)?;
+        self.save.meta.alloc_into(&mut self.dma, GSP_PAGE)?;
+        let out: &mut [u8; gsp_sleep::SR_META_BYTES] = page.try_into().map_err(|_| EINVAL)?;
+        gsp_sleep::write_sr_meta(out, self.save.wpr.addr(), wpr, flags);
+        self.save.meta.write(&mut self.dma, 0, out)
+    }
+
+    /// `ALLOC_MEMORY` of the save area for GSP-RM's own video memory as the object `memory`; the RM status.
+    #[inline(never)]
+    pub(crate) fn sleep_register_heap(&mut self, client: u32, parent: u32, memory: u32) -> Result<u32, i32> {
+        use nv_rs_core::gpu::gsp_rpc::{func, AllocMemoryHeader};
+        let pages = self.save.heap.pages();
+        let mut list = Bytes::zeroed(pages as usize * 8)?;
+        // SAFETY: the allocation is 8-byte aligned kernel memory of `pages` words, zeroed.
+        let list = unsafe { core::slice::from_raw_parts_mut(list.get().as_mut_ptr().cast::<u64>(), pages as usize) };
+        for (index, slot) in list.iter_mut().enumerate() {
+            *slot = self.save.heap.page(index as u64);
+        }
+        let header = AllocMemoryHeader {
+            client,
+            device: parent,
+            memory,
+            class: 0x81,        // NV01_MEMORY_LIST_SYSTEM
+            flags: 0x4000_0010, // MAPPING_NO_MAP, COHERENCY_UNCACHED, LOCATION_PCI, PHYSICALITY_NONCONTIGUOUS
+            pte_adjust: 0,
+            format: 0,
+            length: self.save.heap.bytes,
+            page_count: pages as u32,
+        };
+        let len = AllocMemoryHeader::wire_header_bytes() + list.len() * 8;
+        let mut buf = Bytes::zeroed(len.max(fw::MAX_ELEMENT_BYTES))?;
+        header.encode(list, buf.get()).map_err(|_| E2BIG)?;
+        self.rpc_inplace(func::ALLOC_MEMORY, buf.get(), len).map(|(status, _)| status)
+    }
+
+    pub(crate) fn sleep_meta(&self) -> u64 {
+        self.save.meta.addr()
+    }
+
+    /// GSP-RM saves itself and stops.
+    #[inline(never)]
+    pub(crate) fn sleep_unload(&mut self) -> Result<(), i32> {
+        let t0 = now_ns();
+        let mut none = [0u8; 0];
+        let reply = self.rpc(function::UNLOADING_GUEST_DRIVER, &gsp_sleep::unload_for_sleep(), &mut none);
+        let suspended = poll_sleep(5_000_000, || self.frd(GSP, 0x040) == 0x8000_0000);
+        let halted = poll_sleep(5_000_000, || {
+            let v = self.frd(GSP, RV + 0x388);
+            v != u32::MAX && v & 0x10 != 0
+        });
+        self.note(
+            b"sleep: GSP-RM unloaded (RPC result, suspended, halted, ms)\0",
+            reply.map_or_else(|e| e as u64, |(status, _)| u64::from(status)),
+            u64::from(suspended),
+            u64::from(halted),
+            (now_ns() - t0) / 1_000_000,
+        );
+        self.running = false;
+        if halted && matches!(reply, Ok((0, _))) {
+            Ok(())
+        } else {
+            self.dump(b"sleep: GSP-RM did not save itself\0");
+            Err(EIO)
+        }
+    }
+
+    /// Boots GSP-RM from the save area. It restores its queues and objects itself: no init RPC is sent
+    /// (`kgspBootstrap_GH100` with `KGSP_BOOT_MODE_SR_RESUME`).
+    #[inline(never)]
+    pub(crate) fn sleep_resume(&mut self) -> Result<(), i32> {
+        let t0 = now_ns();
+        fsp::program_sysmem_flush(&mut PciRegIo(self.pci, None), self.sysmem_flush.addr()).map_err(|_| EIO)?;
+        let mut args = [0u8; 0x2c];
+        for off in (0x20..args.len()).step_by(4) {
+            fw::wr32(&mut args, off, self.rmargs.try_rd32(&self.dma, off as u64)?).map_err(fw_errno)?;
+        }
+        gsp_sleep::set_resume_args(&mut args);
+        for off in (0x20..args.len()).step_by(4) {
+            self.rmargs.wr32(&self.dma, off as u64, fw::rd32(&args, off).map_err(fw_errno)?)?;
+        }
+        // the core is halted, so the boot firmware of the last boot is not read any more
+        self.fmc.free(&mut self.dma);
+        self.fmc_args.free(&mut self.dma);
+        self.fsp_boot(self.save.meta.addr(), true)?;
+        self.running = true;
+        let mut none = [0u8; 0];
+        match self.wait(function::EVENT_GSP_INIT_DONE, u32::MAX, &mut none, INIT_DONE_TIMEOUT_MS) {
+            Ok((0, _)) => {
+                self.note(b"sleep: GSP-RM resumed (ms)\0", (now_ns() - t0) / 1_000_000, 0, 0, 0);
+                Ok(())
+            }
+            r => {
+                self.running = false;
+                let (status, errno) = r.map_or_else(|e| (0, e), |(status, _)| (status, EIO));
+                self.error(b"sleep: GSP-RM did not resume (status, errno)\0", u64::from(status), errno as u64, 0, 0);
+                self.dump(b"sleep: resume failed\0");
+                self.dump_libos_logs();
+                Err(errno)
+            }
+        }
+    }
+}
