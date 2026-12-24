@@ -52,7 +52,10 @@ static bool gets_idle, mappings_away; static int quiesces;
 #define device_lock(d) ((void)(d))
 #define device_unlock(d) ((void)(d))
 static bool nv_rs_ga10x_sleep_quiesce(u32 id) { (void)id; ++quiesces; mappings_away = gets_idle; return gets_idle; }
-static void nv_rs_ga10x_sleep_end(u32 id) { (void)id; mappings_away = false; }
+static bool channels_off, diagnostic_held;
+static bool nv_rs_ga10x_sleep_end(u32 id) { (void)id; if (!channels_off) mappings_away = false; return !channels_off; }
+static bool nv_rs_gpu_owner_wait_diagnostic_open(struct nv_rs_gpu_owner *o, unsigned int ms)
+{ (void)o; assert(ms); return !diagnostic_held; }
 static int nv_rs_pm_enter_d3hot(struct pci_dev *p, bool runtime) { (void)p; assert(!runtime); return d3_error; }
 static int nv_rs_pm_power_on_and_verify(struct device *d, struct pci_dev *p, struct nv_rs_gpu_owner *o, void *g, u32 id,
                                         u32 q, bool *r)
@@ -131,6 +134,12 @@ int main(void) {
     /* a GPU that does not get idle keeps its programs running and does not stop the suspend */
     gets_idle = false;
     assert(nv_rs_pm_quiesce(&pdev.dev, &pdev) == 0 && quiesces == 2 && !mappings_away);
+    /* channels left off by a failed restore: torn down once the diagnostic open is gone, not while it is there */
+    for (int i = 0; i < 2; ++i) {
+        reset(); channels_off = true; diagnostic_held = i;
+        assert(nv_rs_pm_quiesce(&pdev.dev, NULL) == 0 && teardowns == !i && resumes == !i);
+    }
+    channels_off = diagnostic_held = false;
     /* neither the saved state nor a teardown: no success */
     reset(); sleep_save_vram = true; ac = false;
     assert(nv_rs_pmops_suspend(&pdev.dev) == 0 && asleep);

@@ -4484,7 +4484,8 @@ impl Ga10xGpu {
         all & ENG_BUSY != 0
     }
 
-    /// Waits, for at most 5 s, until GR0 has run nothing for [`GR0_QUIET_NS`]. A kernel that the pause interrupts for
+    /// Waits, for at most 100 ms, until GR0 has run nothing for [`GR0_QUIET_NS`]. It got quiet before the freeze already;
+    /// work that came after that may need the CPU side of its program, which does not run now. A kernel that the pause interrupts for
     /// longer than its time slice does not go on after it, with stock 580.196.07 neither. The programs cannot submit
     /// anything meanwhile.
     #[inline(never)]
@@ -4500,7 +4501,7 @@ impl Ga10xGpu {
                 busy_scans += 1;
             }
             let quiet = now - quiet_from >= GR0_QUIET_NS;
-            if quiet || now - start >= 5_000_000_000 {
+            if quiet || now - start >= 100_000_000 {
                 ga10x_gsp::note(
                     self.pci,
                     b"sleep: GR0 wait (us, scans, busy scans, all channel status bits seen)\0",
@@ -6333,6 +6334,9 @@ pub extern "C" fn nv_rs_ga10x_sleep_quiesce(gpu_id: u32) -> bool {
                 let Some(g) = get(gpu_id) else {
                     break;
                 };
+                if g.user_channels_off {
+                    return false; // left by a failed restore: not a state to save
+                }
                 let busy = g.gr0_busy(&mut seen);
                 now = ga10x_gsp::now_ns();
                 if busy {
@@ -6398,20 +6402,21 @@ fn swap_state(gpu_id: u32, from: u32, to: u32) -> bool {
 }
 
 /// After a sleep, also one that stopped early: the programs get their BAR mappings back, unless their channels are still
-/// off after a failed restore, where a doorbell would be lost. Then the teardown ends the pause.
+/// off after a failed restore, where a doorbell would be lost. Then it returns false, and the teardown ends the pause.
 #[cfg(not(test))]
 #[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_ga10x_sleep_end(gpu_id: u32) {
+pub extern "C" fn nv_rs_ga10x_sleep_end(gpu_id: u32) -> bool {
     let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
     if let Some(g) = get(gpu_id) {
         g.sleep_ready = false;
         if g.user_channels_off {
             ga10x_gsp::error(g.pci, b"sleep: the programs' channels are still off, their GPU access stays blocked\0", 0, 0, 0, 0);
-            return;
+            return false;
         }
     }
     // SAFETY: only changes the mappings of the programs' files.
     unsafe { nv_rs_rmapi_pause_user_mappings(gpu_id, false) };
+    true
 }
 
 /// Whether `gpu_id` sleeps with its state saved.

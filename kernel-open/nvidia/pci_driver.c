@@ -44,7 +44,7 @@ extern void nv_rs_gpu_pm_runtime_resume_finish(void *storage);
 extern int nv_rs_gpu_pm_verify_alive(void *storage);
 extern bool nv_rs_ga10x_gsp_alive(u32 gpu_id);
 extern bool nv_rs_ga10x_sleep_quiesce(u32 gpu_id);
-extern void nv_rs_ga10x_sleep_end(u32 gpu_id);
+extern bool nv_rs_ga10x_sleep_end(u32 gpu_id);
 extern int nv_rs_ga10x_sleep_save(u32 gpu_id);
 extern int nv_rs_ga10x_sleep_restore(u32 gpu_id, bool powered);
 extern bool nv_rs_ga10x_asleep(u32 gpu_id);
@@ -81,7 +81,7 @@ MODULE_PARM_DESC(rtd3_delay_ms, "RTD3 autosuspend idle delay in ms when rtd3_ena
 
 /* stock divergence SD-170 */
 static bool s2idle_keep_gpu = false;
-/* stock divergence SD-171 */
+/* stock divergence SD-190 */
 static bool sleep_save_vram = false;
 module_param(sleep_save_vram, bool, 0644);
 MODULE_PARM_DESC(sleep_save_vram, "Save the video memory and the GSP-RM state of a GPU that a CUDA program uses to system memory during suspend, so the program survives (GB20x, 580; experimental; default: 0)");
@@ -1006,7 +1006,12 @@ static int nv_rs_pm_quiesce(struct device *dev, void *prepare)
     if (owner && !prepare) {
         if (nv_rs_ga10x_asleep(gpu_id))
             (void)nv_rs_pm_wake_saved(dev, pdev, owner, true);
-        nv_rs_ga10x_sleep_end(gpu_id);
+        /* A failed restore whose teardown was refused, because a diagnostic open held the GPU: once more after that. If it
+         * is refused again, the next sleep tears the GPU down. */
+        if (!nv_rs_ga10x_sleep_end(gpu_id) &&
+            (!nv_rs_gpu_owner_wait_diagnostic_open(owner, 5000) ||
+             nv_rs_pm_do_suspend(dev, NV_RS_PM_ACTION_STANDBY) || nv_rs_pm_do_resume(dev)))
+            dev_err(dev, "the GPU was not restarted: the programs that use it stay blocked\n");
     } else if (owner && nv_rs_pm_can_save(pdev, owner) && !nv_rs_ga10x_sleep_quiesce(gpu_id)) {
         dev_warn(dev, "the GPU did not get idle: a sleep that powers it off ends the programs that use it\n");
     }
