@@ -129,6 +129,11 @@ pub(crate) struct CeScrubber {
 }
 
 impl CeScrubber {
+    /// The instance block and USERD.
+    pub(crate) fn sleep_pages(&self) -> (u64, u64) {
+        (self.inst_pa, self.userd_pa)
+    }
+
     /// Releases the coherent ring DMA buffer after `gsp.fini()` confirms GSP-RM and falcons
     /// are stopped (covers the rare case where an earlier `rm_free` failed during runtime).
     #[inline(never)]

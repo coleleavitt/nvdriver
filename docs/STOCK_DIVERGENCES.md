@@ -985,6 +985,22 @@ a new entry starts at SD-26.
 - **Code**: `kernel-open/nvidia/pci_driver.c` (`nv_rs_pm_stays_on`).
 - **Status**: Open.
 
+### SD-171: `sleep_save_vram=1` saves all video memory during a suspend, only for a GPU that a CUDA program uses
+
+- **Stock**: a suspend always keeps the programs' objects. What of their video memory is saved follows
+  `NVreg_PreserveVideoMemoryAllocations`; only allocated memory is copied.
+- **nvdriver**: by default a sleep ends the programs (SD-48). With `sleep_save_vram=1` (GB20x with the 580 GSP-RM) the
+  programs are paused, all video memory is copied to system memory, allocated or not, and GSP-RM saves itself. If any
+  step fails the GPU is torn down as before. Hibernation still ends the programs, and one GPU at a time is saved.
+  A GPU without a CUDA program is torn down as before, also when a graphics program uses it. Before the kernel
+  freezes the programs it takes their BAR mappings away and waits up to 5 s until GR0 is quiet for 20 ms, so that no
+  running kernel is interrupted, not even one that spins until its program's CPU side writes a flag; stock does not.
+- **Why**: a program with a GPU VA space in UVM is what cannot start over by itself.
+- **Suspect it when**: a suspend fails or takes long with little free system memory, or a program computes wrong results
+  after a sleep. A kernel of about 5 ms that the pause does interrupt never ends, with stock 580.196.07 neither.
+- **Code**: `kernel-open/nvidia/pci_driver.c` (`nv_rs_pm_saved`), `src/nvidia/kernel/ga10x_scrub/sleep_copy.rs`.
+- **Status**: Open.
+
 ### SD-56: programs are told of a lost GPU only on the quarantine paths, and not all of them
 
 - **Stock**: `osHandleGpuLost` (580.178.04 `osinit.c`) runs wherever a register read finds the GPU gone. It logs

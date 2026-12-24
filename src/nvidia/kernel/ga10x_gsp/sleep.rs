@@ -46,10 +46,10 @@ impl SaveArea {
 }
 
 impl Ga10xGsp {
-    /// Allocates the save area. GSP-RM's own video memory begins after the client heap of `info`; `comptag_bytes` is
+    /// Allocates the save area. GSP-RM's own video memory begins at `heap_end`; `comptag_bytes` is
     /// the size of its compression backing store.
     #[inline(never)]
-    pub(crate) fn sleep_prepare(&mut self, info: &fw::StaticInfo, comptag_bytes: u64) -> Result<(), i32> {
+    pub(crate) fn sleep_prepare(&mut self, heap_end: u64, comptag_bytes: u64) -> Result<(), i32> {
         if self.gmc || !fsp::boots_through_cot(self.fw_family) || fw::is_zero_fb_family(self.fw_family) {
             return Err(EOPNOTSUPP);
         }
@@ -61,7 +61,7 @@ impl Ga10xGsp {
         }
         let [non_wpr_heap, frts] = self.wpr_offsets;
         gsp_sleep::set_layout_offsets(page, non_wpr_heap, frts);
-        let sizes = gsp_sleep::save_area_bytes(page).zip(gsp_sleep::heap_bytes(page, info.heap_limit + 1));
+        let sizes = gsp_sleep::save_area_bytes(page).zip(gsp_sleep::heap_bytes(page, heap_end));
         self.note(
             b"sleep: non-WPR heap, FRTS, WPR2 bytes to save, heap bytes to save\0",
             non_wpr_heap,

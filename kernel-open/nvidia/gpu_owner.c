@@ -783,7 +783,7 @@ static int gsp_sleep_step_set(const char *val, const struct kernel_param *kp)
 }
 static const struct kernel_param_ops gsp_sleep_step_ops = { .set = gsp_sleep_step_set };
 module_param_cb(gsp_sleep_step, &gsp_sleep_step_ops, NULL, 0200);
-MODULE_PARM_DESC(gsp_sleep_step, "Development only, with gsp_sleep_selftest=1: 1 pauses the GPU's programs, 0 lets them go on, 2 exchanges their video memory with system memory and back");
+MODULE_PARM_DESC(gsp_sleep_step, "Development only, with gsp_sleep_selftest=1: 1 pauses the GPU's programs, 0 lets them go on, 2 exchanges their video memory with system memory and back, 3 does all of a sleep but the loss of power");
 static bool unlock_ada_tensor;
 module_param(unlock_ada_tensor, bool, 0444);
 MODULE_PARM_DESC(unlock_ada_tensor, "Opt-in Turing/Ampere/Ada pre-GSP SM speed-select FP32-accumulate Tensor Core unlock (alias: unlock_tensor_fp32_acc; default: 0)");

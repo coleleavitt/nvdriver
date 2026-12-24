@@ -103,6 +103,22 @@ u64 nv_rs_sleep_buffer_chunk(const void *handle, size_t index, u64 *dma)
 	return PAGE_SIZE << b->chunks[index].order;
 }
 
+void *nv_rs_sleep_buffer_at(const void *handle, u64 offset)
+{
+	const struct nv_rs_sleep_buffer *b = handle;
+	size_t i;
+
+	cond_resched();
+	for (i = 0; b && i < b->count; ++i) {
+		size_t bytes = PAGE_SIZE << b->chunks[i].order;
+
+		if (offset < bytes)
+			return page_address(b->chunks[i].page) + offset;
+		offset -= bytes;
+	}
+	return NULL;
+}
+
 void nv_rs_sleep_buffer_sync(void *handle, bool for_cpu)
 {
 	struct nv_rs_sleep_buffer *b = handle;

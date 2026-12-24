@@ -47,6 +47,7 @@ unsafe extern "C" {
     ) -> i32;
     fn nv_rs_irq_bind(irq: *mut c_void, ops: *const IrqCallbacks, ctx: *mut c_void) -> i32;
     fn nv_rs_irq_arm(irq: *mut c_void) -> i32;
+    fn nv_rs_irq_quiesce(irq: *mut c_void) -> i32;
     fn nv_rs_irq_close(irq: *mut c_void) -> i32;
     fn nv_rs_irq_close_lost(irq: *mut c_void) -> i32;
     fn nv_rs_irq_mode(irq: *const c_void) -> u32;
@@ -1726,6 +1727,25 @@ pub(crate) fn arm(g: &mut Ga10xGpu) -> bool {
         0,
     );
     rc == 0
+}
+
+/// Masks the interrupts for a system sleep, or enables them again, if they were on. What is registered stays.
+#[inline(never)]
+pub(crate) fn sleep(g: &mut Ga10xGpu, stop: bool) -> Result<(), i32> {
+    let irq = g.ev.irq.load(Ordering::Acquire);
+    if irq.is_null() || !g.ev.armed.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    // SAFETY: a live interrupt owner; the RM API lock keeps it so.
+    match unsafe { if stop { nv_rs_irq_quiesce(irq) } else { nv_rs_irq_arm(irq) } } {
+        0 => {
+            if !stop {
+                wr(g.pci, GSP_INTR_RETRIGGER, 1); // as in `arm`
+            }
+            Ok(())
+        }
+        e => Err(e),
+    }
 }
 
 /// At teardown: the enables off, the handler and the vector freed.

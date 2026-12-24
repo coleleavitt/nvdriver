@@ -12,6 +12,8 @@ int nv_rs_sleep_buffer_alloc(struct nv_rs_pci *pci, u64 bytes, void **out);
 void nv_rs_sleep_buffer_free(void *handle);
 /* The bus address and size of a chunk; 0 past the last one. */
 u64 nv_rs_sleep_buffer_chunk(const void *handle, size_t index, u64 *dma);
+/* The CPU address of the 4 KiB at `offset`; NULL past the end. May sleep. */
+void *nv_rs_sleep_buffer_at(const void *handle, u64 offset);
 /* Hands the buffer to the CPU (after the device wrote it) or to the device. */
 void nv_rs_sleep_buffer_sync(void *handle, bool for_cpu);
 /* Self-test: writes a pattern that depends on `seed` and the offset; counts the 64-bit words that differ from it. */

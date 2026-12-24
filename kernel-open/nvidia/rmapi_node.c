@@ -13639,7 +13639,7 @@ static void nv_rs_rmapi_io_track(struct nv_rs_rmapi_file *context, struct vm_are
 /* Takes the programs' mappings of a GPU's BARs away, or lets them fault back in, as stock's
  * nv_revoke_gpu_mappings_locked() and nv_set_safe_to_mmap_locked() do around a system sleep. Until then an access
  * waits: a doorbell rung while the channels are disabled would be lost, and its work never run. An mmap() that is under
- * way at the pause is not covered; before a system sleep the programs are frozen. */
+ * way at the pause is not covered; a system sleep pauses again when the programs are frozen. */
 void nv_rs_rmapi_pause_user_mappings(u32 gpu_id, bool pause)
 {
     struct nv_rs_rmapi_file *context;
@@ -13778,7 +13778,9 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
             put_device(plat_dev);
             return rc;
         }
-        if (mapping.alloc_ptr) {
+        if (READ_ONCE(nv_rs_rmapi_io_paused[context->gpu])) {
+            rc = 0; /* the pages come with the faults after the pause */
+        } else if (mapping.alloc_ptr) {
             const struct nv_rs_io_scatter *sc = (const struct nv_rs_io_scatter *)mapping.alloc_ptr;
             unsigned long cur_addr = vma->vm_start;
             unsigned long rem = size;
