@@ -7,6 +7,7 @@ unsafe extern "C" {
     fn nv_rs_sleep_buffer_free(handle: *mut c_void);
     fn nv_rs_sleep_buffer_abandon(handle: *mut c_void, gpu_id: u32);
     fn nv_rs_sleep_buffer_free_abandoned(gpu_id: u32);
+    fn nv_rs_sleep_buffer_retain_abandoned(gpu_id: u32);
     fn nv_rs_sleep_buffer_chunk(handle: *const c_void, index: usize, dma: *mut u64) -> u64;
     fn nv_rs_sleep_buffer_at(handle: *const c_void, offset: u64) -> *mut c_void;
     fn nv_rs_sleep_buffer_sync(handle: *mut c_void, for_cpu: bool);
@@ -63,6 +64,13 @@ impl Drop for SleepBuffer {
 pub(crate) fn after_gsp_stop(gpu_id: u32) {
     // SAFETY: no copy can use them any more.
     unsafe { nv_rs_sleep_buffer_free_abandoned(gpu_id) };
+}
+
+/// The same for a GPU that is given up without a confirmed stop: they wait for a reset of the device, with its other DMA
+/// memory. The caller holds the RM API node's lock.
+pub(crate) fn abandon_pci(gpu_id: u32) {
+    // SAFETY: the buffers stay allocated and mapped.
+    unsafe { nv_rs_sleep_buffer_retain_abandoned(gpu_id) };
 }
 
 /// Copies the whole of `buffer` from (`save`) or to the video memory at `vram`, and waits for the end. On an error

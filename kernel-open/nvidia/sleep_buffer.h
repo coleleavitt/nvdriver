@@ -14,6 +14,8 @@ void nv_rs_sleep_buffer_free(void *handle);
  * caller of both holds the RM API node's lock. */
 void nv_rs_sleep_buffer_abandon(void *handle, u32 gpu_id);
 void nv_rs_sleep_buffer_free_abandoned(u32 gpu_id);
+/* For a GPU that is given up without that: they go with its other memory (nv_rs_retain()), after a reset of the device. */
+void nv_rs_sleep_buffer_retain_abandoned(u32 gpu_id);
 /* The bus address and size of a chunk; 0 past the last one. */
 u64 nv_rs_sleep_buffer_chunk(const void *handle, size_t index, u64 *dma);
 /* The CPU address of the 4 KiB at `offset`; NULL past the end. May sleep. */

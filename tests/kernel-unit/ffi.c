@@ -846,6 +846,7 @@ UNEXPECTED_KERNEL_CALL(int, nv_rs_sleep_buffer_alloc, void *, u64, void **)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_sleep_buffer_free, void *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_sleep_buffer_abandon, void *, u32)
 void nv_rs_sleep_buffer_free_abandoned(u32 gpu_id) { (void)gpu_id; }
+void nv_rs_sleep_buffer_retain_abandoned(u32 gpu_id) { (void)gpu_id; }
 UNEXPECTED_KERNEL_CALL(u64, nv_rs_sleep_buffer_chunk, const void *, size_t, u64 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_sleep_buffer_sync, void *, bool)
 UNEXPECTED_KERNEL_CALL(void *, nv_rs_sleep_buffer_at, const void *, u64)

@@ -6223,6 +6223,9 @@ impl Ga10xGpu {
             self.gsp = ptr::null_mut();
             drop(unsafe { Heap::from_raw(gsp_ptr) });
         }
+        if self.gsp.is_null() {
+            crate::ga10x_scrub::sleep_copy::abandon_pci(self.gpu_id);
+        }
         self.sys.abandon_pci() && self.gsp.is_null()
     }
 }

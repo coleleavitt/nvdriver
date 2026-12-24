@@ -5,6 +5,7 @@
 #include <linux/mm.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
+#include "dma_adapter.h"
 #include "pci_adapter.h"
 #include "sleep_buffer.h"
 
@@ -24,6 +25,7 @@ struct nv_rs_sleep_buffer {
 	/* once abandoned */
 	struct list_head abandoned;
 	u32 gpu_id;
+	struct nv_rs_retained retained;
 };
 
 static LIST_HEAD(nv_rs_sleep_abandoned);
@@ -62,6 +64,28 @@ void nv_rs_sleep_buffer_free_abandoned(u32 gpu_id)
 			continue;
 		list_del(&b->abandoned);
 		nv_rs_sleep_buffer_free(b);
+	}
+}
+
+static void nv_rs_sleep_buffer_free_retained(struct nv_rs_retained *r)
+{
+	nv_rs_sleep_buffer_free(container_of(r, struct nv_rs_sleep_buffer, retained));
+}
+
+void nv_rs_sleep_buffer_retain_abandoned(u32 gpu_id)
+{
+	struct nv_rs_sleep_buffer *b, *next;
+
+	list_for_each_entry_safe(b, next, &nv_rs_sleep_abandoned, abandoned) {
+		struct nv_rs_pci *pci = b->pci;
+
+		if (b->gpu_id != gpu_id)
+			continue;
+		list_del(&b->abandoned);
+		/* The buffer belongs to the other list from here on. */
+		b->pci = NULL;
+		nv_rs_retain(&b->retained, b->dev, nv_rs_sleep_buffer_free_retained);
+		nv_rs_pci_put(pci);
 	}
 }
 

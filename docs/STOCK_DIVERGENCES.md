@@ -1031,14 +1031,16 @@ a new entry starts at SD-26.
 
 ### SD-171: `sleep_save_vram=1` saves all video memory during a suspend, only for a GPU that a CUDA program uses
 
-- **Stock**: a suspend always keeps the programs' objects. What of their video memory is saved follows
-  `NVreg_PreserveVideoMemoryAllocations`; only allocated memory is copied.
+- **Stock**: 580.178.04 always keeps the programs' objects in a suspend. What of their video memory is saved follows
+  `NVreg_PreserveVideoMemoryAllocations` (`kernel-open/nvidia/nv-reg.h`); only allocated memory is copied
+  (`memmgrSavePowerMgmtState_KERNEL` in `mem_mgr_pwr_mgmt.c`). `nv_preempt_user_channels` in `kernel-open/nvidia/nv.c`
+  revokes the programs' mappings and stops their channels at once, without a wait for running kernels.
 - **nvdriver**: by default a sleep ends the programs (SD-48). With `sleep_save_vram=1` (GB20x with the 580 GSP-RM) the
   programs are paused, all video memory is copied to system memory, allocated or not, and GSP-RM saves itself. If any
   step fails the GPU is torn down as before. Hibernation still ends the programs, and one GPU at a time is saved.
   A GPU without a CUDA program is torn down as before, also when a graphics program uses it. Before the kernel
   freezes the programs it takes their BAR mappings away and waits up to 5 s until GR0 is quiet for 20 ms, so that no
-  running kernel is interrupted, not even one that spins until its program's CPU side writes a flag; stock does not.
+  running kernel is interrupted, not even one that spins until its program's CPU side writes a flag.
   A GPU that is still busy after the freeze is torn down instead of saved. The page list of GSP-RM's own video memory
   has to fit four RPC records (about 127 MiB); a GPU with more is torn down too.
 - **Stock's likely reason** (a guess): it tracks every allocation, so it can copy less, and it has to serve systems with
