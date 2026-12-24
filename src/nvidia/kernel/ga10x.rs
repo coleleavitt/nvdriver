@@ -6158,6 +6158,16 @@ pub(crate) fn get(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
     None
 }
 
+/// Whether the GSP-RM that the driver booted on `gpu_id` still runs. A GPU that lost its power or was reset meanwhile
+/// answers on BAR0 again, but its GSP core is stopped until the driver boots it.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_gsp_alive(gpu_id: u32) -> bool {
+    #[cfg(not(test))]
+    let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
+    // SAFETY: `gsp` is live while the slot is published, which the lock keeps so.
+    get(gpu_id).is_some_and(|g| !g.gsp.is_null() && unsafe { (*g.gsp).still_runs() })
+}
+
 /// Whether `gpu_id` is published, as [`get`] finds it: false from the moment its end begins (`ENDING`, before its
 /// video memory and its record go), so a caller learns that without taking a reference to the record.
 #[cfg(not(nv_rs_edu_guest))]

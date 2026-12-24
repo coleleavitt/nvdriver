@@ -91,6 +91,7 @@ extern void nv_rs_uvm_file_release(void *file);
 extern void nv_rs_uvm_node_cleanup(void);
 extern void nv_rs_uvm_retire_gpu_page_trees(struct device *dev);
 extern void nv_rs_uvm_vid_area_lost(u32 gpu_id);
+extern bool nv_rs_uvm_gpu_has_va_space(u32 gpu_id);
 extern bool nv_rs_uvm_drain_deferred_frees(void);
 extern u32 nv_rs_uvm_service_replayable_faults(bool legacy, u32 *pages_mapped_out,
                                                u32 *replays_out,
@@ -762,6 +763,16 @@ void nv_rs_uvm_vid_area_ending(u32 gpu_id)
     mutex_lock(&nv_rs_uvm_lock);
     nv_rs_uvm_vid_area_lost(gpu_id);
     mutex_unlock(&nv_rs_uvm_lock);
+}
+
+bool nv_rs_uvm_gpu_in_use(u32 gpu_id)
+{
+    bool in_use;
+
+    mutex_lock(&nv_rs_uvm_lock);
+    in_use = nv_rs_uvm_gpu_has_va_space(gpu_id);
+    mutex_unlock(&nv_rs_uvm_lock);
+    return in_use;
 }
 
 void nv_rs_uvm_write32(void *cpu_ptr, u32 offset, u32 val)
