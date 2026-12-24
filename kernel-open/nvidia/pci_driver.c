@@ -42,6 +42,7 @@ extern int nv_rs_gpu_pm_runtime_suspend(void *storage, bool runtime_was_active,
 extern int nv_rs_gpu_pm_runtime_resume_begin(void *storage, u32 *out_flags);
 extern void nv_rs_gpu_pm_runtime_resume_finish(void *storage);
 extern int nv_rs_gpu_pm_verify_alive(void *storage);
+extern bool nv_rs_ga10x_gsp_alive(u32 gpu_id);
 extern int nv_rs_gpu_pm_suspend_cleanup(u32 gpu_id, bool removing);
 extern void nv_rs_gpu_pm_mark_suspend_teardown_skipped(u32 gpu_id);
 extern void nv_rs_gpu_pm_forget_heap_zero(u32 gpu_id);
@@ -908,6 +909,13 @@ static int nv_rs_pmops_prepare(struct device *dev)
 }
 #endif
 
+/* The GPU answers, and the GSP-RM that holds the programs' state is still the one that was booted. */
+static bool nv_rs_pm_session_alive(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner)
+{
+    return nv_rs_gpu_pm_verify_alive(nv_rs_gpu_owner_state(owner)) == 0 &&
+           nv_rs_ga10x_gsp_alive(nv_rs_pdev_gpu_id(pdev));
+}
+
 /* Whether this suspend leaves the GPU running (s2idle_keep_gpu): suspend-to-idle does not cut its power, and a
  * teardown would end the CUDA programs that use it. */
 static bool nv_rs_pm_stays_on(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner)
@@ -921,7 +929,7 @@ static bool nv_rs_pm_stays_on(struct pci_dev *pdev, struct nv_rs_gpu_owner *owne
            nv_rs_gpu_owner_runtime_active(owner) &&
            nv_rs_acpi_is_ac_online() &&
            nv_rs_uvm_gpu_in_use(nv_rs_pdev_gpu_id(pdev)) &&
-           nv_rs_gpu_pm_verify_alive(gpu) == 0;
+           nv_rs_pm_session_alive(pdev, owner);
 #else
     (void)pdev;
     (void)owner;
@@ -944,12 +952,12 @@ static int nv_rs_pmops_suspend(struct device *dev)
 
 static int nv_rs_pmops_resume(struct device *dev)
 {
-    struct nv_rs_gpu_owner *owner = pci_get_drvdata(to_pci_dev(dev));
+    struct pci_dev *pdev = to_pci_dev(dev);
+    struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
 
     /* A GPU that stayed on needs no resume, unless it was lost meanwhile: then it ends as in a suspend. */
     if (owner && !nv_rs_gpu_pm_is_suspended(nv_rs_gpu_owner_state(owner)) &&
-        nv_rs_gpu_owner_runtime_active(owner) &&
-        nv_rs_gpu_pm_verify_alive(nv_rs_gpu_owner_state(owner)) != 0) {
+        nv_rs_gpu_owner_runtime_active(owner) && !nv_rs_pm_session_alive(pdev, owner)) {
         dev_err(dev, "the GPU did not stay powered during suspend-to-idle\n");
         (void)nv_rs_pm_do_suspend(dev, NV_RS_PM_ACTION_STANDBY);
     }

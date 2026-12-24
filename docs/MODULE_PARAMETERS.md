@@ -34,7 +34,7 @@ Key module parameters:
 - `unpriv_profiling=1` *(default)*: Allows non-root CUPTI / `ncu` / `nsys` hardware performance counters (`RMRestrictProfilingToAdminUsers=0`).
 - `disable_ecc=0` *(opt-in)*: Zero-reboot ECC disable toggle across RMAPI, UVM, and GSP-RM without flashing InfoROM.
 - `live_pci_irq=1` *(default)*: Enables storm-guarded hardware MSI-X/PCI IRQ handling across PFIFO, PGRAPH, PMU, THERM, and HUB/MMU (`0` to disable).
-- `s2idle_keep_gpu=0` *(default)*: With `1`, a GPU that a CUDA program uses stays powered during suspend-to-idle on AC power, so the program survives the sleep. The GPU draws its idle power meanwhile. Without a CUDA program, on battery, in S3 and in hibernation it is powered down as usual. Writable at run time.
+- `s2idle_keep_gpu=0` *(default)*: With `1`, a GPU that a CUDA program uses stays powered during suspend-to-idle on AC power, so the program survives the sleep. The GPU draws its idle power meanwhile, also from the battery if the system is unplugged during the sleep. Without a CUDA program, on battery, in S3 and in hibernation it is powered down as usual. Writable at run time.
 - `enable_resizable_bar=1` *(default)*: Expands BAR1 to the largest supported ReBAR aperture automatically.
 - `force_p2p=0x11` *(default)*: Enables PCIe P2P Read+Write (`0x211` adds PCIe P2P Atomics).
 - `force_pcie_gen=0` *(opt-in, runtime-writable `0644`; plus `force_pcie_gen_map`)*: Overrides target PCIe link generation, clamped to upstream bridge `LNKCAP`.

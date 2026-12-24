@@ -8619,7 +8619,7 @@ pub unsafe extern "C" fn nv_rs_uvm_gpu_has_va_space(gpu_id: u32) -> bool {
 fn gpu_has_va_space(trees: &[SysmemPageTree], gpu_id: u32) -> bool {
     trees
         .iter()
-        .any(|tree| tree.active && tree.gpu_id == gpu_id && tree.owner != KEPT_OWNER && !tree.vid_lost)
+        .any(|tree| tree.gpu_id == gpu_id && tree.owner != KEPT_OWNER && takes_owner_mappings(tree, tree.owner))
 }
 
 fn lose_vid_area(trees: &mut [SysmemPageTree], gpu_id: u32) {
@@ -15288,6 +15288,11 @@ mod tests {
         tree.owner = KEPT_OWNER;
         assert!(!gpu_has_va_space(slice::from_ref(&tree), 0x100), "its program is gone");
         tree.owner = 1;
+        for hold in [TreeHold::Kept, TreeHold::PendingRootRetirement, TreeHold::PendingInvalidation] {
+            tree.hold = hold;
+            assert!(!gpu_has_va_space(slice::from_ref(&tree), 0x100), "its VA space was unregistered");
+        }
+        tree.hold = TreeHold::default();
         tree.vid_lost = true;
         assert!(!gpu_has_va_space(slice::from_ref(&tree), 0x100), "an earlier sleep ended its program");
         tree.vid_lost = false;
