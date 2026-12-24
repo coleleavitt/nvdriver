@@ -58,8 +58,9 @@ static int nv_rs_pm_power_on_and_verify(struct device *d, struct pci_dev *p, str
                                         u32 q, bool *r)
 { (void)d; (void)p; (void)o; (void)g; (void)id; assert(q == 0 && !r); return power_error; }
 static int pci_save_state(struct pci_dev *p) { (void)p; ++saves; return save_error; }
+static int teardown_error;
 static int nv_rs_pm_do_suspend(struct device *d, u32 action) {
-    (void)d; assert(action == NV_RS_PM_ACTION_STANDBY); ++teardowns; suspended = true; return 0;
+    (void)d; assert(action == NV_RS_PM_ACTION_STANDBY); ++teardowns; suspended = !teardown_error; return teardown_error;
 }
 static int nv_rs_pm_do_resume(struct device *d) { (void)d; if (suspended) ++resumes; suspended = false; return 0; }
 """
@@ -89,6 +90,12 @@ int main(void) {
     assert(nv_rs_pmops_suspend(&pdev.dev) == 0 && teardowns == 0);
     lost = true;
     assert(nv_rs_pmops_resume(&pdev.dev) == 0 && teardowns == 1 && resumes == 1);
+    /* it cannot be torn down: no success for a GPU whose GSP-RM is gone */
+    reset();
+    assert(nv_rs_pmops_suspend(&pdev.dev) == 0);
+    stopped = true; teardown_error = -EIO;
+    assert(nv_rs_pmops_resume(&pdev.dev) == -EIO && resumes == 0);
+    teardown_error = 0;
     /* the GPU answers, but its GSP-RM is gone */
     reset();
     assert(nv_rs_pmops_suspend(&pdev.dev) == 0 && teardowns == 0);

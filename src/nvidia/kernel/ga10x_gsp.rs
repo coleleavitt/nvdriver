@@ -4332,12 +4332,16 @@ impl Ga10xGsp {
         Ok(())
     }
 
-    /// `kflcnIsRiscvActive_HAL`.
-    /// GSP-RM was booted, has reported no fatal error, and its core is active.
+    /// GSP-RM was booted, has reported no fatal error, and its core is active. A register that cannot be read counts as
+    /// stopped.
     pub(crate) fn still_runs(&self) -> bool {
-        self.running && !self.fatal && self.rd(0) != u32::MAX && self.riscv_active()
+        let (reg, active) = fw::riscv_active_stat(self.fw_family);
+        self.running
+            && !self.fatal
+            && self.regs.try_rd(GSP + RV + reg).is_ok_and(|v| v != u32::MAX && v & active != 0)
     }
 
+    /// `kflcnIsRiscvActive_HAL`.
     fn riscv_active(&self) -> bool {
         let (reg, active) = fw::riscv_active_stat(self.fw_family);
         self.frd(GSP, RV + reg) & active != 0

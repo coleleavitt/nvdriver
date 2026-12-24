@@ -1045,7 +1045,8 @@ static int nv_rs_pmops_resume(struct device *dev)
     if (owner && !nv_rs_gpu_pm_is_suspended(nv_rs_gpu_owner_state(owner)) &&
         nv_rs_gpu_owner_runtime_active(owner) && !nv_rs_pm_session_alive(pdev, owner)) {
         dev_err(dev, "the GPU did not stay powered during suspend-to-idle\n");
-        (void)nv_rs_pm_do_suspend(dev, NV_RS_PM_ACTION_STANDBY);
+        if (nv_rs_pm_do_suspend(dev, NV_RS_PM_ACTION_STANDBY))
+            return -EIO;
     }
     return nv_rs_pm_do_resume(dev) ? -EIO : 0;
 }
