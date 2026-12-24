@@ -197,6 +197,14 @@ void nv_rs_rmapi_kvfree(void *ptr) { free(ptr); }
 void nv_rs_acpi_invalidate_gpu(u32) {}
 void nv_rs_uvm_vid_area_ending(u32) {}
 bool nv_rs_gsp_sleep_selftest(void) { return false; }
+void *nv_rs_uvm_dev_get(u32) { return NULL; }
+void nv_rs_uvm_write32(void *cpu, u32 offset, u32 value)
+{
+    if (cpu) {
+        u32 *p = (u32 *)((uint8_t *)cpu + offset);
+        *p = value;
+    }
+}
 /* Errors reported through nv_rs_ga10x_error, counted for the release tests. */
 static unsigned long ga10x_errors;
 static u64 ga10x_error_code;
@@ -337,6 +345,12 @@ bool nv_rs_os_capable_admin(void) { return false; }
 bool nv_rs_os_capable_nice(void) { return false; }
 void nv_rs_os_sleep_us(u32) {}
 u32 nv_rs_os_tgid(void) { return (u32)getpid(); }
+static int nv_rs_test_tgid_sentinel;
+void *nv_rs_rmapi_current_tgid(bool retain)
+{
+    (void)retain;
+    return &nv_rs_test_tgid_sentinel;
+}
 int nv_rs_rmapi_engine_events(u32, u32) { return 0; }
 void nv_rs_rmapi_engine_events_later(void) {}
 bool nv_rs_rmapi_lock_is_contended(void) { return false; }
@@ -757,11 +771,26 @@ void nv_rs_uvm_procfs_remove_gpu(u32)
 void nv_rs_uvm_fault_poll_r620_abandon(void) { }
 void nv_rs_uvm_hmm_tree_gone(u32 gpu_id, u64 va_space) { (void)gpu_id; (void)va_space; }
 void nv_rs_uvm_hmm_tree_held(u32 gpu_id, u64 va_space) { (void)gpu_id; (void)va_space; }
-bool nv_rs_uvm_hmm_range_taken(u32 gpu_id, u64 va_space, u64 start, u64 end) { (void)gpu_id; (void)va_space; (void)start; (void)end; return true; }
+static _Thread_local bool fail_uvm_hmm_range_taken;
+static _Thread_local u32 uvm_hmm_ranges_taken;
+/* While set, no retirement of the pageable pages under a new range is confirmed. */
+void nv_rs_test_fail_uvm_hmm_range_taken(bool fail) { fail_uvm_hmm_range_taken = fail; }
+u32 nv_rs_test_uvm_hmm_ranges_taken(void) { return uvm_hmm_ranges_taken; }
+bool nv_rs_uvm_hmm_range_taken(u32 gpu_id, u64 va_space, u64 start, u64 end)
+{
+    (void)gpu_id;
+    (void)va_space;
+    (void)start;
+    (void)end;
+    uvm_hmm_ranges_taken++;
+    return !fail_uvm_hmm_range_taken;
+}
 void nv_rs_uvm_hmm_tree_lost(u32 gpu_id, u64 va_space) { (void)gpu_id; (void)va_space; }
 void nv_rs_uvm_hmm_gpu_quiesced(u32 gpu_id) { (void)gpu_id; }
 void nv_rs_uvm_gpu_unpublished(u32 gpu_id) { (void)gpu_id; }
-void nv_rs_uvm_schedule_deferred_drain(void) {}
+static u32 uvm_drains_scheduled;
+void nv_rs_uvm_schedule_deferred_drain(void) { uvm_drains_scheduled++; }
+u32 nv_rs_test_uvm_drains_scheduled(void) { return uvm_drains_scheduled; }
 
 #define UNEXPECTED_KERNEL_CALL(result, name, ...) \
     result name(__VA_ARGS__) \
@@ -851,7 +880,18 @@ int nv_rs_runtime_request_gr_reset(void *pci)
 }
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_sysmem_ptes, void *, u64, const u64 *, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_vram_ptes, void *, u64, u64, u64, u64, u32)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_ga10x_link_caps, void *, u32 *, u32 *, u32 *, u32 *, u32 *)
+/* Armed: a port without PCIe link registers. Every word reads 0, which the callers take as "not known". */
+static bool test_link_caps_armed = false;
+void nv_rs_test_link_caps_arm(bool armed) { test_link_caps_armed = armed; }
+void nv_rs_ga10x_link_caps(void *pci, u32 *gpu, u32 *root, u32 *gpu_ctrl_status, u32 *root_ctrl_status, u32 *irq)
+{
+    (void)pci;
+    if (!test_link_caps_armed) {
+        fputs("unexpected kernel call: nv_rs_ga10x_link_caps\n", stderr);
+        abort();
+    }
+    *gpu = *root = *gpu_ctrl_status = *root_ctrl_status = *irq = 0;
+}
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_arm, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_bind, void *, const struct nv_rs_irq_ops *, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_close, void *)

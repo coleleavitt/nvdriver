@@ -361,3 +361,81 @@ fn turing_580_single_region_reply_carves_the_stock_fb_region() {
     pma.patch_single_region_reply(&mut zero_total, 0, client_last);
     assert_eq!(zero_total, raw_reply());
 }
+
+/// Behavior pin for the `vram_limit_mb` desync: `patch_fb_info_v2_heap` answers
+/// `HEAP_SIZE = max(client extent, min(pma total, limit))`, but the `FB_GET_FB_REGION_INFO`
+/// (0x20801320) carve only ran when the limit was zero, so a limited card answered the region
+/// call with the raw GSP bound. This drives the real `PmaRegions::single_region` +
+/// `patch_single_region_reply` with boot's own client caps (limit, then stock total) and pins
+/// the fixed carve (`min(pma_total, limit)`) to HEAP_SIZE's pma term at every sampled limit,
+/// including limits at or above the card total. The old zero-guarded behavior is asserted
+/// alongside as the regression being fixed. The stock direction under the regkey still belongs
+/// to a capture run.
+#[test]
+fn vram_limit_fb_region_reply_matches_heap_size_pma_term() {
+    use crate::gpu::ga10x_gsp::{wr32, wr64};
+
+    // TU102 Quadro RTX 6000 (10de:1e30) static-info heap, stock 580.178.04.
+    let base = 0x8f4_0000u64;
+    let heap_limit = 0x5_f3b6_ffffu64;
+    let usable = heap_limit - base + 1;
+    let total = turing_total_from_usable(usable, true);
+    let pma = PmaRegions::single_region(base, heap_limit).unwrap();
+
+    let raw_reply = || {
+        let mut raw = [0u8; 0x388];
+        wr32(&mut raw, 0, 1).unwrap();
+        wr64(&mut raw, 8, base).unwrap();
+        wr64(&mut raw, 0x10, heap_limit).unwrap();
+        wr32(&mut raw, 0x20, 12).unwrap();
+        raw[0x24..=0x25].fill(1);
+        raw
+    };
+    let extent_of = |raw: &[u8]| {
+        let limit = u64::from_le_bytes(raw[0x10..0x18].try_into().unwrap());
+        limit - base + 1
+    };
+    let gib = |n: u64| n << 30;
+
+    for limit in [0u64, gib(8), gib(12), gib(16), gib(20), total, gib(24)] {
+        // HEAP_SIZE's own term (gsp_route.rs `patch_fb_info_v2_heap`): pma_total capped by limit.
+        let pma_eff = if limit == 0 { total } else { total.min(limit) };
+        // Boot's client region is capped by the limit (mem.init plans with vram_limit_mb), then by
+        // the stock total (`cap_client_to_stock_total`). Model the same two caps.
+        let stock_client_last = cap_client_extent(base, heap_limit, total);
+        let client_last = if limit == 0 {
+            stock_client_last
+        } else {
+            stock_client_last.min(base + limit - 1)
+        };
+        let client_extent = client_last - base + 1;
+        let heap_size = client_extent.max(pma_eff);
+
+        // The pre-fix behavior: the carve only ran when the limit was zero.
+        let mut pre_fix = raw_reply();
+        if limit == 0 {
+            pma.patch_single_region_reply(&mut pre_fix, total, client_last);
+        }
+        // This change: carve against min(pma_total, limit) under any limit.
+        let mut post_fix = raw_reply();
+        pma.patch_single_region_reply(&mut post_fix, pma_eff, client_last);
+
+        let (pre, post) = (extent_of(&pre_fix), extent_of(&post_fix));
+        if limit == 0 {
+            assert_eq!((pre, post), (total, total));
+        } else {
+            // the desync being fixed: the pre-fix reply left the raw GSP bound
+            assert_eq!(pre, usable);
+            assert_ne!(pre, heap_size);
+            // the carve agrees with HEAP_SIZE: extent == min(total, limit), and boot's own caps
+            // keep client_last at or under the carved limit, so the bottom-placement guard passes
+            assert_eq!(post, pma_eff);
+            assert_eq!(post, heap_size);
+        }
+        // Bottom-placed internal pool (client reaches one byte above any carve limit): the carve
+        // keeps the raw GSP bound for UVM, the safe documented direction.
+        let mut pushed = raw_reply();
+        pma.patch_single_region_reply(&mut pushed, pma_eff, base + pma_eff);
+        assert_eq!(extent_of(&pushed), usable);
+    }
+}

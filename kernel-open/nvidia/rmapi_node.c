@@ -370,6 +370,11 @@ void nv_rs_rmapi_node_lock(void)
 {
     nv_rs_rmapi_lock_acquire();
 }
+int nv_rs_rmapi_node_lock_interruptible(void);
+int nv_rs_rmapi_node_lock_interruptible(void)
+{
+    return nv_rs_rmapi_lock_acquire_interruptible();
+}
 int nv_rs_rmapi_node_trylock(void);
 int nv_rs_rmapi_node_trylock(void)
 {
@@ -11576,13 +11581,13 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     had_map = nv_rs_file_map_take(context->owner, &removed);
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    mutex_unlock(&nv_rs_rmapi_lock);
     if (had_map && removed.alloc_ptr) {
         if (removed.is_io)
             kvfree(removed.alloc_ptr);
         else
             nv_rs_rmapi_alloc_put(removed.alloc_ptr);
     }
-    mutex_unlock(&nv_rs_rmapi_lock);
     nv_rs_rmapi_dyn_bar1_release_file(context);
     nv_rs_rmapi_plat_io_release_file(file);
     nv_rs_rmapi_fast_nonstall_purge_owner(context->owner);

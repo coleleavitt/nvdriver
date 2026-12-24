@@ -48,6 +48,7 @@
 #include "hmm_adapter.h"
 
 #define NV_RS_UVM_MAP_EXTERNAL_ALLOCATION 0x21
+#define NV_RS_UVM_MIGRATE 0x33u
 struct nv_rs_external_map_diagnostic {
     const char *stage;
     s32 gpu_minor;
@@ -177,11 +178,20 @@ static bool nv_rs_uvm_proc_tree_exists(void)
  * pages before acquiring the RM node lock. The stock UVM bridge waits for the node lock
  * during page directory unset and channel stop with both rm_api and nv_rs_uvm_lock released. */
 void nv_rs_rmapi_node_lock(void);
+int nv_rs_rmapi_node_lock_interruptible(void);
 int nv_rs_rmapi_node_trylock(void);
 void nv_rs_rmapi_node_unlock(void);
 
 bool nv_rs_uvm_drain_deferred_work(void);
 extern void nv_rs_uvm_queue_backing_reclaim(bool retry);
+
+static int nv_rs_uvm_take_node_lock(bool interruptible)
+{
+    if (interruptible)
+        return nv_rs_rmapi_node_lock_interruptible();
+    nv_rs_rmapi_node_lock();
+    return 0;
+}
 
 /* Both locks, in the order above. A managed mmap can hold nv_rs_uvm_lock for seconds, so wait for it without
  * the RM node lock: holding that one meanwhile would stop every RM ioctl of every process. After a few lost
@@ -191,7 +201,8 @@ static int nv_rs_uvm_lock_with_node(bool interruptible)
     u32 tries;
 
     for (tries = 0; tries < 8; tries++) {
-        nv_rs_rmapi_node_lock();
+        if (nv_rs_uvm_take_node_lock(interruptible))
+            return -ERESTARTSYS;
         if (mutex_trylock(&nv_rs_uvm_lock))
             return 0;
         nv_rs_rmapi_node_unlock();
@@ -201,7 +212,8 @@ static int nv_rs_uvm_lock_with_node(bool interruptible)
             return -ERESTARTSYS;
         mutex_unlock(&nv_rs_uvm_lock);
     }
-    nv_rs_rmapi_node_lock();
+    if (nv_rs_uvm_take_node_lock(interruptible))
+        return -ERESTARTSYS;
     if (!interruptible) {
         mutex_lock(&nv_rs_uvm_lock);
     } else if (mutex_lock_interruptible(&nv_rs_uvm_lock)) {
@@ -1697,8 +1709,10 @@ static bool nv_rs_uvm_hmm_block_span(const struct nv_rs_hmm_block *block, u32 gp
  * range never shares an address with a live pageable translation. True when that is confirmed: every PTE there
  * cleared, and a TLB invalidate that covers them answered (also for a page held from an earlier unconfirmed
  * retirement). False leaves the blocks as they are (a held page keeps its slot, for the next retirement to retry):
- * the range is not created. The caller holds the RM API node lock and nv_rs_uvm_lock (a UVM ioctl), which keeps the
- * handle list. */
+ * the range is not created. The caller holds nv_rs_uvm_lock (a UVM ioctl), which keeps the handle list and the trees.
+ * The RM API node lock is not needed, and UVM_CREATE_EXTERNAL_RANGE comes without it: the PTE writes and the TLB
+ * invalidate are those of nv_rs_uvm_hmm_invalidate, under nv_rs_hmm_lock, which a GPU's end waits for before its record
+ * is freed (nv_rs_uvm_gpu_unpublished). */
 /* nv_rs_uvm_hmm_range_taken's first pass over one block: the block's pages of the range retired, *confirmed cleared
  * when a retirement is not confirmed, *held set when a page of the range is still held from an earlier one. */
 static void nv_rs_uvm_hmm_span_retire(struct nv_rs_hmm_block *block, u32 gpu_id, u64 va_space, u64 start, u64 end,
@@ -2803,39 +2817,136 @@ out:
 }
 
 /*
- * Returns false ONLY for UVM ioctls that are strictly host VA-space metadata
- * operations and never touch RM handles, GSP-RM, GPU teardown, page tables,
- * or rmapi_node state (protected by nv_rs_uvm_lock alone, while
- * drain_deferred_tlb_and_frees(false) uses non-blocking flush_gpu_tlb_trylock
- * to prevent lock-order inversion).
+ * Returns false ONLY for UVM ioctls that either:
+ * (a) are strictly host VA-space metadata/query operations and never touch RM
+ *     handles, GSP-RM, GPU teardown, page tables, or rmapi_node state (protected
+ *     by nv_rs_uvm_lock alone, while drain_deferred_tlb_and_frees(false) does
+ *     nothing when no flush is owed and no range is pending, tries non-blocking
+ *     flush_gpu_tlb_trylock otherwise, and returns 1 to escalate through the
+ *     two-phase RM-lock path ONLY if the calling file itself still owns an
+ *     unconfirmed deferred TLB flush or pending_free range (one that waits
+ *     only for a held page tree does not count: this lock cannot lift the
+ *     hold) so unrelated files never wait on another owner's flush failure), or
+ * (b) use the two-phase try_ioctl_without_rm() fast path (0x1f, 0x22, 0x42, and
+ *     0x17/0x49 until the VA space has the table they fill: that allocation can
+ *     enter direct reclaim and wait for a GPU that is ending, whose end holds
+ *     the RM lock and then takes nv_rs_uvm_lock),
+ *     which completes RM-free cases (empty UVM_FREE after UVM_UNMAP_EXTERNAL,
+ *     no-op/invalid UVM_UNMAP_EXTERNAL, migratable UVM_SET_RANGE_GROUP) under
+ *     nv_rs_uvm_lock alone and returns 1 with zero state mutation when RM lock
+ *     is needed (so nv_rs_uvm_ioctl drops nv_rs_uvm_lock and re-acquires
+ *     both through nv_rs_uvm_lock_with_node).
  *
- * [S] 580.178.04 OGKM evidence (zero uvm_rm_locked_call / uvm_va_space_down_read_rm /
- * nvUvmInterface* calls; hold only uvm_va_space_down_write or down_read):
- * - 0x2a UVM_SET_PREFERRED_LOCATION:   uvm_policy.c:322-454  (va_space.rs: ManagedPolicy only)
- * - 0x2b UVM_UNSET_PREFERRED_LOCATION: uvm_policy.c:456-501  (va_space.rs: ManagedPolicy only)
- * - 0x2c UVM_ENABLE_READ_DUPLICATION:  uvm_policy.c:949-954  (va_space.rs: ManagedPolicy only)
- * - 0x2d UVM_DISABLE_READ_DUPLICATION: uvm_policy.c:956-961  (va_space.rs: ManagedPolicy only)
- * - 0x2f UVM_UNSET_ACCESSED_BY:        uvm_policy.c:692-697  (va_space.rs: set_bit=false, no prefetch)
- * - 0x48 UVM_VALIDATE_VA_RANGE:        uvm_va_range.c:762-776 (va_space.rs: &self lookup only)
+ * [S] 580.178.04 & 620.73.04 OGKM evidence (zero uvm_rm_locked_call /
+ * uvm_va_space_down_read_rm / nvUvmInterface* calls; va_space lock only):
+ * - 0x30000001 UVM_INITIALIZE / 0x4b UVM_MM_INITIALIZE: uvm.c:1003-1004 (va_space.rs: the VA space's own
+ *   fields; nv_rs_uvm_ioctl's mmget_not_zero/mmgrab and handle fields need nv_rs_uvm_lock only. The shutdown that
+ *   ends the association stops channels and runs in nv_rs_uvm_release, under both locks)
+ * - 0x17/0x18/0x28/0x29 range-group metadata: uvm_range_group.c:88,140,470
+ * - 0x27 pageable mem access: uvm.c:989 (va_space.rs: the VA space's flag and an atomic count)
+ * - 0x2a..0x2d, 0x2f policy updates: uvm_policy.c:322-501, 692-697, 949-961
+ * - 0x36/0x37 system-wide atomics: uvm_policy.c:963 (va_space.rs: gpu flag only)
+ * - 0x45 clean up zombie resources: uvm_va_range.c:745 (va_space.rs: no-op)
+ * - 0x47 populate pageable: uvm_populate_pageable.c:183 (va_space.rs: bounds check)
+ * - 0x48 validate VA range: uvm_va_range.c:762-776
+ * - 0x49 create external range: uvm_map_external.c:590-626 (va_space.rs: insert only; the pageable pages it takes
+ *   the addresses from are retired under nv_rs_hmm_lock, as the CPU invalidation callback does)
+ * - 0x4a map external sparse: uvm_map_external.c:1171 (va_space.rs: range/gpu check)
+ * - 0x50 discard (flags != 1): uvm_policy.c:1059 (no GPU PTE unmap when flags != 1)
+ * - 0x51 query residency: 620.73.04 uvm_va_range.c:1215 (va_space / no RM calls)
+ * - 0x33 migrate (length == 0): uvm_migrate.c:878 (validation + host semaphore only)
+ * - 0x01..0x14, 0x23, 0x38..0x40, 0x43, 0x4c, 0x4d, 0x4f, 0x7ff: tools/MPS/legacy VA
  *
- * All other opcodes — including 0x2e (UVM_SET_ACCESSED_BY -> managed_prefetch_gpu),
- * 0x17/0x18/0x28/0x29 (range groups), 0x49 (UVM_CREATE_EXTERNAL_RANGE),
- * 0x4e (UVM_ALLOC_DEVICE_P2P -> stock uvm_va_range_device_p2p.c:515 calls RM),
- * and 0x51 (R615+ query residency) — keep nv_rs_rmapi_node_lock held.
+ * RM/GPU/page-table opcodes — 0x19..0x1e, 0x21, 0x25, 0x26, 0x2e, 0x33 (length > 0),
+ * 0x35, 0x41, 0x44, 0x46 (looks the GPU up in the RM API node's table to ask whether it still services pageable
+ * faults), 0x4e (stock uvm_va_range_device_p2p.c:515 calls RM), 0x50 (flags == 1), and 0x52..0x55 (dma-buf) —
+ * always acquire nv_rs_rmapi_node_lock up front.
  */
-static bool nv_rs_uvm_cmd_needs_rm_lock(unsigned int cmd)
+static bool nv_rs_uvm_cmd_needs_rm_lock(unsigned int cmd, const u8 *buf, size_t size)
 {
     switch (cmd) {
+    case NV_RS_UVM_INITIALIZE:
+    case NV_RS_UVM_MM_INITIALIZE:
+    case 0x01: /* UVM_RESERVE_VA */
+    case 0x02: /* UVM_RELEASE_VA */
+    case 0x03: /* UVM_REGION_COMMIT */
+    case 0x04: /* UVM_REGION_DECOMMIT */
+    case 0x05: /* UVM_REGION_SET_STREAM */
+    case 0x06: /* UVM_SET_STREAM_RUNNING */
+    case 0x07: /* UVM_SET_STREAM_STOPPED */
+    case 0x09: /* UVM_RUN_TEST */
+    case 0x0a: /* UVM_ADD_SESSION */
+    case 0x0b: /* UVM_REMOVE_SESSION */
+    case 0x0c: /* UVM_ENABLE_COUNTERS */
+    case 0x0d: /* UVM_MAP_COUNTER */
+    case 0x0e: /* UVM_CREATE_EVENT_QUEUE */
+    case 0x0f: /* UVM_REMOVE_EVENT_QUEUE */
+    case 0x10: /* UVM_MAP_EVENT_QUEUE */
+    case 0x11: /* UVM_EVENT_CTRL */
+    case 0x12: /* UVM_REGISTER_MPS_SERVER */
+    case 0x13: /* UVM_REGISTER_MPS_CLIENT */
+    case 0x14: /* UVM_GET_GPU_UUID_TABLE */
+    case 0x17: /* UVM_CREATE_RANGE_GROUP (two-phase: escalates to allocate its tables) */
+    case 0x18: /* UVM_DESTROY_RANGE_GROUP */
+    case 0x1f: /* UVM_SET_RANGE_GROUP (two-phase: escalates if non-migratable) */
+    case 0x22: /* UVM_FREE (two-phase: escalates if active maps/sempool/sked) */
+    case 0x23: /* UVM_MEM_MAP */
+    case 0x27: /* UVM_PAGEABLE_MEM_ACCESS */
+    case 0x28: /* UVM_PREVENT_MIGRATION_RANGE_GROUPS */
+    case 0x29: /* UVM_ALLOW_MIGRATION_RANGE_GROUPS */
     case 0x2a: /* UVM_SET_PREFERRED_LOCATION */
     case 0x2b: /* UVM_UNSET_PREFERRED_LOCATION */
     case 0x2c: /* UVM_ENABLE_READ_DUPLICATION */
     case 0x2d: /* UVM_DISABLE_READ_DUPLICATION */
     case 0x2f: /* UVM_UNSET_ACCESSED_BY (never calls RM / managed_prefetch_gpu) */
+    case 0x36: /* UVM_ENABLE_SYSTEM_WIDE_ATOMICS */
+    case 0x37: /* UVM_DISABLE_SYSTEM_WIDE_ATOMICS */
+    case 0x38: /* UVM_TOOLS_INIT_EVENT_TRACKER */
+    case 0x39: /* UVM_TOOLS_SET_NOTIFICATION_THRESHOLD */
+    case 0x3a: /* UVM_TOOLS_EVENT_QUEUE_ENABLE_EVENTS */
+    case 0x3b: /* UVM_TOOLS_EVENT_QUEUE_DISABLE_EVENTS */
+    case 0x3c: /* UVM_TOOLS_ENABLE_COUNTERS */
+    case 0x3d: /* UVM_TOOLS_DISABLE_COUNTERS */
+    case 0x3e: /* UVM_TOOLS_READ_PROCESS_MEMORY */
+    case 0x3f: /* UVM_TOOLS_WRITE_PROCESS_MEMORY */
+    case 0x40: /* UVM_TOOLS_GET_PROCESSOR_UUID_TABLE */
+    case 0x42: /* UVM_UNMAP_EXTERNAL (two-phase: escalates if maps overlap) */
+    case 0x43: /* UVM_TOOLS_FLUSH_EVENTS */
+    case 0x45: /* UVM_CLEAN_UP_ZOMBIE_RESOURCES */
+    case 0x47: /* UVM_POPULATE_PAGEABLE */
     case 0x48: /* UVM_VALIDATE_VA_RANGE */
+    case 0x49: /* UVM_CREATE_EXTERNAL_RANGE (two-phase: escalates to allocate its table) */
+    case 0x4a: /* UVM_MAP_EXTERNAL_SPARSE */
+    case 0x4c: /* UVM_TOOLS_INIT_EVENT_TRACKER_V2 */
+    case 0x4d: /* UVM_TOOLS_GET_PROCESSOR_UUID_TABLE_V2 */
+    case 0x4f: /* UVM_CLEAR_ALL_ACCESS_COUNTERS */
+    case 0x51: /* UVM_QUERY_RESIDENCY */
+    case 0x7ff: /* UVM_IS_8_SUPPORTED */
         return false;
+    case NV_RS_UVM_MIGRATE:
+        if (size >= 16) {
+            u64 len;
+            memcpy(&len, buf + 8, sizeof(len));
+            return len != 0;
+        }
+        return true;
+    case 0x50: /* UVM_DISCARD: only flags==1 (UVM_DISCARD_FLAGS_UNMAP) touches GPU PTEs */
+        if (size >= 24) {
+            u64 flags;
+            memcpy(&flags, buf + 16, sizeof(flags));
+            return flags == 1;
+        }
+        return true;
     default:
         return true;
     }
+}
+
+static int nv_rs_uvm_lock_ioctl_interruptible(bool need_rm_lock)
+{
+    if (need_rm_lock)
+        return nv_rs_uvm_lock_with_node(true);
+    return mutex_lock_interruptible(&nv_rs_uvm_lock) ? -ERESTARTSYS : 0;
 }
 
 static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
@@ -2849,8 +2960,7 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
     bool mm_same = false;
     bool proc_checked = false, proc_exists = false;
     unsigned int proc_gen = 0;
-    bool need_rm_lock;
-    bool mm_live = false;
+    bool need_rm_lock, was_mm, had_mm_association;
     bool log_runtime, have_status = false;
     size_t size = 0, status_off = 0;
     u8 stack_buf[128];
@@ -2889,61 +2999,57 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
             }
         }
     }
-    need_rm_lock = nv_rs_uvm_cmd_needs_rm_lock(cmd);
+    need_rm_lock = nv_rs_uvm_cmd_needs_rm_lock(cmd, buf, size);
     for (;;) {
-        rc = need_rm_lock ? nv_rs_uvm_lock_with_node(true) : mutex_lock_interruptible(&nv_rs_uvm_lock);
-        if (rc) {
-            if (target_file)
-                fput(target_file);
-            if (buf != stack_buf)
-                kvfree(buf);
-            return -ERESTARTSYS;
+        if (nv_rs_uvm_lock_ioctl_interruptible(need_rm_lock))
+            goto out_interrupted;
+        if (cmd == NV_RS_UVM_REGISTER_GPU && !nv_rs_uvm_proc_live) {
+            if (!proc_checked || proc_gen != nv_rs_uvm_proc_gen) {
+                /* Path lookup can block, so drop both locks for it. If the built-in tree is
+                 * created or removed meanwhile, the result may describe that tree: look again. */
+                proc_gen = nv_rs_uvm_proc_gen;
+                mutex_unlock(&nv_rs_uvm_lock);
+                if (need_rm_lock)
+                    nv_rs_rmapi_node_unlock();
+                proc_exists = nv_rs_uvm_proc_tree_exists();
+                proc_checked = true;
+                continue;
+            }
+            nv_rs_uvm_proc_exists = proc_exists;
         }
-        if (cmd != NV_RS_UVM_REGISTER_GPU || nv_rs_uvm_proc_live ||
-            (proc_checked && proc_gen == nv_rs_uvm_proc_gen)) {
-            if (proc_checked && !nv_rs_uvm_proc_live)
-                nv_rs_uvm_proc_exists = proc_exists;
-            break;
-        }
-
-        /* Path lookup can block, so drop both locks for it. If the built-in tree is
-         * created or removed meanwhile, the result may describe that tree: look again. */
-        proc_gen = nv_rs_uvm_proc_gen;
-        mutex_unlock(&nv_rs_uvm_lock);
-        if (need_rm_lock)
-            nv_rs_rmapi_node_unlock();
-        proc_exists = nv_rs_uvm_proc_tree_exists();
-        proc_checked = true;
-    }
-    if (other_handle && other_handle->mm) {
-        /* uvm_api_mm_initialize: a user reference on the VA space's mm, kept only if the call binds it */
-        mm_live = mmget_not_zero(other_handle->mm);
-        if (mm_live)
+        /* uvm_api_mm_initialize: a user reference on the VA space's mm, kept only if the call binds it. It is taken
+         * once: the second pass keeps the one of the first (other_handle->mm only ever goes from NULL to one mm and
+         * back, and the VA space refuses every later bind once it is back). */
+        if (!put_mm && other_handle && other_handle->mm && mmget_not_zero(other_handle->mm))
             put_mm = other_handle->mm;
-    }
-    {
-        bool was_mm = nv_rs_uvm_file_is_mm(handle->state);
-        bool had_mm_association = nv_rs_uvm_file_mm_enabled(handle->state);
-
-        rc = nv_rs_uvm_file_ioctl(handle->state, cmd, buf, size, mm_same, mm_other, mm_live,
+        /* Read again in each pass: another thread can bind or initialize this file while no lock is held. */
+        was_mm = nv_rs_uvm_file_is_mm(handle->state);
+        had_mm_association = nv_rs_uvm_file_mm_enabled(handle->state);
+        rc = nv_rs_uvm_file_ioctl(handle->state, cmd, buf, size, mm_same, mm_other, put_mm != NULL,
                                   &diagnostic, need_rm_lock);
-        if (cmd == NV_RS_UVM_MM_INITIALIZE && put_mm && !was_mm && nv_rs_uvm_file_is_mm(handle->state)) {
-            /* bound: this file now holds the user reference and the VA-space file */
-            spin_lock(&other_handle->mm_lock);
-            other_handle->mm_alive = true;
-            spin_unlock(&other_handle->mm_lock);
-            handle->mm_uvm_file = target_file;
-            target_file = NULL;
-            put_mm = NULL;
-        }
-        /* uvm_va_space_mm_register, once, by the UVM_INITIALIZE that created the VA space: a repeated one on the
-         * same file answers from the existing VA space and registers nothing (uvm_api_initialize) */
-        if (cmd == NV_RS_UVM_INITIALIZE && !had_mm_association && current->mm &&
-            nv_rs_uvm_file_mm_enabled(handle->state)) {
-            mmgrab(current->mm);
-            handle->mm = current->mm;
-            register_mm = nv_rs_uvm_file_pageable_access(handle->state) ? current->mm : NULL;
-        }
+        if (rc != 1 || need_rm_lock)
+            break;
+        /* Two-phase escalation: the first pass changed nothing. Drop nv_rs_uvm_lock before taking
+         * nv_rs_rmapi_node_lock to preserve strict RM -> UVM lock order. */
+        mutex_unlock(&nv_rs_uvm_lock);
+        need_rm_lock = true;
+    }
+    if (cmd == NV_RS_UVM_MM_INITIALIZE && put_mm && !was_mm && nv_rs_uvm_file_is_mm(handle->state)) {
+        /* bound: this file now holds the user reference and the VA-space file */
+        spin_lock(&other_handle->mm_lock);
+        other_handle->mm_alive = true;
+        spin_unlock(&other_handle->mm_lock);
+        handle->mm_uvm_file = target_file;
+        target_file = NULL;
+        put_mm = NULL;
+    }
+    /* uvm_va_space_mm_register, once, by the UVM_INITIALIZE that created the VA space: a repeated one on the
+     * same file answers from the existing VA space and registers nothing (uvm_api_initialize) */
+    if (cmd == NV_RS_UVM_INITIALIZE && !had_mm_association && current->mm &&
+        nv_rs_uvm_file_mm_enabled(handle->state)) {
+        mmgrab(current->mm);
+        handle->mm = current->mm;
+        register_mm = nv_rs_uvm_file_pageable_access(handle->state) ? current->mm : NULL;
     }
     /* Resolve the per-file layout under the lock, then read the final status after tools copy. */
     log_runtime = nv_rs_runtime_engines();
@@ -3004,6 +3110,15 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
     if (buf != stack_buf)
         kvfree(buf);
     return rc;
+
+out_interrupted:
+    if (put_mm)
+        mmput(put_mm);
+    if (target_file)
+        fput(target_file);
+    if (buf != stack_buf)
+        kvfree(buf);
+    return -ERESTARTSYS;
 }
 
 #ifdef CONFIG_COMPAT

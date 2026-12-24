@@ -31,6 +31,15 @@ TARGETS = {
 }
 
 
+# The node-lock wrappers of kernel-open/nvidia/rmapi_node.c, all of them.
+LOCK_WRAPPERS = {
+    'lock': 'nv_rs_rmapi_node_lock',
+    'lock_interruptible': 'nv_rs_rmapi_node_lock_interruptible',
+    'trylock': 'nv_rs_rmapi_node_trylock',
+    'unlock': 'nv_rs_rmapi_node_unlock',
+}
+
+
 def resolve(nm_output):
     symbols = []
     for line in nm_output.splitlines():
@@ -46,29 +55,23 @@ def resolve(nm_output):
             missing.append(name)
         else:
             ambiguous[name] = matches
-    # Keep hold pairing separate from inclusive function durations. All three
+    # Keep hold pairing separate from inclusive function durations. All four
     # wrappers must be resolved uniquely; direct mutex callers are invisible.
-    lock_group = {}
-    for key, symbol in (('lock', 'nv_rs_rmapi_node_lock'),
-                        ('trylock', 'nv_rs_rmapi_node_trylock'),
-                        ('unlock', 'nv_rs_rmapi_node_unlock')):
-        if symbols.count(symbol) == 1:
-            lock_group[key] = symbol
+    lock_group = {key: symbol for key, symbol in LOCK_WRAPPERS.items()
+                  if symbols.count(symbol) == 1}
     return {'targets': targets, 'missing': missing, 'ambiguous': ambiguous,
-            'lock_hold_available': len(lock_group) == 3,
+            'lock_hold_available': len(lock_group) == len(LOCK_WRAPPERS),
             'lock_hold_targets': lock_group}
 
 
 def lock_hold_program(plan):
     group = plan.get('lock_hold_targets', {})
-    expected = {'lock': 'nv_rs_rmapi_node_lock', 'trylock': 'nv_rs_rmapi_node_trylock',
-                'unlock': 'nv_rs_rmapi_node_unlock'}
     if not plan.get('lock_hold_available', False):
         return []
-    if group != expected or plan['targets'].get('rmapi_lock_wrapper') != expected['lock']:
+    if group != LOCK_WRAPPERS or plan['targets'].get('rmapi_lock_wrapper') != LOCK_WRAPPERS['lock']:
         raise ValueError('unexpected lock-hold probe target')
     # Start at a successful return, stop before unlock. Never interpret a
-    # failed trylock as ownership. Unexpected acquisition or release counts
+    # failed trylock or an interrupted wait as ownership. Unexpected acquisition or release counts
     # invalidate complete pairing; no cross-thread or nested inference.
     acquire = """@wrapper_acquired = count();
     if (@wrapper_held_since[tid(init)] != 0) {
@@ -79,6 +82,12 @@ def lock_hold_program(plan):
     return [f"""kretprobe:nvidia_rs:{group['lock']}
 {{
     {acquire}
+}}
+kretprobe:nvidia_rs:{group['lock_interruptible']}
+{{
+    if (retval == 0) {{
+        {acquire}
+    }} else {{ @wrapper_interrupted = count(); }}
 }}
 kretprobe:nvidia_rs:{group['trylock']}
 {{

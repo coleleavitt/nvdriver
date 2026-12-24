@@ -630,6 +630,49 @@ a new entry starts at SD-26.
 - **Code**: `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_page_prot`, comment `stock divergence SD-78`).
 - **Status**: Open.
 
+### SD-92: an unmap that cannot be completed on the GPU refuses the file's UVM calls, except teardown
+
+- **Stock**: a TLB invalidate is a push, and whoever depends on it waits for its tracker without a limit
+  (`uvm_tracker_wait`, 580.178.04 `uvm_tracker.c:331`). The wait ends early only on a global fatal error
+  (`uvm_tracker_check_errors`, `uvm_tracker.c:388`); a channel error becomes one (`uvm_channel_check_errors`,
+  `uvm_channel.c`; `uvm_global_set_fatal_error`, `uvm_global.h`). From then on every command of every process gets that
+  status in `rmStatus` before its handler runs, also `UVM_FREE` and the unregister commands (`UVM_ROUTE_CMD_*`,
+  `uvm_api.h:45-107`), `uvm_open` and `uvm_mmap` fail with its errno (`uvm.c`), and only `UVM_DEINITIALIZE`, munmap and
+  the file close go on. It is never cleared without the builtin tests.
+- **nvdriver**: an invalidate that fails after an munmap or an eager managed mapping stays owed by the file, and so
+  does the removal of an unmapped managed range's PTEs when it fails (no memory for a split, a table write). The file's
+  next UVM command tries both again, with the RM node lock if needed. If something is still owed then, `rmStatus` is
+  `NV_ERR_TIMEOUT` (0x65) and the handler does not run. The system call returns 0.
+  - Only the file that owes something is refused, and `UVM_MM_INITIALIZE` when its target file does.
+  - Teardown (`ioctl::is_teardown`) runs: `UVM_FREE`, `UVM_UNMAP_EXTERNAL`, `UVM_UNREGISTER_CHANNEL`,
+    `UVM_UNREGISTER_GPU_VASPACE`, `UVM_UNREGISTER_GPU`, `UVM_DISABLE_PEER_ACCESS`, `UVM_DESTROY_RANGE_GROUP`,
+    `UVM_CLEAN_UP_ZOMBIE_RESOURCES`.
+  - The refusal ends when every removal and invalidate the file owes is done, on all its GPUs, or the program has
+    unregistered the GPU VA spaces that owe them. The removal of such a space may still be retried then, and the pages
+    wait for it, but its channels have stopped, so nothing uses its stale translations.
+  - A range that waits only for a held page tree (a channel or the page directory's removal was not confirmed), or for
+    one whose tables went with the GPU's video memory (after a system sleep, SD-48), refuses nothing: no retry can help.
+    If another tree of the file still owes the range a PTE removal or an invalidate, that refuses as above.
+  - Such a range keeps its pages until the hold ends or the tree is gone. The hold can end first: when a GPU VA space
+    whose channels have stopped is unregistered and RM does not confirm the removal of its page directory
+    (`TreeHold::PendingUnset`), the drain removes the PTEs from that tree while the removal is retried, and frees the
+    pages once no other tree holds the range. A tree that lost its tables has to go first.
+  - `UVM_DEINITIALIZE` returns success before any of this, as in stock. `NV_RS_UVM_EXPORT_DMABUF`, nvdriver's own
+    command, has its own handler and is not refused: it changes no mapping, and RM checks the caller's right to the
+    memory.
+  - mmap is not refused: it runs under `mmap_lock`, where a busy RM node lock is normal and leaves an invalidate owed.
+- **Why**: a failed invalidate here is a timeout of one GPU and is retried, so it need not end UVM for every program. As
+  it is not final, the program must be able to clean up. The status is the one of an invalidate that timed out and not
+  `BUSY_RETRY`, although the same call can succeed later: libcuda repeats `UVM_REGISTER_GPU_VASPACE` and
+  `UVM_MM_INITIALIZE` at once and without a limit while it gets `BUSY_RETRY` (580.178.04 `0x44a2f9`, `0x449ead`;
+  620.85.02 `0x4e76b9`, `0x4e726d`), so `cuCtxCreate` on a healthy GPU would never return.
+- **Stock's likely reason**: "the driver should refuse to do anything other than try and clean up as much as possible"
+  (comment at `uvm_global_set_fatal_error`).
+- **Suspect it when**: UVM commands of one program keep returning `NV_ERR_TIMEOUT` while others work, or a program runs
+  on after a UVM error that would have stopped every program with stock.
+- **Code**: `src/nvidia/kernel/uvm_node.rs` (`nv_rs_uvm_file_ioctl`), `src/nvidia/src/uvm/ioctl.rs` (`is_teardown`).
+- **Status**: open.
+
 ### SD-84: an external sysmem mapping is looked up as a whole or in batches of up to 32 MiB, not per PTE buffer
 
 - **Stock**: 580.178.04 `uvm_map_external.c`. `uvm_pte_buffer_get` (`:133-210`) queries as many PTEs from RM as fit in
@@ -1563,6 +1606,21 @@ a new entry starts at SD-26.
 - **Suspect it when**: A truncated table or an oversized table with an active entry falls back to unclassified fan capability.
 - **Code**: `src/nvidia/src/rmapi/nvml_ctrl.rs` (`PerfGroupTable::fan_coolers_built`).
 - **Status**: Open.
+
+### SD-145: a GV100 with a fan is reported without one
+
+- **Stock:** 580.178.04 answers `0x2080852e` with the cooler mask and `0x2080852f` with the speed that it asks the PMU
+  for (`_nv057639rm` `0x463880`). On two Quadro GV100 NVML shows one fan at 27 to 45 %, 1,010 to 1,699 rpm.
+- **nvdriver:** answers `0x2080852e` with an empty mask and `0x2080852f` with NOT_SUPPORTED, as stock does for a board
+  without a fan. NVML and `nvidia-smi` show no fan. The register pair `0x200d8`/`0x200dc`, which gives the fan speed of
+  other chips here, is not read on GV100.
+- **Why:** the pair is not the GV100 fan's. On both boards it stayed at `0x010000d8`/0, "active, 0 %", while stock
+  turned the fan; a passive Tesla V100 holds the same words. No answer is better than a wrong speed, and the speed
+  from the PMU is not wired yet.
+- **Stock's likely reason:** not applicable: it has the PMU's answer.
+- **Suspect it when:** `nvidia-smi` shows `N/A` as the fan speed of a Quadro GV100.
+- **Code:** `src/nvidia/kernel/rmapi_node.rs` (`update_live_telemetry`), comment `stock divergence SD-145`.
+- **Status:** open until the PMU's cooler status is published.
 
 ### SD-94 — Fan Policy ROM inspection preflights the last token and entire table
 

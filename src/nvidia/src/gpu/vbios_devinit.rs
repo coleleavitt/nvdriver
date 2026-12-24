@@ -77,6 +77,8 @@ pub const REG_DEVINIT_COMPLETED: u32 = 0x2_240c;
 pub const DEVINIT_COMPLETED_BIT: u32 = 1 << 1;
 /// Image type passed to `_nv052043rm` by `_nv000286rm`.
 pub const PMU_IMAGE_TYPE_DEVINIT: u32 = 0xb;
+/// Image type passed to `_nv052043rm` by `_nv060122rm` (26cbe2).
+pub const PMU_IMAGE_TYPE_PREOS: u32 = 0xc;
 /// Maximum DMA buffer size checked by `_nv000288rm` (`< 0x10000`).
 pub const MAX_DEVINIT_DMA_BYTES: usize = 0x10000;
 /// Minimum PROM prefix covering image 0 + UEFI image 1 + image 2 Devinit ucode.
@@ -101,6 +103,8 @@ pub enum Error {
 pub struct DevinitImage {
     /// Physical offset in the raw PROM image where `FALCON_UCODE_DESC_V1` payload begins.
     pub ucode_rom_offset: usize,
+    /// Virtual entry point. `_nv000286rm` sends 0 for Devinit instead (2ab212).
+    pub entry: u32,
     pub imem_phys_base: u32,
     pub imem_load_size: u32,
     pub imem_virt_base: u32,
@@ -312,7 +316,19 @@ pub fn parse_devinit_from_acpi_rom(rom: &[u8]) -> Result<DevinitImage, Error> {
     parse_devinit_from_rom_impl(rom, true)
 }
 
-fn parse_devinit_from_rom_impl(rom: &[u8], honor_npde: bool) -> Result<DevinitImage, Error> {
+/// Parses the ROM's PreOS image, which runs the board while no driver does: application 1, target 1 (`_nv037435rm`
+/// 263903-26394d, `_nv060132rm`). It has no tables and no scripts (`_nv060141rm`). `None`: the ROM lists none.
+pub fn parse_preos_from_rom(rom: &[u8]) -> Result<Option<DevinitImage>, Error> {
+    Ok(find_pmu_ucode(rom, false, 1)?.map(|(image, ..)| image))
+}
+
+/// Finds `app` for target 1 in the ROM's PMU table. Returns its image with empty
+/// tables and scripts, its interface offset and the map for `logical_to_rom`.
+fn find_pmu_ucode(
+    rom: &[u8],
+    honor_npde: bool,
+    app: u8,
+) -> Result<Option<(DevinitImage, u32, usize, usize)>, Error> {
     let bit_pos = rom
         .windows(6)
         .position(|w| w == b"\xff\xb8BIT\x00")
@@ -353,8 +369,10 @@ fn parse_devinit_from_rom_impl(rom: &[u8], honor_npde: bool) -> Result<DevinitIm
     if tbl_ver != 1 || tbl_hs < 6 || tbl_es < 6 || tbl_ec == 0 {
         return Err(Error::NoPmuLookupTable);
     }
-    let mut devinit_desc_off = None;
-    for i in 0..tbl_ec {
+    let mut found = None;
+    // As in stock: a row past the ROM's end is skipped (2622ae), an unreadable image fails (263958), the last counts.
+    let rows = (rom.len() + tbl_es).saturating_sub(tbl_off + tbl_hs + 6) / tbl_es;
+    for i in 0..tbl_ec.min(rows) {
         let eoff = i
             .checked_mul(tbl_es)
             .and_then(|d| tbl_off.checked_add(tbl_hs)?.checked_add(d))
@@ -364,16 +382,23 @@ fn parse_devinit_from_rom_impl(rom: &[u8], honor_npde: bool) -> Result<DevinitIm
             .get(eoff.checked_add(1).ok_or(Error::Truncated)?)
             .ok_or(Error::Truncated)?;
         let data_off = rd32(rom, eoff.checked_add(2).ok_or(Error::Truncated)?)? as usize;
-        if app_id == 4 && tgt_id == 1 {
-            devinit_desc_off = Some(logical_to_rom(data_off, img0_len, uefi_skip));
-            break;
+        if app_id == app && tgt_id == 1 {
+            found = Some(read_pmu_ucode(
+                rom,
+                logical_to_rom(data_off, img0_len, uefi_skip),
+            )?);
         }
     }
-    let desc_off = devinit_desc_off.ok_or(Error::NoDevinitEntry)?;
+    Ok(found.map(|(image, interface_off)| (image, interface_off, img0_len, uefi_skip)))
+}
+
+/// The image behind one row of the PMU table, and its interface offset.
+fn read_pmu_ucode(rom: &[u8], desc_off: usize) -> Result<(DevinitImage, u32), Error> {
     let stored_sz = rd32(rom, desc_off)?;
     if stored_sz == 0 || (stored_sz & 1) != 0 {
         return Err(Error::BadUcodeDesc);
     }
+    let entry = rd32(rom, desc_off.checked_add(0x08).ok_or(Error::Truncated)?)?;
     let interface_off = rd32(rom, desc_off.checked_add(0x0c).ok_or(Error::Truncated)?)?;
     let imem_phys_base = rd32(rom, desc_off.checked_add(0x10).ok_or(Error::Truncated)?)?;
     let imem_load_size = rd32(rom, desc_off.checked_add(0x14).ok_or(Error::Truncated)?)?;
@@ -397,6 +422,39 @@ fn parse_devinit_from_rom_impl(rom: &[u8], honor_npde: bool) -> Result<DevinitIm
     if ucode_end > rom.len() || imem_rom_end > rom.len() || dmem_rom_end > rom.len() {
         return Err(Error::Truncated);
     }
+    Ok((
+        DevinitImage {
+            ucode_rom_offset,
+            entry,
+            imem_phys_base,
+            imem_load_size,
+            imem_virt_base,
+            imem_sec_base,
+            imem_sec_size,
+            dmem_offset,
+            dmem_phys_base,
+            dmem_load_size,
+            boot_status_dmem_off: None,
+            tables_dmem_off: 0,
+            tables_rom_off: 0,
+            tables_size: 0,
+            scripts_dmem_off: 0,
+            scripts_rom_off: 0,
+            scripts_size: 0,
+        },
+        interface_off,
+    ))
+}
+
+fn parse_devinit_from_rom_impl(rom: &[u8], honor_npde: bool) -> Result<DevinitImage, Error> {
+    let (image, interface_off, img0_len, uefi_skip) =
+        find_pmu_ucode(rom, honor_npde, 4)?.ok_or(Error::NoDevinitEntry)?;
+    let DevinitImage {
+        ucode_rom_offset,
+        dmem_offset,
+        dmem_phys_base,
+        ..
+    } = image;
     let iface_delta = interface_off
         .checked_sub(dmem_phys_base)
         .ok_or(Error::NoAppInterface)?;
@@ -467,15 +525,6 @@ fn parse_devinit_from_rom_impl(rom: &[u8], honor_npde: bool) -> Result<DevinitIm
         return Err(Error::Truncated);
     }
     Ok(DevinitImage {
-        ucode_rom_offset,
-        imem_phys_base,
-        imem_load_size,
-        imem_virt_base,
-        imem_sec_base,
-        imem_sec_size,
-        dmem_offset,
-        dmem_phys_base,
-        dmem_load_size,
         boot_status_dmem_off,
         tables_dmem_off,
         tables_rom_off,
@@ -483,6 +532,7 @@ fn parse_devinit_from_rom_impl(rom: &[u8], honor_npde: bool) -> Result<DevinitIm
         scripts_dmem_off,
         scripts_rom_off,
         scripts_size,
+        ..image
     })
 }
 
@@ -731,6 +781,14 @@ pub fn build_pmu_bl_desc(packed: &PackedDevinit, code_dma: u64, data_dma: u64) -
     desc[0x3c..0x40].copy_from_slice(&0u32.to_le_bytes());
     desc[0x40..0x48].copy_from_slice(&data_dma.to_le_bytes());
     desc[0x48..0x4c].copy_from_slice(&packed.data_buf_size.to_le_bytes());
+    desc
+}
+
+/// The descriptor `_nv060122rm` builds for the PreOS image (26cb76-26cbd7):
+/// the devinit one, with the image's own entry point instead of zero.
+pub fn build_preos_desc(packed: &PackedDevinit, entry: u32, code: u64, data: u64) -> [u8; 0x54] {
+    let mut desc = build_pmu_bl_desc(packed, code, data);
+    crate::le::set::u32(&mut desc, 0x3c, entry);
     desc
 }
 
@@ -1765,6 +1823,73 @@ mod tests {
         );
     }
 
+    /// A ROM without expansion headers that lists `apps` as (app, target,
+    /// descriptor offset), with one descriptor at 0x200 and its code at 0x230.
+    fn rom_with_pmu_table(apps: &[(u8, u8, u32)]) -> std::vec::Vec<u8> {
+        let mut rom = vec![0u8; 0x600];
+        rom[0x40..0x46].copy_from_slice(b"\xff\xb8BIT\x00");
+        rom[0x48..0x4b].copy_from_slice(&[12, 6, 1]);
+        rom[0x4c..0x52].copy_from_slice(&[0x70, 2, 4, 0, 0x80, 0]);
+        rom[0x80..0x84].copy_from_slice(&0x100u32.to_le_bytes());
+        rom[0x100..0x104].copy_from_slice(&[1, 6, 6, apps.len() as u8]);
+        for (index, &(app, target, offset)) in apps.iter().enumerate() {
+            let at = 0x106 + index * 6;
+            rom[at..at + 2].copy_from_slice(&[app, target]);
+            rom[at + 2..at + 6].copy_from_slice(&offset.to_le_bytes());
+        }
+        // Size, uncompressed size, entry, interface, code (physical, size,
+        // virtual, secure start, secure size), data (offset, physical, size).
+        let (code, data) = ([0u32, 0x2f0, 0x100, 0x200, 0x1f0], [0x2f0, 0, 0xc0]);
+        let words = [&[0x3b0, 0x3b0, 0x1234, 0], &code[..], &data].concat();
+        for (at, word) in (0x200..).step_by(4).zip(words) {
+            rom[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        rom[0x230..0x520].fill(0xc0);
+        rom[0x520..0x5e0].fill(0xda);
+        rom
+    }
+
+    #[test]
+    fn preos_image_is_app_1_target_1_with_its_own_entry() {
+        let rom = rom_with_pmu_table(&[(1, 0, 0x5f0), (4, 1, 0x5f0), (1, 1, 0x200)]);
+        let preos = parse_preos_from_rom(&rom).unwrap().unwrap();
+        assert_eq!((preos.ucode_rom_offset, preos.entry), (0x230, 0x1234));
+        // `_nv060141rm`: both buffers zeroed to 256 bytes, code and data only.
+        let (mut code, mut data) = (vec![0xa5; 0x400], vec![0xa5; 0x400]);
+        let packed = pack_devinit_buffers(&rom, &preos, &mut code, &mut data).unwrap();
+        assert_eq!((packed.code_buf_size, packed.data_buf_size), (0x300, 0x100));
+        let split = |b: &[u8], at: usize, byte| {
+            b[..at] == vec![byte; at] && b[at..] == vec![0; b.len() - at]
+        };
+        assert!(split(&code[..0x300], 0x2f0, 0xc0) && split(&data[..0x100], 0xc0, 0xda));
+        // `_nv060122rm`: words +20 to +48 of the descriptor.
+        let desc = build_preos_desc(&packed, preos.entry, 0x1_2345_6000, 0x2_3456_7000);
+        let mut expected = build_pmu_bl_desc(&packed, 0x1_2345_6000, 0x2_3456_7000);
+        let ranges = [0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0];
+        assert_eq!(expected[0x2c..0x40], ranges);
+        expected[0x3c..0x40].copy_from_slice(&0x1234u32.to_le_bytes());
+        assert_eq!(desc, expected);
+    }
+
+    #[test]
+    fn preos_lookup_tells_a_missing_image_from_a_bad_one() {
+        for apps in [&[(4, 1, 0x200)][..], &[(1, 0, 0x200)], &[(1, 2, 0x200)]] {
+            assert_eq!(parse_preos_from_rom(&rom_with_pmu_table(apps)), Ok(None));
+        }
+        let rom = rom_with_pmu_table(&[(1, 1, 0x200)]);
+        assert_eq!(parse_devinit_from_rom(&rom), Err(Error::NoDevinitEntry));
+        assert_eq!(parse_preos_from_rom(&rom[..0x5df]), Err(Error::Truncated));
+        assert_eq!(parse_preos_from_rom(&[0; 0x40]), Err(Error::NoBitHeader));
+        // Rows past the end of the ROM are skipped. Of several entries the last counts, but all must be readable.
+        let mut rom = rom_with_pmu_table(&[(1, 1, 0x1d0), (1, 1, 0x200)]);
+        rom.copy_within(0x200..0x230, 0x1d0);
+        rom[0x103] = 255;
+        let preos = parse_preos_from_rom(&rom).unwrap().unwrap();
+        assert_eq!(preos.ucode_rom_offset, 0x230);
+        rom[0x10a] = 1; // The first entry's offset, now 0x1_01d0.
+        assert_eq!(parse_preos_from_rom(&rom), Err(Error::Truncated));
+    }
+
     #[test]
     fn parses_real_gv100_prom_and_packs_devinit_buffers() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/physical/prom-b3.bin");
@@ -2023,6 +2148,7 @@ mod tests {
     fn pack_devinit_buffers_rejects_truncated_rom_slices_without_panicking() {
         let img = DevinitImage {
             ucode_rom_offset: 0x100,
+            entry: 0,
             imem_phys_base: 0,
             imem_load_size: 0x200,
             imem_virt_base: 0,

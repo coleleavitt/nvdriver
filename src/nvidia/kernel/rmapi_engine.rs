@@ -2564,7 +2564,9 @@ impl LiveEngine {
         pci_write32_checked(self.pci, offset, value)
     }
 
-    /// Evicts system-memory lines of this GPU's L2 before the pages behind them go away. In
+    /// Evicts system-memory lines of this GPU's L2 before the pages behind them go away
+    /// (stock `_memdescFreeInternal` / `memdescFree`) or before mapping GPU-cacheable external
+    /// system memory into UVM (stock `_nv046777rm` -> `_nv041642rm` -> `kmemsysCacheOp`). In
     /// stock (OGKM 580.178.04 [D]) `_memdescFreeInternal` (`mem_desc.c`, reached from
     /// `memdescFree`) runs `kmemsysCacheOp(FB_CACHE_SYSTEM_MEMORY, FB_CACHE_INVALIDATE)` for a
     /// GPU-cached system-memory descriptor, and `kmemsysCacheOp_GM200` promotes it to an evict:
@@ -2574,9 +2576,8 @@ impl LiveEngine {
     /// `0x2080130e` with flags `0x1d` reaches the three registers in that order.
     ///
     /// Stock goes on to the next register after one times out; so does this, and it returns the
-    /// first failure. Stock waits up to `GPU_TIMEOUT_DEFAULT` and frees the pages whatever the
-    /// status; here each register gets 10,000 reads (stock divergence SD-70). A failure is
-    /// logged here, on the engine that owns `pci`, and the caller frees the pages anyway.
+    /// first failure. Stock waits up to `GPU_TIMEOUT_DEFAULT`; here each register gets 10,000
+    /// reads (stock divergence SD-70). A failure is logged here, on the engine that owns `pci`.
     ///
     /// Ok when this engine does not own `gpu` (a GSP GPU has no live engine, a retired one has
     /// no register lease): there is nothing to evict through.
@@ -2592,7 +2593,7 @@ impl LiveEngine {
         if let Err(st) = first {
             crate::ga10x_gsp::error(
                 self.pci,
-                b"sysmem release: GPU L2 eviction failed\0",
+                b"sysmem: GPU L2 eviction failed\0",
                 u64::from(st.0),
                 0,
                 0,

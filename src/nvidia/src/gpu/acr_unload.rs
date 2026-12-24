@@ -103,6 +103,8 @@ const RESET_ALLOWED: u32 = 0x3c4;
 const DMA_WORDS: u32 = 0x10_ae00;
 const REG_10AE24: u32 = 0x10_ae24;
 const REG_1221FC: u32 = 0x12_21fc;
+/// Bit 24 is set before the PreOS image starts; its meaning is not known.
+const REG_137650: u32 = 0x13_7650;
 const BOOT0: u32 = 0;
 
 /// Services of other objects beyond those of the Load step. The PMU class
@@ -620,7 +622,7 @@ pub fn launch_hs<S: Services>(
     descriptor: &[u8; 0x54],
 ) -> Result<NvStatus, Error> {
     launch(
-        io, pack, workspace, scratch, state, pmu_state, inputs, descriptor, IMAGE_TYPE,
+        io, pack, workspace, scratch, state, pmu_state, inputs, descriptor, IMAGE_TYPE, true,
     )
 }
 
@@ -715,6 +717,7 @@ where
         &Inputs,
         &[u8; 0x54],
         u32,
+        bool,
     ) -> Result<NvStatus, Error>,
 {
     // `_nv000286rm` ignores the return from its PMU+310 callback and proceeds
@@ -731,14 +734,58 @@ where
         inputs,
         descriptor,
         super::vbios_devinit::PMU_IMAGE_TYPE_DEVINIT,
+        true,
     )?;
     let posted = super::vbios_devinit::is_gpu_posted(io);
     pmu_state.word_f60 = NO_IMAGE;
     Ok(if posted? { status } else { acr_load::GENERIC })
 }
 
-/// PMU+2e0, _nv052043rm(gpu, pmu, descriptor, 4, 1, 1, 0, 1, image_type, 0, 0).
-/// `scratch` holds the boot loader code and one small record.
+/// The register work of PMU PostUnload `_nv052515rm` (PMU+3a8) on a GV100: it starts the ROM's PreOS image, which then
+/// runs the fan, and leaves it running. `None`: a GPU flag makes stock leave the PMU alone (a1ab84-a1abdd). The caller
+/// must refuse other chips, GPU+90e and GPU+4de4's high byte, and wait for bit 8 of `MAILBOX0`: `OK` is only the start.
+/// `descriptor`: `build_preos_desc`. The image may read both buffers after the return.
+#[allow(clippy::too_many_arguments)]
+pub fn gv100_start_preos<S: Services>(
+    io: &mut S,
+    pack: &Pack<'_>,
+    workspace: &mut Workspace,
+    scratch: &mut [u8],
+    state: &mut PmuFalcon,
+    pmu_state: &mut PmuState,
+    inputs: &Inputs,
+    descriptor: &[u8; 0x54],
+) -> Result<Option<NvStatus>, Error> {
+    if inputs.gpu_69e4 == 1 || inputs.gpu_4de4 || !inputs.gpu.byte_915 || inputs.gpu.byte_918 {
+        return Ok(None);
+    }
+    // PMU+2d8, _nv052266rm: also forgets the word PMU+2d0 saved.
+    let falcon = pmu();
+    pmu_state.saved_mailbox = None;
+    let value = flcn::rd(io, &falcon, flcn::MAILBOX0)?;
+    flcn::wr(io, &falcon, flcn::MAILBOX0, value & !0x300)?;
+    // Slot +50 of the object at Pmgr+2d8, _nv049479rm on a GV100.
+    let value = io.read32(REG_137650)?;
+    io.write32(REG_137650, value | 1 << 24)?;
+    io.delay_us(10)?;
+    launch(
+        io,
+        pack,
+        workspace,
+        scratch,
+        state,
+        pmu_state,
+        inputs,
+        descriptor,
+        super::vbios_devinit::PMU_IMAGE_TYPE_PREOS,
+        false,
+    )
+    .map(Some)
+}
+
+/// PMU+2e0, _nv052043rm(gpu, pmu, descriptor, 4, 1, 1, 0, wait, image_type, 0, 0).
+/// `scratch` holds the boot loader code and one small record. Without `wait_for_halt`
+/// (argument 8, a1b5bb) it returns after the start and leaves IRQSCLR alone.
 #[allow(clippy::too_many_arguments)]
 fn launch<S: Services>(
     io: &mut S,
@@ -750,6 +797,7 @@ fn launch<S: Services>(
     inputs: &Inputs,
     descriptor: &[u8; 0x54],
     image_type: u32,
+    wait_for_halt: bool,
 ) -> Result<NvStatus, Error> {
     pmu_state.dma_addresses_published = false;
     let falcon = pmu();
@@ -826,9 +874,13 @@ fn launch<S: Services>(
     flcn::wr(io, &falcon, flcn::CPUCTL, value | flcn::CPUCTL_STARTCPU)?;
     pmu_state.byte_42f = true;
     pmu_state.word_f60 = image_type;
-    let (status, stopped) = wait_acr_stop(io, &falcon, hold, release)?;
+    let (status, stopped) = if wait_for_halt {
+        wait_acr_stop(io, &falcon, hold, release)?
+    } else {
+        (NvStatus::OK, false)
+    };
     pmu_state.stop_confirmed = stopped;
-    if status == NvStatus::OK {
+    if wait_for_halt && status == NvStatus::OK {
         flcn::wr(io, &falcon, IRQSCLR, 0x10)?;
         pmu_state.byte_42f = false;
     }
@@ -981,6 +1033,7 @@ fn unlock<S: Services>(
             inputs,
             &descriptor,
             IMAGE_TYPE,
+            true,
         )?;
         if status != NvStatus::OK {
             break 'run status;

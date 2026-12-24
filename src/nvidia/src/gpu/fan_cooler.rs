@@ -26,6 +26,7 @@ const PWM_SHARED_MASK: u32 = 0x1fff;
 /// Decodes live fan PWM duty cycle from `NV_THERM_PWM0_SHARED` (`0x200d8`) and
 /// `NV_THERM_PWM1_SHARED` (`0x200dc`) as a `UFXP16_16` fraction in `0..=0x10000`
 /// (matching `NV2080_CTRL_FAN_COOLER_STATUS_ACTIVE_PWM` `levelCurrent`/`levelTarget`).
+/// Not for GV100: its fan is not on this pair, which reads as a valid 0 % there.
 ///
 /// Returns `None` on PRI errors, when `PWM0` bit 24 is clear (e.g., headless
 /// passively cooled boards), or when the period field is zero.

@@ -9,6 +9,19 @@ import unittest
 from pathlib import Path
 
 
+def run_c_harness(name: str, source: str, extra_cflags: tuple[str, ...] = ()) -> None:
+    cc = os.environ.get("CC", "cc")
+    with tempfile.TemporaryDirectory() as tmp:
+        src = Path(tmp) / f"{name}.c"
+        exe = Path(tmp) / name
+        src.write_text(source, encoding="utf-8")
+        subprocess.run(
+            [cc, "-Wall", "-Wextra", "-Werror", *extra_cflags, str(src), "-o", str(exe)],
+            check=True,
+        )
+        subprocess.run([str(exe)], check=True)
+
+
 ROOT = Path(os.environ.get("NV_RS_TEST_ROOT", Path(__file__).resolve().parents[2])).resolve()
 SOURCE = ROOT / "src/nvidia/kernel/uvm_interface_ffi.rs"
 DISPATCH = ROOT / "src/nvidia/src/uvm/interface_dispatch.rs"
@@ -1679,7 +1692,7 @@ class TestNodeLockOrder(unittest.TestCase):
             return raw_c[s:e]
 
         part_lock_with_node = slice_span(
-            "static int nv_rs_uvm_lock_with_node(",
+            "static int nv_rs_uvm_take_node_lock(",
             "bool nv_rs_uvm_drain_deferred_work(",
         )
         part_vm_flags = "".join(
@@ -1838,6 +1851,7 @@ static int mutex_lock_interruptible(struct mutex *m) {
 }
 static void mutex_unlock(struct mutex *m) { assert(m->locked); m->locked = 0; }
 static void nv_rs_rmapi_node_lock(void) { assert(!g_rmapi_lock); g_rmapi_lock = 1; }
+static int nv_rs_rmapi_node_lock_interruptible(void) { nv_rs_rmapi_node_lock(); return 0; }
 static void nv_rs_rmapi_node_unlock(void) { assert(g_rmapi_lock); g_rmapi_lock = 0; }
 static bool nv_rs_runtime_engines(void) { return false; }
 
@@ -3127,6 +3141,1032 @@ int main(void) {
                 self.assertEqual(comp.returncode, 0, f"{label} compile failed:\n{comp.stderr}")
                 run = subprocess.run([str(exe)], capture_output=True, text=True)
                 self.assertEqual(run.returncode, 0, f"{label} harness failed:\n{run.stderr}")
+
+    def test_uvm_ioctl_two_phase_drops_uvm_lock_before_rm_lock(self):
+        uvm_c = without_comments(
+            (ROOT / "kernel-open/nvidia/uvm_node.c").read_text(encoding="utf-8"),
+            nested_block_comments=False,
+        )
+        body = c_body(uvm_c, "nv_rs_uvm_ioctl")
+        # The order of the locks, of the first pass and of an escalation, and the interruptible waits are run in
+        # the harness below.
+        for fn_name in ("nv_rs_uvm_ioctl", "nv_rs_uvm_lock_ioctl_interruptible", "nv_rs_uvm_lock_with_node"):
+            self.assertNotRegex(
+                c_body(uvm_c, fn_name),
+                r"\bnv_rs_rmapi_node_lock\s*\(",
+                f"{fn_name} must not wait for the RM node lock uninterruptibly",
+            )
+        # Runtime diagnostic pr_info_ratelimited must run strictly after unlocking both locks.
+        last_uvm_unlock = list(re.finditer(r"\bmutex_unlock\s*\(\s*&nv_rs_uvm_lock\s*\)", body))[-1]
+        last_rm_unlock = list(re.finditer(r"\bnv_rs_rmapi_node_unlock\s*\(\s*\)", body))[-1]
+        for log_call in re.finditer(r"\bpr_info_ratelimited\s*\(", body):
+            self.assertGreater(log_call.start(), last_uvm_unlock.end())
+            self.assertGreater(log_call.start(), last_rm_unlock.end())
+
+        # Compiled-C fault-injection harness exercising the real `nv_rs_uvm_lock_with_node`,
+        # `nv_rs_uvm_lock_ioctl_interruptible` and `nv_rs_uvm_ioctl` bodies under interruption at every
+        # lock acquisition (initial and escalation, RM and UVM, with a free and a busy UVM lock) plus
+        # successful two-phase escalation: verifies -ERESTARTSYS, balanced mutex ownership (0/0),
+        # strict RM->UVM ordering, that a busy UVM lock is waited for without the RM lock until eight
+        # races are lost, exactly-once fput/kvfree cleanup, and zero copy_to_user / state mutation on
+        # interruption. The mm a VA space keeps is counted too, through `nv_rs_uvm_ioctl` and the real
+        # `nv_rs_uvm_release`: mmput, mmdrop and fput run with no lock held, an escalated ioctl takes each
+        # reference once, whatever other threads do between its two passes, and the shutdown of the VA space
+        # runs under both locks.
+        raw_uvm_c = (ROOT / "kernel-open/nvidia/uvm_node.c").read_text(encoding="utf-8")
+        take_node_body = c_body(raw_uvm_c, "nv_rs_uvm_take_node_lock")
+        with_node_body = c_body(raw_uvm_c, "nv_rs_uvm_lock_with_node")
+        lock_helper_body = c_body(raw_uvm_c, "nv_rs_uvm_lock_ioctl_interruptible")
+        ioctl_body = c_body(raw_uvm_c, "nv_rs_uvm_ioctl")
+        release_body = c_body(raw_uvm_c, "nv_rs_uvm_release")
+        unretained_body = c_body(raw_uvm_c, "nv_rs_uvm_mm_unretained")
+        handle_struct = re.search(r"^struct nv_rs_uvm_handle \{.*?^\};", raw_uvm_c, flags=re.M | re.S).group(0)
+        fn_cls = c_body(uvm_c, "nv_rs_uvm_cmd_needs_rm_lock")
+        macro_defs = "\n".join(
+            m.group(0)
+            for m in re.finditer(
+                r"^#define\s+NV_RS_UVM_(?:INITIALIZE|MM_INITIALIZE|REGISTER_GPU|MIGRATE|MAP_EXTERNAL_ALLOCATION|EXPORT_DMABUF)\b[^\n]*",
+                raw_uvm_c,
+                flags=re.M,
+            )
+        )
+        fi_harness = f"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef int32_t s32;
+typedef uint64_t u64;
+#define __user
+#define unlikely(x) (x)
+#define GFP_KERNEL_ACCOUNT 0
+#define EBADFD 77
+#define ENOMEM 12
+#define EFAULT 14
+#define ERESTARTSYS 512
+#define pr_info_ratelimited(...) ((void)0)
+#define pr_warn_ratelimited(...) ((void)0)
+#define WRITE_ONCE(x, value) ((x) = (value))
+{macro_defs}
+
+struct mutex {{ int held; }};
+static struct mutex nv_rs_uvm_lock = {{ 0 }};
+typedef struct {{ int held; }} spinlock_t;
+typedef struct {{ int unused; }} wait_queue_head_t;
+struct list_head {{ struct list_head *next, *prev; }};
+struct file_operations {{ int tag; }};
+static const struct file_operations nv_rs_uvm_fops = {{ 1 }};
+struct inode;
+struct address_space;
+struct rw_semaphore {{ int unused; }};
+struct file {{
+    void *private_data;
+    const struct file_operations *f_op;
+    int refs;
+    struct address_space *f_mapping;
+}};
+/* users: mm_users with the process's own; grabs: the mmgrab references */
+struct mm_struct {{ int users; int grabs; }};
+struct task_struct {{ struct mm_struct *mm; }};
+static struct mm_struct mock_mm;
+static struct task_struct mock_task = {{ &mock_mm }};
+static struct task_struct *current = &mock_task;
+{handle_struct}
+/* What the Rust side keeps of a file here: its type (0 none, 1 VA space, 2 mm) and the VA space's mm state. */
+struct mock_state {{ int kind; enum {{ MM_UNBOUND, MM_ALIVE, MM_RELEASED }} mm; int shutdowns; }};
+struct nv_rs_external_map_diagnostic {{
+    const char *stage;
+    s32 gpu_minor;
+    u64 mapped_bytes;
+}};
+
+static int rm_held = 0;
+static int rm_lock_calls = 0;
+static int uvm_lock_calls = 0;
+static int fail_rm_on_call = 0;
+static int fail_uvm_on_call = 0;
+static int uvm_busy_tries = 0; /* trylocks that still find nv_rs_uvm_lock held by a managed mmap */
+static int uvm_waits_with_rm = 0;
+static int plain_lock_calls = 0;
+static int fget_calls = 0;
+static int fput_calls = 0;
+static int kvmalloc_calls = 0;
+static int kvfree_calls = 0;
+static int copy_to_user_calls = 0;
+static int file_ioctl_calls = 0;
+static int escalate_once = 0;
+static int ioctl_state_mutations = 0;
+static int mm_gets = 0;
+static bool pageable_access = false; /* nv_rs_uvm_file_pageable_access: the VA space takes pageable faults */
+static int hmm_register_result = 0;
+static int hmm_registers = 0;
+static int hmm_refusals = 0;
+static unsigned int nv_rs_uvm_proc_live = 0;
+static unsigned int nv_rs_uvm_proc_gen = 0;
+static bool nv_rs_uvm_proc_exists = false;
+static int proc_lookups = 0;
+static int proc_gen_changes = 0; /* lookups during which the built-in tree is created or removed */
+static struct mock_state mock_state, mock_other_state;
+static struct file mock_target_file;
+static struct nv_rs_uvm_handle mock_other_handle;
+/* Runs once, when an escalation has dropped nv_rs_uvm_lock and is about to take the RM lock: what another
+ * thread does in that window. */
+static void (*in_window)(void) = NULL;
+
+static void reset_state(void) {{
+    nv_rs_uvm_lock.held = 0;
+    rm_held = 0;
+    rm_lock_calls = 0;
+    uvm_lock_calls = 0;
+    fail_rm_on_call = 0;
+    fail_uvm_on_call = 0;
+    uvm_busy_tries = 0;
+    uvm_waits_with_rm = 0;
+    plain_lock_calls = 0;
+    fget_calls = 0;
+    fput_calls = 0;
+    kvmalloc_calls = 0;
+    kvfree_calls = 0;
+    copy_to_user_calls = 0;
+    file_ioctl_calls = 0;
+    escalate_once = 0;
+    ioctl_state_mutations = 0;
+    mm_gets = 0;
+    pageable_access = false;
+    hmm_register_result = 0;
+    hmm_registers = 0;
+    hmm_refusals = 0;
+    nv_rs_uvm_proc_live = 0;
+    nv_rs_uvm_proc_gen = 0;
+    nv_rs_uvm_proc_exists = false;
+    proc_lookups = 0;
+    proc_gen_changes = 0;
+    in_window = NULL;
+    mock_mm = (struct mm_struct){{ .users = 1, .grabs = 1 }};
+    mock_state = (struct mock_state){{ 0 }};
+    /* the VA space UVM_MM_INITIALIZE names: initialized, so it keeps the mm */
+    mock_other_state = (struct mock_state){{ .kind = 1 }};
+    mock_other_handle = (struct nv_rs_uvm_handle){{ .state = &mock_other_state, .mm = &mock_mm }};
+    mock_target_file = (struct file){{ &mock_other_handle, &nv_rs_uvm_fops, 1, NULL }};
+}}
+static void no_lock_held(void) {{
+    assert(rm_held == 0 && nv_rs_uvm_lock.held == 0);
+}}
+static bool mmget_not_zero(struct mm_struct *mm) {{
+    assert(nv_rs_uvm_lock.held == 1 && mm->grabs > 0);
+    if (!mm->users)
+        return false;
+    mm->users++;
+    mm_gets++;
+    return true;
+}}
+static void mmgrab(struct mm_struct *mm) {{
+    assert(nv_rs_uvm_lock.held == 1);
+    mm->grabs++;
+}}
+static void mmput(struct mm_struct *mm) {{
+    no_lock_held();
+    assert(mm->users-- > 0);
+}}
+static void mmdrop(struct mm_struct *mm) {{
+    no_lock_held();
+    assert(mm->grabs-- > 0);
+}}
+
+static int nv_rs_rmapi_node_lock_interruptible(void) {{
+    no_lock_held();
+    if (in_window && file_ioctl_calls) {{
+        void (*other_thread)(void) = in_window;
+
+        in_window = NULL;
+        other_thread();
+        no_lock_held();
+    }}
+    rm_lock_calls++;
+    if (fail_rm_on_call && rm_lock_calls == fail_rm_on_call)
+        return -4;
+    rm_held = 1;
+    return 0;
+}}
+static void nv_rs_rmapi_node_unlock(void) {{
+    assert(rm_held == 1);
+    rm_held = 0;
+}}
+static void nv_rs_rmapi_node_lock(void) {{
+    plain_lock_calls++;
+    assert(nv_rs_rmapi_node_lock_interruptible() == 0);
+}}
+static int mutex_trylock(struct mutex *m) {{
+    assert(m->held == 0 && rm_held == 1);
+    if (uvm_busy_tries) {{
+        uvm_busy_tries--;
+        return 0;
+    }}
+    m->held = 1;
+    return 1;
+}}
+static int mutex_lock_interruptible(struct mutex *m) {{
+    assert(m->held == 0);
+    uvm_waits_with_rm += rm_held;
+    uvm_lock_calls++;
+    if (fail_uvm_on_call && uvm_lock_calls == fail_uvm_on_call)
+        return -4;
+    m->held = 1;
+    return 0;
+}}
+static void mutex_lock(struct mutex *m) {{
+    plain_lock_calls++;
+    assert(mutex_lock_interruptible(m) == 0);
+}}
+static void mutex_unlock(struct mutex *m) {{
+    assert(m->held == 1);
+    m->held = 0;
+}}
+static void *kvmalloc(size_t sz, int flags) {{
+    (void)flags;
+    kvmalloc_calls++;
+    return calloc(1, sz);
+}}
+static void kvfree(const void *p) {{
+    assert(p != NULL);
+    kvfree_calls++;
+    free((void *)p);
+}}
+static struct file *fget(unsigned int fd) {{
+    (void)fd;
+    fget_calls++;
+    mock_target_file.refs++;
+    return &mock_target_file;
+}}
+static void fput(struct file *f) {{
+    no_lock_held();
+    assert(f == &mock_target_file && f->refs-- > 0);
+    fput_calls++;
+}}
+static unsigned long copy_from_user(void *to, const void *from, unsigned long n) {{
+    memcpy(to, from, n);
+    return 0;
+}}
+static unsigned long copy_to_user(void *to, const void *from, unsigned long n) {{
+    copy_to_user_calls++;
+    memcpy(to, from, n);
+    return 0;
+}}
+static long nv_rs_uvm_export_dmabuf(struct nv_rs_uvm_handle *h, unsigned long arg) {{
+    (void)h; (void)arg; return 0;
+}}
+static int nv_rs_uvm_file_route_size(void *st, u32 cmd, size_t *sz) {{
+    (void)st; (void)cmd;
+    *sz = 256;
+    return 0;
+}}
+static bool nv_rs_runtime_engines(void) {{ return false; }}
+static int nv_rs_uvm_file_route_status_offset(void *st, u32 cmd, size_t *off) {{
+    (void)st; (void)cmd; (void)off; return -1;
+}}
+static int nv_rs_uvm_file_tools_copy(void *st, u32 cmd, u8 *buf, size_t sz) {{
+    (void)st; (void)cmd; (void)buf; (void)sz; return 0;
+}}
+static bool nv_rs_uvm_file_is_mm(void *st) {{ return ((struct mock_state *)st)->kind == 2; }}
+static bool nv_rs_uvm_file_mm_enabled(void *st) {{ return ((struct mock_state *)st)->kind == 1; }}
+static void nv_rs_uvm_file_mm_shutdown(void *st) {{
+    struct mock_state *va = st;
+
+    assert(rm_held == 1 && nv_rs_uvm_lock.held == 1);
+    assert(va->mm == MM_ALIVE && mock_mm.users > 0 && mock_mm.grabs > 0);
+    va->mm = MM_RELEASED;
+    va->shutdowns++;
+}}
+static void nv_rs_uvm_file_release(void *st) {{
+    (void)st;
+    assert(rm_held == 1 && nv_rs_uvm_lock.held == 1);
+}}
+static void kfree(const void *p) {{ free((void *)p); }}
+static void spin_lock(spinlock_t *lock) {{
+    assert(lock->held == 0);
+    lock->held = 1;
+}}
+static void spin_unlock(spinlock_t *lock) {{
+    assert(lock->held == 1);
+    lock->held = 0;
+}}
+static void list_del(struct list_head *entry) {{
+    (void)entry;
+    assert(nv_rs_uvm_lock.held == 1);
+}}
+#define wait_event(queue, condition) do {{ (void)(queue); no_lock_held(); assert(condition); }} while (0)
+static bool nv_rs_uvm_mm_unretained(struct nv_rs_uvm_handle *va)
+{{{unretained_body}}}
+static bool hmm_evicted;
+static void nv_rs_uvm_hmm_evict(struct nv_rs_uvm_handle *va) {{
+    no_lock_held(); /* it takes the device mutex, then nv_rs_uvm_lock */
+    assert(!va->mm_alive); /* no new retainer, before the mm goes */
+    assert(mock_mm.users > 0 && mock_mm.grabs > 0);
+    hmm_evicted = true;
+}}
+static void nv_rs_uvm_hmm_blocks_free(struct nv_rs_uvm_handle *va) {{
+    no_lock_held();
+    assert(hmm_evicted); /* the device pages go back before their blocks go */
+    hmm_evicted = false;
+    assert(!va->mm_alive); /* no new retainer, before the mm goes */
+    assert(mock_mm.users > 0 && mock_mm.grabs > 0);
+}}
+static bool nv_rs_uvm_file_pageable_access(void *st) {{
+    (void)st;
+    assert(nv_rs_uvm_lock.held == 1);
+    return pageable_access;
+}}
+static int nv_rs_hmm_register_mm(struct mm_struct *mm) {{
+    no_lock_held(); /* __mmu_notifier_register takes the mmap_lock */
+    assert(mm == &mock_mm);
+    hmm_registers++;
+    return hmm_register_result;
+}}
+static bool nv_rs_uvm_proc_tree_exists(void) {{
+    no_lock_held(); /* the path lookup can block */
+    proc_lookups++;
+    if (proc_gen_changes) {{
+        proc_gen_changes--;
+        nv_rs_uvm_proc_gen++;
+        return false;
+    }}
+    return true;
+}}
+static void nv_rs_uvm_refuse_pageable(struct nv_rs_uvm_handle *va) {{
+    no_lock_held(); /* takes nv_rs_uvm_lock itself */
+    assert(!va->mm_notifier);
+    hmm_refusals++;
+}}
+static int nv_rs_uvm_file_ioctl(void *st, u32 cmd, u8 *buf, size_t sz,
+                                bool mm_same, void *mm_other, bool mm_live,
+                                struct nv_rs_external_map_diagnostic *diag,
+                                bool rm_lock_held) {{
+    struct mock_state *file = st, *other = mm_other;
+
+    (void)buf; (void)sz; (void)mm_same; (void)diag;
+    assert(nv_rs_uvm_lock.held == 1);
+    assert(rm_held == (rm_lock_held ? 1 : 0));
+    file_ioctl_calls++;
+    if (escalate_once && !rm_lock_held)
+        return 1;
+    ioctl_state_mutations++;
+    /* KernelFile::ioctl: the status goes to the parameter block, the ioctl returns 0 */
+    if (cmd == NV_RS_UVM_INITIALIZE && file->kind == 0)
+        file->kind = 1;
+    if (cmd == NV_RS_UVM_MM_INITIALIZE && other && other->kind == 1 && file->kind == 0 &&
+        other->mm == MM_UNBOUND && mm_live) {{
+        other->mm = MM_ALIVE;
+        file->kind = 2;
+    }}
+    return 0;
+}}
+
+static bool nv_rs_uvm_cmd_needs_rm_lock(unsigned int cmd, const u8 *buf, size_t size)
+{{{fn_cls}}}
+
+static int nv_rs_uvm_take_node_lock(bool interruptible)
+{{{take_node_body}}}
+
+static int nv_rs_uvm_lock_with_node(bool interruptible)
+{{{with_node_body}}}
+
+static int nv_rs_uvm_lock_ioctl_interruptible(bool need_rm_lock)
+{{{lock_helper_body}}}
+
+static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{{{ioctl_body}}}
+
+static int nv_rs_uvm_release(struct inode *inode, struct file *file)
+{{{release_body}}}
+
+/* The files of the mm cases. UVM_MM_INITIALIZE always names mock_target_file (fget). */
+static struct file mm_file, second_mm_file;
+static u8 mm_buf[256];
+
+static void open_file(struct file *f) {{
+    struct nv_rs_uvm_handle *handle = calloc(1, sizeof(*handle));
+
+    handle->state = calloc(1, sizeof(struct mock_state));
+    *f = (struct file){{ handle, &nv_rs_uvm_fops, 1, NULL }};
+}}
+static struct nv_rs_uvm_handle *handle_of(struct file *f) {{ return f->private_data; }}
+static struct mock_state *state_of(struct file *f) {{ return handle_of(f)->state; }}
+static void uvm_ioctl(struct file *f, unsigned int cmd) {{
+    assert(nv_rs_uvm_ioctl(f, cmd, (unsigned long)mm_buf) == 0);
+    no_lock_held();
+}}
+static void close_file(struct file *f) {{
+    nv_rs_uvm_release(NULL, f);
+    no_lock_held();
+}}
+static void open_files(bool escalate) {{
+    reset_state();
+    escalate_once = escalate;
+    open_file(&mock_target_file);
+    open_file(&mm_file);
+    open_file(&second_mm_file);
+}}
+static void check_references(int users, int grabs, int va_space_refs) {{
+    assert(mock_mm.users == users && mock_mm.grabs == grabs && mock_target_file.refs == va_space_refs);
+}}
+static void initialize_va_space(void) {{ uvm_ioctl(&mock_target_file, NV_RS_UVM_INITIALIZE); }}
+static void bind_mm_file(void) {{ uvm_ioctl(&mm_file, NV_RS_UVM_MM_INITIALIZE); }}
+static void bind_second(void) {{ uvm_ioctl(&second_mm_file, NV_RS_UVM_MM_INITIALIZE); }}
+static void bind_and_close_second(void) {{
+    bind_second();
+    assert(state_of(&second_mm_file)->kind == 2);
+    close_file(&second_mm_file);
+}}
+
+static void mm_references(void) {{
+    /* 6. Initialize, bind, close the mm file, close the VA space, with and without an escalation. */
+    for (int escalate = 0; escalate < 2; escalate++) {{
+        open_files(escalate);
+        initialize_va_space();
+        assert(rm_lock_calls == escalate);
+        check_references(1, 2, 1);
+        initialize_va_space(); /* a repeated one registers nothing */
+        check_references(1, 2, 1);
+        assert(!handle_of(&mock_target_file)->mm_alive);
+        bind_mm_file();
+        assert(handle_of(&mock_target_file)->mm_alive); /* retainers may come from here on */
+        assert(rm_lock_calls == 3 * escalate && mm_gets == 1);
+        check_references(2, 2, 2);
+        bind_second(); /* refused: already bound */
+        check_references(2, 2, 2);
+        close_file(&mm_file);
+        assert(state_of(&mock_target_file)->shutdowns == 1 && !handle_of(&mock_target_file)->mm_alive);
+        check_references(1, 1, 1);
+        bind_second(); /* refused: released */
+        check_references(1, 1, 1);
+        close_file(&second_mm_file);
+        close_file(&mock_target_file);
+        check_references(1, 1, 1);
+    }}
+
+    /* 7. A VA space whose mm was never bound, and one whose mm has no user left. */
+    open_files(false);
+    initialize_va_space();
+    mock_mm.users = 0;
+    bind_mm_file();
+    assert(state_of(&mm_file)->kind == 0 && mm_gets == 0);
+    check_references(0, 2, 1);
+    close_file(&mm_file);
+    close_file(&second_mm_file);
+    close_file(&mock_target_file);
+    check_references(0, 1, 1);
+
+    /* 7a. Pageable access: the UVM_INITIALIZE that creates the VA space, and only that one, registers the mm's
+     *     notifier, once and with no lock held, on either pass; a failed registration refuses pageable access. */
+    for (int escalate = 0; escalate < 2; escalate++) {{
+        for (int failed = 0; failed < 2; failed++) {{
+            open_files(escalate);
+            pageable_access = true;
+            hmm_register_result = failed ? -12 : 0;
+            initialize_va_space();
+            initialize_va_space();
+            assert(hmm_registers == 1 && hmm_refusals == failed);
+            assert(handle_of(&mock_target_file)->mm_notifier == !failed);
+            close_file(&mm_file);
+            close_file(&second_mm_file);
+            close_file(&mock_target_file);
+            check_references(1, 1, 1);
+        }}
+    }}
+
+    /* 8. Another thread between the two passes of an escalated ioctl: */
+    /* the same file is bound */
+    open_files(true);
+    initialize_va_space();
+    in_window = bind_mm_file;
+    bind_mm_file();
+    check_references(2, 2, 2);
+    close_file(&mm_file);
+    close_file(&second_mm_file);
+    check_references(1, 1, 1);
+    close_file(&mock_target_file);
+
+    /* another file is bound, and closed again: its shutdown released the mm */
+    for (int closed = 0; closed < 2; closed++) {{
+        open_files(true);
+        initialize_va_space();
+        in_window = closed ? bind_and_close_second : bind_second;
+        bind_mm_file();
+        assert(state_of(&mm_file)->kind == 0);
+        check_references(2 - closed, 2 - closed, 2 - closed);
+        close_file(&mm_file);
+        check_references(2 - closed, 2 - closed, 2 - closed);
+        if (!closed)
+            close_file(&second_mm_file);
+        check_references(1, 1, 1);
+        close_file(&mock_target_file);
+        check_references(1, 1, 1);
+    }}
+
+    /* the VA space is initialized: the second pass finds its mm */
+    open_files(true);
+    in_window = initialize_va_space;
+    bind_mm_file();
+    assert(state_of(&mm_file)->kind == 2);
+    check_references(2, 2, 2);
+    close_file(&mm_file);
+    close_file(&second_mm_file);
+    close_file(&mock_target_file);
+    check_references(1, 1, 1);
+
+    /* two UVM_INITIALIZE of one file: one mmgrab */
+    open_files(true);
+    in_window = initialize_va_space;
+    initialize_va_space();
+    check_references(1, 2, 1);
+    close_file(&mm_file);
+    close_file(&second_mm_file);
+    close_file(&mock_target_file);
+    check_references(1, 1, 1);
+}}
+
+int main(void) {{
+    struct nv_rs_uvm_handle h = {{ .state = &mock_state }};
+    struct file f = {{ &h, &nv_rs_uvm_fops, 1, NULL }};
+    u8 user_buf[256];
+    memset(user_buf, 0xaa, sizeof(user_buf));
+
+    /* 1. Interruption at initial RM acquisition (cmd 0x1b requires RM lock). */
+    reset_state();
+    fail_rm_on_call = 1;
+    assert(nv_rs_uvm_ioctl(&f, 0x1b, (unsigned long)user_buf) == -ERESTARTSYS);
+    assert(rm_held == 0 && nv_rs_uvm_lock.held == 0);
+    assert(kvmalloc_calls == 1 && kvfree_calls == 1 && copy_to_user_calls == 0);
+    assert(file_ioctl_calls == 0 && ioctl_state_mutations == 0);
+
+    /* 2. Interruption while waiting for a busy UVM lock: the first eight waits do not hold the RM lock,
+     *    the last one does and must drop it. */
+    for (int lost = 1; lost <= 9; lost++) {{
+        reset_state();
+        uvm_busy_tries = lost;
+        fail_uvm_on_call = lost;
+        assert(nv_rs_uvm_ioctl(&f, 0x1b, (unsigned long)user_buf) == -ERESTARTSYS);
+        assert(rm_held == 0 && nv_rs_uvm_lock.held == 0);
+        assert(uvm_lock_calls == lost && rm_lock_calls == lost && uvm_waits_with_rm == (lost == 9));
+        assert(kvmalloc_calls == 1 && kvfree_calls == 1 && copy_to_user_calls == 0);
+        assert(file_ioctl_calls == 0 && ioctl_state_mutations == 0);
+    }}
+
+    /* 2a. Interruption at the RM lock after one lost race, and after all eight. */
+    for (int lost = 1; lost <= 8; lost += 7) {{
+        reset_state();
+        uvm_busy_tries = lost;
+        fail_rm_on_call = lost + 1;
+        assert(nv_rs_uvm_ioctl(&f, 0x1b, (unsigned long)user_buf) == -ERESTARTSYS);
+        assert(rm_held == 0 && nv_rs_uvm_lock.held == 0);
+        assert(rm_lock_calls == lost + 1 && uvm_waits_with_rm == 0);
+        assert(kvfree_calls == 1 && file_ioctl_calls == 0);
+    }}
+
+    /* 2b. Lost races without a signal: the caller gets both locks, for the release and the deferred
+     *     drain (no interruptible wait) as for an ioctl. */
+    for (int lost = 0; lost <= 8; lost++) {{
+        for (int interruptible = 0; interruptible < 2; interruptible++) {{
+            reset_state();
+            uvm_busy_tries = lost;
+            assert(nv_rs_uvm_lock_with_node(interruptible) == 0);
+            assert(rm_held == 1 && nv_rs_uvm_lock.held == 1);
+            assert(uvm_lock_calls == lost + (lost == 8) && uvm_waits_with_rm == (lost == 8));
+            assert(plain_lock_calls == (interruptible ? 0 : rm_lock_calls + uvm_lock_calls));
+        }}
+    }}
+
+    /* 3. Interruption at escalation RM acquisition (UVM_MM_INITIALIZE exercises fget/fput + kvmalloc/kvfree). */
+    reset_state();
+    escalate_once = 1;
+    fail_rm_on_call = 1;
+    assert(nv_rs_uvm_ioctl(&f, NV_RS_UVM_MM_INITIALIZE, (unsigned long)user_buf) == -ERESTARTSYS);
+    assert(rm_held == 0 && nv_rs_uvm_lock.held == 0);
+    assert(fget_calls == 1 && fput_calls == 1);
+    assert(mm_gets == 1 && mock_mm.users == 1 && mock_mm.grabs == 1 && !h.mm_uvm_file);
+    assert(kvmalloc_calls == 1 && kvfree_calls == 1 && copy_to_user_calls == 0);
+    assert(file_ioctl_calls == 1 && ioctl_state_mutations == 0);
+
+    /* 4. Interruption at escalation UVM reacquisition (must not hold the RM lock). */
+    reset_state();
+    escalate_once = 1;
+    uvm_busy_tries = 1;
+    fail_uvm_on_call = 2;
+    assert(nv_rs_uvm_ioctl(&f, NV_RS_UVM_MM_INITIALIZE, (unsigned long)user_buf) == -ERESTARTSYS);
+    assert(rm_held == 0 && nv_rs_uvm_lock.held == 0);
+    assert(fget_calls == 1 && fput_calls == 1);
+    assert(mm_gets == 1 && mock_mm.users == 1 && mock_mm.grabs == 1 && !h.mm_uvm_file);
+    assert(kvmalloc_calls == 1 && kvfree_calls == 1 && copy_to_user_calls == 0);
+    assert(file_ioctl_calls == 1 && ioctl_state_mutations == 0);
+
+    /* 5. Successful escalation runs phase 2 with rm_lock_held=true and releases both locks cleanly; the bound
+     *    file keeps the one user reference and the VA-space file. */
+    reset_state();
+    escalate_once = 1;
+    assert(nv_rs_uvm_ioctl(&f, NV_RS_UVM_MM_INITIALIZE, (unsigned long)user_buf) == 0);
+    assert(rm_held == 0 && nv_rs_uvm_lock.held == 0);
+    assert(fget_calls == 1 && fput_calls == 0 && h.mm_uvm_file == &mock_target_file);
+    assert(mm_gets == 1 && mock_mm.users == 2 && mock_mm.grabs == 1);
+    assert(kvmalloc_calls == 1 && kvfree_calls == 1 && copy_to_user_calls == 1);
+    assert(file_ioctl_calls == 2 && ioctl_state_mutations == 1);
+
+    /* 6a. UVM_REGISTER_GPU looks for a foreign procfs tree with no lock held, again when the built-in tree changed
+     *     meanwhile, and runs once, under both locks. Not needed while the built-in tree is live. */
+    for (int changes = 0; changes < 3; changes++) {{
+        reset_state();
+        proc_gen_changes = changes;
+        assert(nv_rs_uvm_ioctl(&f, NV_RS_UVM_REGISTER_GPU, (unsigned long)user_buf) == 0);
+        no_lock_held();
+        assert(proc_lookups == changes + 1 && nv_rs_uvm_proc_exists);
+        assert(file_ioctl_calls == 1 && rm_lock_calls == changes + 2);
+        assert(kvmalloc_calls == 1 && kvfree_calls == 1 && copy_to_user_calls == 1);
+    }}
+    reset_state();
+    nv_rs_uvm_proc_live = 1;
+    assert(nv_rs_uvm_ioctl(&f, NV_RS_UVM_REGISTER_GPU, (unsigned long)user_buf) == 0);
+    assert(proc_lookups == 0 && !nv_rs_uvm_proc_exists && file_ioctl_calls == 1 && rm_lock_calls == 1);
+    /* a signal while the locks are taken again after the lookup */
+    reset_state();
+    fail_rm_on_call = 2;
+    assert(nv_rs_uvm_ioctl(&f, NV_RS_UVM_REGISTER_GPU, (unsigned long)user_buf) == -ERESTARTSYS);
+    no_lock_held();
+    assert(proc_lookups == 1 && file_ioctl_calls == 0 && kvfree_calls == 1 && copy_to_user_calls == 0);
+
+    mm_references();
+    return 0;
+}}
+"""
+        run_c_harness("ioctl_fi", fi_harness)
+
+    def test_uvm_cmd_needs_rm_lock_guards_rm_and_two_phase_opcodes(self):
+        uvm_c_raw = (ROOT / "kernel-open/nvidia/uvm_node.c").read_text(encoding="utf-8")
+        uvm_c = without_comments(uvm_c_raw)
+        fn = c_body(uvm_c, "nv_rs_uvm_cmd_needs_rm_lock")
+        # Two-phase opcodes in C must match KernelFile::try_ioctl_without_rm in Rust.
+        va_space = (ROOT / "src/nvidia/src/uvm/va_space.rs").read_text(encoding="utf-8")
+        try_fn = dict(rust_functions(without_comments(va_space))).get("try_ioctl_without_rm", "")
+        for sym in ("UVM_FREE", "UVM_UNMAP_EXTERNAL", "UVM_SET_RANGE_GROUP"):
+            self.assertIn(sym, try_fn, f"Missing two-phase handler for {sym}")
+
+        # Compile and execute the real C `nv_rs_uvm_cmd_needs_rm_lock()` classifier to verify
+        # exact payload offsets, both sides of every predicate, undersized buffers, two-phase
+        # opcodes, and RM/GPU opcodes.
+        macro_defs = "\n".join(
+            m.group(0)
+            for m in re.finditer(
+                r"^#define\s+NV_RS_UVM_(?:INITIALIZE|MM_INITIALIZE|MIGRATE)\b[^\n]*",
+                uvm_c_raw,
+                flags=re.M,
+            )
+        )
+        harness = f"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint64_t u64;
+
+{macro_defs}
+
+static bool nv_rs_uvm_cmd_needs_rm_lock(unsigned int cmd, const u8 *buf, size_t size)
+{{{fn}}}
+
+int main(void) {{
+    u8 buf[64];
+    memset(buf, 0, sizeof(buf));
+
+    /* RM/GPU/page-table opcodes and unknown opcodes must always require RM lock. */
+    const unsigned int rm_ops[] = {{
+        0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e,
+        0x21, 0x25, 0x26, 0x2e, 0x35, 0x41,
+        0x44, 0x46, 0x4e, 0x52, 0x53, 0x54, 0x55, 0xdead
+    }};
+    for (size_t i = 0; i < sizeof(rm_ops) / sizeof(rm_ops[0]); i++) {{
+        assert(nv_rs_uvm_cmd_needs_rm_lock(rm_ops[i], buf, sizeof(buf)));
+    }}
+
+    /* Three two-phase opcodes must enter the C lock-free fast path. */
+    assert(!nv_rs_uvm_cmd_needs_rm_lock(0x1f, buf, sizeof(buf))); /* UVM_SET_RANGE_GROUP */
+    assert(!nv_rs_uvm_cmd_needs_rm_lock(0x22, buf, sizeof(buf))); /* UVM_FREE */
+    assert(!nv_rs_uvm_cmd_needs_rm_lock(0x42, buf, sizeof(buf))); /* UVM_UNMAP_EXTERNAL */
+
+    /* UVM_MIGRATE (0x33): offset 8 = length (u64). len == 0 -> false; len > 0 -> true; size < 16 -> true. */
+    memset(buf, 0, sizeof(buf));
+    u64 base = 0x100000ULL;
+    memcpy(buf + 0, &base, sizeof(base));
+    assert(!nv_rs_uvm_cmd_needs_rm_lock(NV_RS_UVM_MIGRATE, buf, 16));
+    assert(!nv_rs_uvm_cmd_needs_rm_lock(NV_RS_UVM_MIGRATE, buf, 64));
+    u64 len = 4096ULL;
+    memcpy(buf + 8, &len, sizeof(len));
+    assert(nv_rs_uvm_cmd_needs_rm_lock(NV_RS_UVM_MIGRATE, buf, 16));
+    assert(nv_rs_uvm_cmd_needs_rm_lock(NV_RS_UVM_MIGRATE, buf, 64));
+    memset(buf, 0, sizeof(buf));
+    assert(nv_rs_uvm_cmd_needs_rm_lock(NV_RS_UVM_MIGRATE, buf, 0));
+    assert(nv_rs_uvm_cmd_needs_rm_lock(NV_RS_UVM_MIGRATE, buf, 15));
+
+    /* UVM_DISCARD (0x50): offset 16 = flags (u64). flags == 1 -> true; flags == 0/2 -> false; size < 24 -> true. */
+    memset(buf, 0, sizeof(buf));
+    assert(!nv_rs_uvm_cmd_needs_rm_lock(0x50, buf, 24));
+    u64 flags1 = 1ULL;
+    memcpy(buf + 16, &flags1, sizeof(flags1));
+    assert(nv_rs_uvm_cmd_needs_rm_lock(0x50, buf, 24));
+    assert(nv_rs_uvm_cmd_needs_rm_lock(0x50, buf, 32));
+    u64 flags2 = 2ULL;
+    memcpy(buf + 16, &flags2, sizeof(flags2));
+    assert(!nv_rs_uvm_cmd_needs_rm_lock(0x50, buf, 24));
+    memset(buf, 0, sizeof(buf));
+    assert(nv_rs_uvm_cmd_needs_rm_lock(0x50, buf, 0));
+    assert(nv_rs_uvm_cmd_needs_rm_lock(0x50, buf, 23));
+
+    /* Unconditional RM-free host metadata opcodes. */
+    assert(!nv_rs_uvm_cmd_needs_rm_lock(NV_RS_UVM_INITIALIZE, buf, sizeof(buf)));
+    assert(!nv_rs_uvm_cmd_needs_rm_lock(NV_RS_UVM_MM_INITIALIZE, buf, sizeof(buf)));
+    assert(!nv_rs_uvm_cmd_needs_rm_lock(0x3e, buf, sizeof(buf)));
+    assert(!nv_rs_uvm_cmd_needs_rm_lock(0x3f, buf, sizeof(buf)));
+    assert(!nv_rs_uvm_cmd_needs_rm_lock(0x51, buf, sizeof(buf)));
+    return 0;
+}}
+"""
+        run_c_harness("classifier", harness)
+
+    def test_release_drops_node_mutex_before_alloc_put(self):
+        body = c_body(self.rmapi, "nv_rs_rmapi_release")
+        take = re.search(r"\bnv_rs_file_map_take\s*\(", body)
+        unlock = NODE_UNLOCK.search(body)
+        put = re.search(r"\bnv_rs_rmapi_alloc_put\s*\(", body)
+        self.assertIsNotNone(take)
+        self.assertIsNotNone(unlock)
+        self.assertIsNotNone(put)
+        # Ownership of the file's map reference is detached under nv_rs_rmapi_alloc_lock
+        # before nv_rs_rmapi_lock is released, and nv_rs_rmapi_alloc_put runs after unlock.
+        self.assertLess(take.end(), unlock.start())
+        self.assertGreater(
+            put.start(),
+            unlock.end(),
+            "nv_rs_rmapi_alloc_put must run after unlocking nv_rs_rmapi_lock",
+        )
+        # Verify nv_rs_rmapi_alloc_put serializes refcount drop under nv_rs_rmapi_alloc_lock
+        # and nv_rs_rmapi_alloc_destroy never relies on or acquires nv_rs_rmapi_lock.
+        put_body = c_body(self.rmapi, "nv_rs_rmapi_alloc_put")
+        self.assertRegex(
+            put_body,
+            r"(?s)mutex_lock\s*\(\s*&nv_rs_rmapi_alloc_lock\s*\).*?"
+            r"nv_rs_alloc_reg_put_ptr\s*\(.*?"
+            r"mutex_unlock\s*\(\s*&nv_rs_rmapi_alloc_lock\s*\).*?"
+            r"nv_rs_rmapi_alloc_destroy\s*\(",
+        )
+        destroy_body = c_body(self.rmapi, "nv_rs_rmapi_alloc_destroy")
+        self.assertNotIn("nv_rs_rmapi_lock", destroy_body)
+
+        # Verify the production Rust `AllocLedger` + `FileMappingLedger` multithreaded race test
+        # covers concurrent last-reference release vs retain on real heap-backed records.
+        alloc_reg = (ROOT / "src/nvidia/src/rmapi/alloc_registry.rs").read_text(encoding="utf-8")
+        self.assertIn(
+            "fn concurrent_unlocked_release_window_preserves_production_alloc_lifetime()",
+            alloc_reg,
+        )
+
+        # Compiled-C harness exercising the exact extracted `nv_rs_rmapi_alloc_put` body with
+        # real heap storage (`malloc`/`free`) and slot-removal semantics matching `AllocLedger::put_ptr`
+        # (`*slot = NULL` under `nv_rs_rmapi_alloc_lock` before releasing the lock to destroy):
+        # verifies (1) `nv_rs_rmapi_alloc_destroy` frees the heap record strictly once after the
+        # last reference drops, (2) never while holding `nv_rs_rmapi_lock`, and (3) once the slot
+        # is removed under `nv_rs_rmapi_alloc_lock`, peer `retain_ptr` returns false and never
+        # dereferences the freed storage.
+        harness = f"""
+#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+typedef uint64_t u64;
+typedef uint32_t u32;
+
+static pthread_mutex_t nv_rs_rmapi_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t nv_rs_rmapi_alloc_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Thread_local int tls_holds_rm_lock = 0;
+
+static void mutex_lock(pthread_mutex_t *m) {{
+    assert(pthread_mutex_lock(m) == 0);
+    if (m == &nv_rs_rmapi_lock) tls_holds_rm_lock = 1;
+}}
+static void mutex_unlock(pthread_mutex_t *m) {{
+    if (m == &nv_rs_rmapi_lock) tls_holds_rm_lock = 0;
+    assert(pthread_mutex_unlock(m) == 0);
+}}
+
+#define ALLOC_MAGIC_LIVE 0xA1105AFEu
+
+struct nv_rs_rmapi_alloc {{
+    u32 magic;
+    u64 charge;
+    atomic_int *destroy_count;
+    atomic_int *destroy_while_rm_held;
+}};
+
+struct alloc_slot {{
+    struct nv_rs_rmapi_alloc *ptr;
+    u32 users;
+    bool freed;
+    u64 charge;
+}};
+
+static struct alloc_slot g_slot;
+static bool g_slot_used = false;
+static struct nv_rs_rmapi_alloc *g_file_map = NULL;
+
+static bool nv_rs_file_map_take(struct nv_rs_rmapi_alloc **out) {{
+    if (!g_file_map) return false;
+    *out = g_file_map;
+    g_file_map = NULL;
+    return true;
+}}
+
+/* Mirrors production `AllocLedger::retain_ptr`: scans live slots by pointer (allowed even after
+ * `freed = true` while `users > 0`, fails once `put_ptr` clears the slot). The caller's record may
+ * be gone, so it names it by address: a pointer to freed storage has no value to compare. */
+static struct nv_rs_rmapi_alloc *nv_rs_alloc_reg_retain_addr(uintptr_t addr) {{
+    if (!g_slot_used || (uintptr_t)g_slot.ptr != addr) return NULL;
+    g_slot.users++;
+    return g_slot.ptr;
+}}
+
+/* Mirrors production `AllocLedger::put_ptr`: removes the slot under `alloc_lock` iff `users <= 1`. */
+static bool nv_rs_alloc_reg_put_ptr(struct nv_rs_rmapi_alloc *a, u64 *charge) {{
+    if (!a || !g_slot_used || g_slot.ptr != a) {{
+        *charge = 0;
+        return false;
+    }}
+    if (g_slot.users <= 1) {{
+        *charge = g_slot.charge;
+        g_slot_used = false;
+        g_slot.ptr = NULL;
+        return true;
+    }}
+    g_slot.users--;
+    *charge = 0;
+    return false;
+}}
+
+static void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *a, u64 charge) {{
+    assert(charge == a->charge);
+    assert(a->magic == ALLOC_MAGIC_LIVE);
+    if (tls_holds_rm_lock)
+        atomic_fetch_add(a->destroy_while_rm_held, 1);
+    int prev = atomic_fetch_add(a->destroy_count, 1);
+    assert(prev == 0);
+    a->magic = 0;
+    free(a);
+}}
+
+/* Exact nv_rs_rmapi_alloc_put body extracted from kernel-open/nvidia/rmapi_node.c */
+static void nv_rs_rmapi_alloc_put(struct nv_rs_rmapi_alloc *alloc)
+{{{put_body}}}
+
+struct race_ctx {{
+    uintptr_t alloc_addr;
+    pthread_barrier_t *window_bar;
+    bool mark_freed_first;
+}};
+
+static void *peer_thread(void *arg) {{
+    struct race_ctx *ctx = arg;
+    struct nv_rs_rmapi_alloc *held;
+    /* Wait until releaser has dropped nv_rs_rmapi_lock before nv_rs_rmapi_alloc_put. */
+    pthread_barrier_wait(ctx->window_bar);
+    mutex_lock(&nv_rs_rmapi_lock);
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    if (ctx->mark_freed_first && g_slot_used && (uintptr_t)g_slot.ptr == ctx->alloc_addr)
+        g_slot.freed = true;
+    held = nv_rs_alloc_reg_retain_addr(ctx->alloc_addr);
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    mutex_unlock(&nv_rs_rmapi_lock);
+    if (held) {{
+        /* Heap storage must remain allocated and live until peer drops its own hold. */
+        assert(held->magic == ALLOC_MAGIC_LIVE);
+        assert(atomic_load(held->destroy_count) == 0);
+        nv_rs_rmapi_alloc_put(held);
+    }}
+    return NULL;
+}}
+
+static void run_race(bool mark_freed_first, bool start_with_rm_ref) {{
+    atomic_int destroy_count;
+    atomic_int destroy_while_rm_held;
+    atomic_init(&destroy_count, 0);
+    atomic_init(&destroy_while_rm_held, 0);
+
+    struct nv_rs_rmapi_alloc *a = malloc(sizeof(*a));
+    assert(a != NULL);
+    a->magic = ALLOC_MAGIC_LIVE;
+    a->charge = 16;
+    a->destroy_count = &destroy_count;
+    a->destroy_while_rm_held = &destroy_while_rm_held;
+
+    g_slot.ptr = a;
+    g_slot.users = start_with_rm_ref ? 2u : 1u;
+    g_slot.freed = !start_with_rm_ref;
+    g_slot.charge = 16;
+    g_slot_used = true;
+    g_file_map = a;
+
+    pthread_barrier_t bar;
+    assert(pthread_barrier_init(&bar, NULL, 2) == 0);
+    struct race_ctx ctx = {{ (uintptr_t)a, &bar, mark_freed_first }};
+    pthread_t th;
+    assert(pthread_create(&th, NULL, peer_thread, &ctx) == 0);
+
+    /* Releaser sequence matching nv_rs_rmapi_release: detach under alloc_lock, drop
+     * nv_rs_rmapi_lock, then call nv_rs_rmapi_alloc_put outside the global RM mutex. */
+    struct nv_rs_rmapi_alloc *removed = NULL;
+    mutex_lock(&nv_rs_rmapi_lock);
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    bool had_map = nv_rs_file_map_take(&removed);
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    mutex_unlock(&nv_rs_rmapi_lock);
+    assert(had_map && removed == a);
+
+    /* Open the exact concurrency window between rm_lock unlock and alloc_put. */
+    pthread_barrier_wait(&bar);
+    nv_rs_rmapi_alloc_put(removed);
+
+    assert(pthread_join(th, NULL) == 0);
+    pthread_barrier_destroy(&bar);
+
+    if (start_with_rm_ref) {{
+        /* RM-object hold still keeps heap storage live until RM frees its own ref. */
+        assert(a->magic == ALLOC_MAGIC_LIVE);
+        assert(atomic_load(&destroy_count) == 0);
+        nv_rs_rmapi_alloc_put(a);
+    }}
+    assert(!g_slot_used);
+    assert(atomic_load(&destroy_count) == 1);
+    assert(atomic_load(&destroy_while_rm_held) == 0);
+}}
+
+int main(void) {{
+    for (int i = 0; i < 100; ++i) {{
+        run_race(false, true);
+        run_race(true, true);
+        run_race(false, false);
+    }}
+    return 0;
+}}
+"""
+        run_c_harness("release_lifetime", harness, extra_cflags=("-pthread",))
+
+    def test_deferred_drain_ends_early_only_with_no_flush_and_no_range_pending(self):
+        uvm_rs = without_comments((ROOT / "src/nvidia/kernel/uvm_node.rs").read_text(encoding="utf-8"))
+        funcs = dict(rust_functions(uvm_rs))
+        drain = funcs["drain_deferred_tlb_and_frees"]
+        # A range that waits only for a held page tree leaves TLB_FLUSH_PENDING clear, so the flag
+        # alone must not end the pass: nothing would free its pages once the hold is lifted.
+        self.assertRegex(
+            drain,
+            r"(?s)^(?:(?!\breturn\b).)*if\s+!tlb_pending\s*&&\s*!has_pending_free\s*\{\s*return;\s*\}"
+            r"(?:(?!\breturn\b).)*$",
+        )
+        publish = funcs["publish_and_schedule_deferred_tlb_drain"]
+        self.assertLess(
+            publish.index("TLB_FLUSH_PENDING.store(true"),
+            publish.index("arm_managed_flush_worker()"),
+        )
+        self.assertLess(
+            publish.index("arm_managed_flush_worker()"),
+            publish.index("nv_rs_uvm_schedule_deferred_drain()"),
+        )
+        free_slot = funcs["free_managed_range_slot"]
+        self.assertLess(
+            free_slot.index("slot.pending_free = true;"),
+            free_slot.index("publish_and_schedule_deferred_tlb_drain()"),
+            "slot.pending_free must be stored before publishing TLB_FLUSH_PENDING",
+        )
+        self.assertIn("publish_and_schedule_deferred_tlb_drain()", funcs["flush_eager_managed_trees_trylock"])
+        helper = funcs["drain_deferred_tlb_needs_escalation"]
+        self.assertRegex(
+            helper,
+            r"(?s)drain_deferred_tlb_and_frees\s*\(\s*rm_lock_held\s*\)\s*;.*?"
+            r"!\s*rm_lock_held\s*&&\s*owner_has_pending_deferred_flush\s*\(\s*owner\s*,\s*other_owner\s*\)",
+            "drain_deferred_tlb_needs_escalation must drain and escalate only for the calling owner's pending flush",
+        )
+        file_ioctl = funcs["nv_rs_uvm_file_ioctl"]
+        self.assertRegex(
+            file_ioctl,
+            r"(?s)if\s+drain_deferred_tlb_needs_escalation\s*\(\s*file\s+as\s+usize\s*,\s*other_owner\s*,\s*rm_lock_held\s*\)\s*\{\s*return\s+1\s*;\s*\}.*?"
+            r"try_ioctl_without_rm",
+            "nv_rs_uvm_file_ioctl must escalate (return 1) before try_ioctl_without_rm",
+        )
 
     def test_version_lock_is_leaf_outside_firmware_probe(self):
         kw_skip = {

@@ -432,6 +432,24 @@ pub fn route_for_file(r615_uvm_free: bool, command: u32) -> Option<&'static Rout
     route_in(abi, command)
 }
 
+/// The commands with which a program gives up what it holds: mappings, channels, GPUs, range groups. They go on
+/// while the file still owes a PTE removal or a GPU TLB invalidate; everything else, a new command too, is refused
+/// as stock does after a fatal error (stock divergence SD-92). Commands that map, that give an address or page a
+/// new meaning or that tell the program its memory is ready must stay out of this list.
+pub fn is_teardown(command: u32) -> bool {
+    matches!(
+        command,
+        UVM_FREE
+            | UVM_UNMAP_EXTERNAL
+            | UVM_UNREGISTER_CHANNEL
+            | UVM_UNREGISTER_GPU_VASPACE
+            | UVM_UNREGISTER_GPU
+            | UVM_DISABLE_PEER_ACCESS
+            | UVM_DESTROY_RANGE_GROUP
+            | UVM_CLEAN_UP_ZOMBIE_RESOURCES
+    )
+}
+
 /// Linux error numbers the module returns from the system call itself.
 pub mod errno {
     pub const ENOSYS: i32 = 38;
