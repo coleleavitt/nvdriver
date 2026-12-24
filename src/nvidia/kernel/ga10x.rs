@@ -4458,7 +4458,10 @@ impl Ga10xGpu {
         // NV0080_CTRL_CMD_FB_GET_COMPBIT_STORE_INFO, `Size` first; stock saves the store when GCOFF is supported
         let mut store = [0u8; 80];
         let comptags = if info.gcx.gcoff_rtd3 {
-            self.rm_control(info.client, info.device, 0x0080_1306, &mut store)
+            match self.rm_control_with_copyback(info.client, info.device, 0x0080_1306, &mut store) {
+                Ok((0, false)) => Err(EIO), // no size came back
+                other => other.map(|(status, _)| status),
+            }
         } else {
             Ok(0)
         };
@@ -4500,7 +4503,9 @@ impl Ga10xGpu {
             code(released),
         );
         if (kept, init) != (Ok(0), Ok(0)) {
-            return Ok(());
+            // skipped: a boot without the self-test's object goes on
+            let clean = kept != Ok(0) || self.rm_free(info.client, info.subdevice, KEPT) == Ok(0);
+            return if clean { Ok(()) } else { Err(EIO) };
         }
         // SAFETY: as above
         let gsp = unsafe { &mut *self.gsp };
