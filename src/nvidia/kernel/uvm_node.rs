@@ -8607,6 +8607,21 @@ pub unsafe extern "C" fn nv_rs_uvm_vid_area_lost(gpu_id: u32) {
     unsafe { lose_vid_area((*ptr::addr_of_mut!(PAGE_TREES)).as_mut_slice(), gpu_id) }
 }
 
+/// Whether a program with an open UVM file has a working GPU VA space on `gpu_id`.
+///
+/// # Safety
+/// Caller holds `nv_rs_uvm_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_gpu_has_va_space(gpu_id: u32) -> bool {
+    unsafe { gpu_has_va_space((*ptr::addr_of!(PAGE_TREES)).as_slice(), gpu_id) }
+}
+
+fn gpu_has_va_space(trees: &[SysmemPageTree], gpu_id: u32) -> bool {
+    trees
+        .iter()
+        .any(|tree| tree.active && tree.gpu_id == gpu_id && tree.owner != KEPT_OWNER && !tree.vid_lost)
+}
+
 fn lose_vid_area(trees: &mut [SysmemPageTree], gpu_id: u32) {
     for tree in trees.iter_mut().filter(|tree| tree.active && tree.gpu_id == gpu_id && tree.vid.is_some()) {
         // everything matched by its root key goes now, while the key is still only this tree's: a new tree may get
@@ -15259,6 +15274,23 @@ mod tests {
         assert!(tree.tlb_rollback_pending);
         tree.pages.as_mut_slice()[big_pt].vid_gen = 0;
         assert_eq!(locked(|| tree.ensure_ready()), Err(status::INVALID_STATE), "an invalidate clears no PTE");
+    }
+
+    #[test]
+    fn a_gpu_is_in_use_while_an_open_file_has_a_live_tree_on_it() {
+        let mut tree = SysmemPageTree::new();
+        tree.gpu_id = 0x100;
+        assert!(!gpu_has_va_space(slice::from_ref(&tree), 0x100));
+        tree.active = true;
+        tree.owner = 1;
+        assert!(gpu_has_va_space(slice::from_ref(&tree), 0x100));
+        assert!(!gpu_has_va_space(slice::from_ref(&tree), 0x200));
+        tree.owner = KEPT_OWNER;
+        assert!(!gpu_has_va_space(slice::from_ref(&tree), 0x100), "its program is gone");
+        tree.owner = 1;
+        tree.vid_lost = true;
+        assert!(!gpu_has_va_space(slice::from_ref(&tree), 0x100), "an earlier sleep ended its program");
+        tree.vid_lost = false;
     }
 
     #[test]

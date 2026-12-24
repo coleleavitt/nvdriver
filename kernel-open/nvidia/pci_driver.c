@@ -11,6 +11,7 @@
 #include <linux/mutex.h>
 #include <linux/slab.h>
 #include <linux/string.h>
+#include <linux/suspend.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
 #include "dma_adapter.h"
@@ -22,6 +23,7 @@
 #include "rmapi_node.h"
 #include "hwmon_adapter.h"
 #include "acpi_power_adapter.h"
+#include "uvm_node.h"
 extern bool nv_rs_pci_admitted(u8 class, u32 subclass, u16 vendor, u16 device,
                                u16 subvendor, u16 subdevice, bool named);
 extern int nv_rs_gpu_pm_suspend_begin(void *storage, u32 action,
@@ -70,6 +72,11 @@ MODULE_PARM_DESC(rtd3_enable, "Opt-in runtime PM (RTD3 / D3cold) autosuspend for
 static unsigned int rtd3_delay_ms = 500;
 module_param(rtd3_delay_ms, uint, 0444);
 MODULE_PARM_DESC(rtd3_delay_ms, "RTD3 autosuspend idle delay in ms when rtd3_enable=1 (default: 500)");
+
+/* stock divergence SD-125 */
+static bool s2idle_keep_gpu = false;
+module_param(s2idle_keep_gpu, bool, 0644);
+MODULE_PARM_DESC(s2idle_keep_gpu, "Leave a GPU that a CUDA program uses powered during suspend-to-idle on AC power, so the program survives (default: 0)");
 
 static inline bool nv_rs_rtd3_active(void)
 {
@@ -901,13 +908,51 @@ static int nv_rs_pmops_prepare(struct device *dev)
 }
 #endif
 
+/* Whether this suspend leaves the GPU running (s2idle_keep_gpu): suspend-to-idle does not cut its power, and a
+ * teardown would end the CUDA programs that use it. */
+static bool nv_rs_pm_stays_on(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner)
+{
+#ifdef CONFIG_SUSPEND
+    void *gpu = nv_rs_gpu_owner_state(owner);
+
+    return READ_ONCE(s2idle_keep_gpu) &&
+           pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
+           !nv_rs_gpu_pm_is_suspended(gpu) &&
+           nv_rs_gpu_owner_runtime_active(owner) &&
+           nv_rs_acpi_is_ac_online() &&
+           nv_rs_uvm_gpu_in_use(nv_rs_pdev_gpu_id(pdev)) &&
+           nv_rs_gpu_pm_verify_alive(gpu) == 0;
+#else
+    (void)pdev;
+    (void)owner;
+    return false;
+#endif
+}
+
 static int nv_rs_pmops_suspend(struct device *dev)
 {
+    struct pci_dev *pdev = to_pci_dev(dev);
+    struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
+
+    /* With its state saved here, the PCI core leaves the device and its bridge in D0. */
+    if (owner && nv_rs_pm_stays_on(pdev, owner) && pci_save_state(pdev) == 0) {
+        dev_info(dev, "a CUDA program uses the GPU: it stays powered during suspend-to-idle\n");
+        return 0;
+    }
     return nv_rs_pm_do_suspend(dev, NV_RS_PM_ACTION_STANDBY);
 }
 
 static int nv_rs_pmops_resume(struct device *dev)
 {
+    struct nv_rs_gpu_owner *owner = pci_get_drvdata(to_pci_dev(dev));
+
+    /* A GPU that stayed on needs no resume, unless it was lost meanwhile: then it ends as in a suspend. */
+    if (owner && !nv_rs_gpu_pm_is_suspended(nv_rs_gpu_owner_state(owner)) &&
+        nv_rs_gpu_owner_runtime_active(owner) &&
+        nv_rs_gpu_pm_verify_alive(nv_rs_gpu_owner_state(owner)) != 0) {
+        dev_err(dev, "the GPU did not stay powered during suspend-to-idle\n");
+        (void)nv_rs_pm_do_suspend(dev, NV_RS_PM_ACTION_STANDBY);
+    }
     return nv_rs_pm_do_resume(dev) ? -EIO : 0;
 }
 
