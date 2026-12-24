@@ -81,11 +81,21 @@ impl Ga10xGsp {
         }
         let flags = page[0xf1];
         let out: &mut [u8; gsp_sleep::SR_META_BYTES] = page.try_into().map_err(|_| EINVAL)?;
-        self.save.free(&mut self.dma);
+        // As in stock, the area for GSP-RM's own video memory stays for as long as GSP-RM knows it from an earlier save;
+        // the rest is of use for one resume only (`kgspFreeSuspendResumeData_TU102`).
+        let known = self.save.heap.bytes == heap;
+        self.save.wpr.free();
+        self.save.meta.free(&mut self.dma);
+        if !known {
+            self.save.heap.free();
+        }
         let allocated = self.sleep_allocate(wpr, heap, flags, out);
         if allocated.is_err() {
-            // GSP-RM does not know the area yet
-            self.save.free(&mut self.dma);
+            self.save.wpr.free();
+            self.save.meta.free(&mut self.dma);
+            if !known {
+                self.save.heap.free();
+            }
         }
         allocated
     }
@@ -98,7 +108,9 @@ impl Ga10xGsp {
         meta: &mut [u8; gsp_sleep::SR_META_BYTES],
     ) -> Result<(), i32> {
         self.save.wpr = Radix3::alloc_save_area(self.pci, wpr)?;
-        self.save.heap = Radix3::alloc_save_area(self.pci, heap)?;
+        if self.save.heap.bytes != heap {
+            self.save.heap = Radix3::alloc_save_area(self.pci, heap)?;
+        }
         self.save.meta.alloc_into(&mut self.dma, GSP_PAGE)?;
         gsp_sleep::write_sr_meta(meta, self.save.wpr.addr(), wpr, flags);
         self.save.meta.write(&mut self.dma, 0, meta)
