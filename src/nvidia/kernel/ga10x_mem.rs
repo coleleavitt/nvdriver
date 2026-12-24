@@ -1305,16 +1305,6 @@ impl Ga10xMem {
         Ok(())
     }
 
-    /// Fills one 4 KiB page through the BAR0 window.
-    pub fn window_fill_page(&self, fb: u64, value: u32) -> Result<(), i32> {
-        let a = self.try_window(fb)?;
-        // SAFETY: the window shows video memory from `fb` on; the call only writes registers.
-        match unsafe { nv_rs_ga10x_bar0_fill32(self.regs.0, u64::from(a), value, 1024) } {
-            0 => Ok(()),
-            e => Err(e),
-        }
-    }
-
     pub fn window_read_page(&self, fb: u64, words: &mut [u32]) -> Result<(), i32> {
         let a = self.try_window(fb)?;
         for (i, w) in words.iter_mut().enumerate() {

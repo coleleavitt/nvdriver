@@ -10,6 +10,10 @@ struct nv_rs_pci;
  * them, else smaller ones. */
 int nv_rs_sleep_buffer_alloc(struct nv_rs_pci *pci, u64 bytes, void **out);
 void nv_rs_sleep_buffer_free(void *handle);
+/* Keeps a buffer that the GPU may still use until nv_rs_sleep_buffer_free_abandoned(), once the GPU's DMA has stopped. The
+ * caller of both holds the RM API node's lock. */
+void nv_rs_sleep_buffer_abandon(void *handle, u32 gpu_id);
+void nv_rs_sleep_buffer_free_abandoned(u32 gpu_id);
 /* The bus address and size of a chunk; 0 past the last one. */
 u64 nv_rs_sleep_buffer_chunk(const void *handle, size_t index, u64 *dma);
 /* The CPU address of the 4 KiB at `offset`; NULL past the end. May sleep. */

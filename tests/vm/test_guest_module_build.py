@@ -483,7 +483,6 @@ class GuestModuleBuildTests(unittest.TestCase):
             "nv_rs_ga10x_set_power_source",
             "nv_rs_ga10x_set_aux_power_state",
             "nv_rs_ga10x_nvpcf_event",
-            "nv_rs_ga10x_sleep_step",
         ):
             self.assertIn(f"-u {symbol}", script_text, f"{symbol} has no -u anchor")
             self.assertRegex(

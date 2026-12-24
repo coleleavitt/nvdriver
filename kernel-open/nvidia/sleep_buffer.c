@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <linux/dma-mapping.h>
 #include <linux/errno.h>
+#include <linux/list.h>
 #include <linux/mm.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
@@ -20,7 +21,12 @@ struct nv_rs_sleep_buffer {
 	struct device *dev;
 	struct nv_rs_sleep_chunk *chunks;
 	size_t count;
+	/* once abandoned */
+	struct list_head abandoned;
+	u32 gpu_id;
 };
+
+static LIST_HEAD(nv_rs_sleep_abandoned);
 
 void nv_rs_sleep_buffer_free(void *handle)
 {
@@ -37,6 +43,26 @@ void nv_rs_sleep_buffer_free(void *handle)
 	kvfree(b->chunks);
 	nv_rs_pci_put(b->pci);
 	kfree(b);
+}
+
+void nv_rs_sleep_buffer_abandon(void *handle, u32 gpu_id)
+{
+	struct nv_rs_sleep_buffer *b = handle;
+
+	b->gpu_id = gpu_id;
+	list_add(&b->abandoned, &nv_rs_sleep_abandoned);
+}
+
+void nv_rs_sleep_buffer_free_abandoned(u32 gpu_id)
+{
+	struct nv_rs_sleep_buffer *b, *next;
+
+	list_for_each_entry_safe(b, next, &nv_rs_sleep_abandoned, abandoned) {
+		if (b->gpu_id != gpu_id)
+			continue;
+		list_del(&b->abandoned);
+		nv_rs_sleep_buffer_free(b);
+	}
 }
 
 int nv_rs_sleep_buffer_alloc(struct nv_rs_pci *pci, u64 bytes, void **out)

@@ -4463,16 +4463,18 @@ impl Ga10xGpu {
         );
     }
     /// Whether a channel of GR0's runlist keeps the engine busy (`NV_CHRAM_CHANNEL_ENG_BUSY`). Work that waits for a
-    /// semaphore does not. `seen` collects the status bits of all channels.
+    /// semaphore does not. Without the address of the channel RAM the answer is yes. `seen` collects the status bits of
+    /// all channels.
     #[inline(never)]
     fn gr0_busy(&self, seen: &mut u32) -> bool {
         const CHANNELS: u32 = 2048;
         const ENG_BUSY: u32 = 1 << 11;
+        if self.gr0_chram == 0 {
+            return true;
+        }
         let mut all = 0;
-        if self.gr0_chram != 0 {
-            for i in 0..CHANNELS {
-                all |= self.mem.regs.rd(self.gr0_chram + 4 * i);
-            }
+        for i in 0..CHANNELS {
+            all |= self.mem.regs.rd(self.gr0_chram + 4 * i);
         }
         *seen |= all;
         all & ENG_BUSY != 0
@@ -6386,28 +6388,6 @@ pub extern "C" fn nv_rs_ga10x_asleep(gpu_id: u32) -> bool {
     SLOTS
         .iter()
         .any(|s| s.state.load(Ordering::Acquire) == SLEEPING && s.gpu_id.load(Ordering::Relaxed) == gpu_id)
-}
-
-/// `gsp_sleep_step`, development only: 1 pauses the programs of the first GPU, 0 lets them go on, 2 saves, overwrites
-/// and restores their video memory while they are paused, 3 does that with all video memory and restarts GSP-RM.
-#[cfg(not(test))]
-#[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_ga10x_sleep_step(step: u32) -> i32 {
-    let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
-    let first = SLOTS
-        .iter()
-        .filter(|s| s.state.load(Ordering::Acquire) == ACTIVE)
-        .map(|s| s.gpu_id.load(Ordering::Relaxed))
-        .min();
-    let Some(g) = first.and_then(get) else {
-        return ga10x_gsp::ENODEV;
-    };
-    match step {
-        0 | 1 => g.pause_user_channels(step == 1).err().unwrap_or(0),
-        2 => crate::ga10x_scrub::sleep_copy::exchange_client_memory(g),
-        3 => crate::ga10x_scrub::sleep_copy::cycle(g),
-        _ => EINVAL,
-    }
 }
 
 /// Whether the GSP-RM that the driver booted on `gpu_id` still runs. A GPU that lost its power or was reset meanwhile

@@ -1049,13 +1049,6 @@ pub extern "C" fn nv_rs_ga10x_set_aux_power_state(
     -19
 }
 
-/// Guest stub of the development-only `gsp_sleep_step` hook: the EDU guest has no GSP-RM, so `-ENODEV`.
-#[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_ga10x_sleep_step(step: u32) -> i32 {
-    let _ = step;
-    -19
-}
-
 /// Guest stub for the ACPI NVPCF power-mode notification. The EDU guest has no GA10x power path.
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_ga10x_nvpcf_event() {}

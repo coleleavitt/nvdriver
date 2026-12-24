@@ -5,6 +5,8 @@ use core::ffi::c_void;
 unsafe extern "C" {
     fn nv_rs_sleep_buffer_alloc(pci: *mut c_void, bytes: u64, out: *mut *mut c_void) -> i32;
     fn nv_rs_sleep_buffer_free(handle: *mut c_void);
+    fn nv_rs_sleep_buffer_abandon(handle: *mut c_void, gpu_id: u32);
+    fn nv_rs_sleep_buffer_free_abandoned(gpu_id: u32);
     fn nv_rs_sleep_buffer_chunk(handle: *const c_void, index: usize, dma: *mut u64) -> u64;
     fn nv_rs_sleep_buffer_at(handle: *const c_void, offset: u64) -> *mut c_void;
     fn nv_rs_sleep_buffer_sync(handle: *mut c_void, for_cpu: bool);
@@ -45,11 +47,8 @@ impl SleepBuffer {
     /// Keeps the memory until [`after_gsp_stop`]: a copy that did not end may still use it. The caller holds the RM API
     /// node's lock.
     fn abandon(self, gpu_id: u32) {
-        // SAFETY: the caller's lock.
-        match unsafe { &mut *ABANDONED.0.get() }.iter_mut().find(|slot| slot.is_none()) {
-            Some(slot) => *slot = Some((gpu_id, self)),
-            None => core::mem::forget(self),
-        }
+        // SAFETY: `handle` is live, and its owner is the list from here on.
+        unsafe { nv_rs_sleep_buffer_abandon(core::mem::ManuallyDrop::new(self).handle, gpu_id) };
     }
 }
 
@@ -60,17 +59,10 @@ impl Drop for SleepBuffer {
     }
 }
 
-struct Abandoned(core::cell::UnsafeCell<[Option<(u32, SleepBuffer)>; 4]>);
-// SAFETY: used only under the RM API node's lock.
-unsafe impl Sync for Abandoned {}
-static ABANDONED: Abandoned = Abandoned(core::cell::UnsafeCell::new([const { None }; 4]));
-
 /// Frees the buffers of copies that did not end: the DMA of `gpu_id` has stopped. The caller holds the RM API node's lock.
 pub(crate) fn after_gsp_stop(gpu_id: u32) {
-    // SAFETY: the caller's lock.
-    for slot in unsafe { &mut *ABANDONED.0.get() } {
-        drop(slot.take_if(|(id, _)| *id == gpu_id));
-    }
+    // SAFETY: no copy can use them any more.
+    unsafe { nv_rs_sleep_buffer_free_abandoned(gpu_id) };
 }
 
 /// Copies the whole of `buffer` from (`save`) or to the video memory at `vram`, and waits for the end. On an error
@@ -110,79 +102,6 @@ pub(crate) fn copy(g: &mut Ga10xGpu, vram: u64, buffer: &SleepBuffer, save: bool
     Ok(())
 }
 
-/// Pauses a GPU's programs, saves their video memory, overwrites it and puts it back: a sleep without the sleep.
-/// Returns 0 or a negative errno. On an error after the overwrite the programs stay paused, since their memory is lost.
-#[inline(never)]
-pub(crate) fn exchange_client_memory(g: &mut Ga10xGpu) -> i32 {
-    const SEED: u64 = 0xdead_51ee_b000;
-    const STEP: u64 = 256 << 20;
-    let (base, last) = (g.mem.client_base, g.mem.client_last);
-    if last < base || !is_active(g) {
-        return EINVAL;
-    }
-    let bytes = (last - base + 1) & !0xfff;
-    if bytes < STEP {
-        return EINVAL;
-    }
-    let (saved, junk) = match (SleepBuffer::new(g.pci, bytes), SleepBuffer::new(g.pci, STEP)) {
-        (Ok(saved), Ok(junk)) => (saved, junk),
-        (Err(e), _) | (_, Err(e)) => return e,
-    };
-    // SAFETY: a live buffer that no copy uses.
-    unsafe { nv_rs_sleep_buffer_fill(junk.handle, SEED) };
-    if let Err(e) = g.pause_user_channels(true) {
-        return e;
-    }
-    let t0 = ga10x_gsp::now_ns();
-    if let Err(e) = copy(g, base, &saved, true) {
-        saved.abandon(g.gpu_id);
-        let _ = g.pause_user_channels(false);
-        return e;
-    }
-    let t1 = ga10x_gsp::now_ns();
-    let mut result = Ok(());
-    let mut at = 0;
-    while result.is_ok() && at + STEP <= bytes {
-        result = copy(g, base + at, &junk, false);
-        at += STEP;
-    }
-    // read the last overwritten step back: the programs' data is really gone
-    // SAFETY: the copies into the buffer's range have ended.
-    unsafe { nv_rs_sleep_buffer_fill(junk.handle, !SEED) };
-    let result = result.and_then(|()| copy(g, base + at - STEP, &junk, true));
-    // SAFETY: as above
-    let kept = unsafe { nv_rs_sleep_buffer_mismatches(junk.handle, SEED) };
-    let t2 = ga10x_gsp::now_ns();
-    let result = result.and_then(|()| copy(g, base, &saved, false));
-    let t3 = ga10x_gsp::now_ns();
-    if let Err(e) = result {
-        ga10x_gsp::error(g.pci, b"sleep exchange: FAILED, client memory lost (errno, bytes)\0", e as u64, bytes, 0, 0);
-        saved.abandon(g.gpu_id);
-        junk.abandon(g.gpu_id);
-        return e;
-    }
-    ga10x_gsp::note(
-        g.pci,
-        b"sleep exchange: done (bytes, words not overwritten in the last step, us to save, us to restore)\0",
-        bytes,
-        kept,
-        (t1 - t0) / 1000,
-        (t3 - t2) / 1000,
-    );
-    g.pause_user_channels(false).err().unwrap_or(0)
-}
-
-/// Runs `f` on every page in use of the kernel side's area; `at` is the offset in the area. The number of pages.
-fn each_kernel_page(g: &mut Ga10xGpu, mut f: impl FnMut(&mut Ga10xGpu, u64, u64) -> Result<(), i32>) -> Result<u64, i32> {
-    let (mut from, mut pages) = (g.mem.int_floor, 0);
-    while let Some(page) = g.mem.used_page_from(from) {
-        f(g, page, page - g.mem.int_floor)?;
-        pages += 1;
-        from = page + 0x1000;
-    }
-    Ok(pages)
-}
-
 /// All video memory of a GPU whose GSP-RM has saved itself and stopped.
 struct Saved {
     client: SleepBuffer,
@@ -197,11 +116,9 @@ unsafe impl Sync for Asleep {}
 static ASLEEP: Asleep = Asleep(core::cell::UnsafeCell::new(None));
 
 /// Pauses the programs, saves all video memory and lets GSP-RM save itself. On an error the programs go on, except when
-/// GSP-RM did not stop properly: then the GPU has to be torn down. `spoil` overwrites the programs' memory after the
-/// save, as the self-test wants it.
+/// GSP-RM did not stop properly: then the GPU has to be torn down.
 #[inline(never)]
-fn save(g: &mut Ga10xGpu, spoil: bool) -> Result<Saved, i32> {
-    const STEP: u64 = 256 << 20;
+fn save(g: &mut Ga10xGpu) -> Result<Saved, i32> {
     let (base, last, floor) = (g.mem.client_base, g.mem.client_last, g.mem.int_floor);
     let area_bytes = g.mem.int_top.saturating_sub(floor);
     if last < base || !is_active(g) || g.mem.zero_fb || area_bytes == 0 || g.mem.any_lent() {
@@ -210,7 +127,6 @@ fn save(g: &mut Ga10xGpu, spoil: bool) -> Result<Saved, i32> {
     let bytes = (last - base + 1) & !0xfff;
     let client = SleepBuffer::new(g.pci, bytes)?;
     let mut area = SleepBuffer::new(g.pci, area_bytes)?;
-    let junk = if spoil { Some(SleepBuffer::new(g.pci, STEP)?) } else { None };
     g.pause_user_channels(true)?;
     if let Err(e) = g.sleep_register_now() {
         let _ = g.pause_user_channels(false);
@@ -222,16 +138,6 @@ fn save(g: &mut Ga10xGpu, spoil: bool) -> Result<Saved, i32> {
         area.abandon(g.gpu_id);
         let _ = g.pause_user_channels(false);
         return Err(e);
-    }
-    if let Some(junk) = junk {
-        let mut at = 0;
-        while at + STEP <= bytes {
-            if let Err(e) = copy(g, base + at, &junk, false) {
-                junk.abandon(g.gpu_id);
-                return Err(e);
-            }
-            at += STEP;
-        }
     }
     let stopped = crate::ga10x_events::sleep(g, true)
         .and_then(|()| g.sleep_kernel_channels(true))
@@ -247,9 +153,7 @@ fn save(g: &mut Ga10xGpu, spoil: bool) -> Result<Saved, i32> {
     if let Err(e) = stopped {
         let _ = g.sleep_kernel_channels(false);
         let _ = crate::ga10x_events::sleep(g, false);
-        if !spoil {
-            let _ = g.pause_user_channels(false);
-        }
+        let _ = g.pause_user_channels(false);
         return Err(e);
     }
     g.sleep_gsp(true)?;
@@ -336,7 +240,7 @@ pub(crate) fn sleep(g: &mut Ga10xGpu) -> i32 {
         return EINVAL; // one GPU at a time
     }
     let t0 = ga10x_gsp::now_ns();
-    match save(g, false) {
+    match save(g) {
         Ok(saved) => {
             *slot = Some((g.gpu_id, saved));
             ga10x_gsp::note(g.pci, b"sleep: saved (us)\0", (ga10x_gsp::now_ns() - t0) / 1000, 0, 0, 0);
@@ -368,29 +272,6 @@ pub(crate) fn wake(g: &mut Ga10xGpu, powered: bool) -> i32 {
         Ok(()) => 0,
         Err(e) => {
             ga10x_gsp::error(g.pci, b"sleep: not restored, the programs are lost (errno)\0", e as u64, 0, 0, 0);
-            e
-        }
-    }
-}
-
-/// Everything of a sleep except the loss of power, with programs loaded; all video memory is overwritten in between.
-/// Returns 0 or a negative errno. After an error past the first overwrite the GPU needs a reboot.
-#[inline(never)]
-pub(crate) fn cycle(g: &mut Ga10xGpu) -> i32 {
-    let t0 = ga10x_gsp::now_ns();
-    let result = save(g, true).and_then(|saved| {
-        // as after a loss of power: nothing the kernel side had there is left
-        each_kernel_page(g, |g, page, _| g.mem.window_fill_page(page, 0x6a6a_6a6a))?;
-        restore(g, saved)
-    });
-    let us = (ga10x_gsp::now_ns() - t0) / 1000;
-    match result {
-        Ok(()) => {
-            ga10x_gsp::note(g.pci, b"sleep cycle: done (us)\0", us, 0, 0, 0);
-            0
-        }
-        Err(e) => {
-            ga10x_gsp::error(g.pci, b"sleep cycle: FAILED (errno, us)\0", e as u64, us, 0, 0);
             e
         }
     }
