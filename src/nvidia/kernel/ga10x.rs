@@ -7164,6 +7164,14 @@ pub(crate) fn set_gsp_slot_for_test(gpu_id: u32, clean_stop: bool) {
         .store(if clean_stop { FREE } else { ENDING }, Ordering::Release);
 }
 
+/// A slot whose teardown did not confirm that the GPU's DMA stopped.
+#[cfg(test)]
+pub(crate) fn set_leaked_slot_for_test(gpu_id: u32) {
+    set_gsp_slot_for_test(gpu_id, false);
+    SLOTS[0].dma_leaked.store(true, Ordering::Relaxed);
+    SLOTS[0].state.store(QUARANTINED, Ordering::Release);
+}
+
 #[cfg(test)]
 pub(crate) fn with_test_control_gpu<T>(gpu_id: u32, gsp: &mut Ga10xGsp, run: impl FnOnce() -> T) -> T {
     let _guard = crate::gsp_bringup::test_quarantine_lock();
