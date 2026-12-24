@@ -1040,6 +1040,10 @@ pub(crate) struct Ga10xGpu {
     pub runlist_valid: [bool; 0x40],
     /// BAR0 offset of the channel RAM of GR0's runlist (`ENGINE_INFO_TYPE_CHRAM_PRI_BASE`, 580), 0 when unknown.
     pub gr0_chram: u32,
+    /// GR0 got quiet for the sleep that begins (`nv_rs_ga10x_sleep_quiesce`), so its state may be saved.
+    pub sleep_ready: bool,
+    /// The programs' channels were stopped and are not known to run again: their BAR mappings stay away.
+    pub user_channels_off: bool,
     /// Parsed `NV2080_CTRL_CMD_FIFO_GET_DEVICE_INFO_TABLE` (`0x2080_1112`) entries (engine type,
     /// runlist, PBDMA list) for GRCE partner & async copy-engine selection (`ga10x_kchan`).
     pub engines: [nv_rs_core::gpu::kchan::DeviceInfoEngine; 64],
@@ -4528,6 +4532,7 @@ impl Ga10xGpu {
                 return Err(ga10x_gsp::ETIMEDOUT);
             }
         }
+        self.user_channels_off = true;
         let status = self.rm_control(client, subdevice, 0x2080_1117, &mut [u8::from(pause)]);
         // A doorbell is lost while the channels are off, so the mappings return only when they are on again. A pause that
         // failed may have stopped some.
@@ -4537,6 +4542,7 @@ impl Ga10xGpu {
             status == Ok(0)
         };
         if running {
+            self.user_channels_off = false;
             // SAFETY: as above
             unsafe { nv_rs_rmapi_pause_user_mappings(self.gpu_id, false) };
         }
@@ -6171,6 +6177,11 @@ impl Ga10xGpu {
         }
         ga10x_gsp::free(self.scratch);
         self.scratch = ptr::null_mut();
+        if self.user_channels_off {
+            // a pause that outlived a failed restore ends with the session
+            // SAFETY: only changes the mappings of the programs' files; the RM API lock is held.
+            unsafe { nv_rs_rmapi_pause_user_mappings(self.gpu_id, false) };
+        }
         (dma_leaked, pending_hbm_baseline)
     }
 
@@ -6335,6 +6346,7 @@ pub extern "C" fn nv_rs_ga10x_sleep_quiesce(gpu_id: u32) -> bool {
                         u64::from(seen),
                         0,
                     );
+                    g.sleep_ready = true;
                     return true;
                 }
             }
@@ -6383,6 +6395,23 @@ fn swap_state(gpu_id: u32, from: u32, to: u32) -> bool {
         s.gpu_id.load(Ordering::Relaxed) == gpu_id
             && s.state.compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire).is_ok()
     })
+}
+
+/// After a sleep, also one that stopped early: the programs get their BAR mappings back, unless their channels are still
+/// off after a failed restore, where a doorbell would be lost. Then the teardown ends the pause.
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_sleep_end(gpu_id: u32) {
+    let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
+    if let Some(g) = get(gpu_id) {
+        g.sleep_ready = false;
+        if g.user_channels_off {
+            ga10x_gsp::error(g.pci, b"sleep: the programs' channels are still off, their GPU access stays blocked\0", 0, 0, 0, 0);
+            return;
+        }
+    }
+    // SAFETY: only changes the mappings of the programs' files.
+    unsafe { nv_rs_rmapi_pause_user_mappings(gpu_id, false) };
 }
 
 /// Whether `gpu_id` sleeps with its state saved.

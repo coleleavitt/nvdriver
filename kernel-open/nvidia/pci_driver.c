@@ -44,6 +44,7 @@ extern void nv_rs_gpu_pm_runtime_resume_finish(void *storage);
 extern int nv_rs_gpu_pm_verify_alive(void *storage);
 extern bool nv_rs_ga10x_gsp_alive(u32 gpu_id);
 extern bool nv_rs_ga10x_sleep_quiesce(u32 gpu_id);
+extern void nv_rs_ga10x_sleep_end(u32 gpu_id);
 extern int nv_rs_ga10x_sleep_save(u32 gpu_id);
 extern int nv_rs_ga10x_sleep_restore(u32 gpu_id, bool powered);
 extern bool nv_rs_ga10x_asleep(u32 gpu_id);
@@ -1005,9 +1006,9 @@ static int nv_rs_pm_quiesce(struct device *dev, void *prepare)
     if (owner && !prepare) {
         if (nv_rs_ga10x_asleep(gpu_id))
             (void)nv_rs_pm_wake_saved(dev, pdev, owner, true);
-        nv_rs_rmapi_pause_user_mappings(gpu_id, false);
+        nv_rs_ga10x_sleep_end(gpu_id);
     } else if (owner && nv_rs_pm_can_save(pdev, owner) && !nv_rs_ga10x_sleep_quiesce(gpu_id)) {
-        dev_warn(dev, "the GPU did not get idle: a program that uses it may hang after the sleep\n");
+        dev_warn(dev, "the GPU did not get idle: a sleep that powers it off ends the programs that use it\n");
     }
     device_unlock(dev);
     return 0;

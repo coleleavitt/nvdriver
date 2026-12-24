@@ -52,7 +52,7 @@ static bool gets_idle, mappings_away; static int quiesces;
 #define device_lock(d) ((void)(d))
 #define device_unlock(d) ((void)(d))
 static bool nv_rs_ga10x_sleep_quiesce(u32 id) { (void)id; ++quiesces; mappings_away = gets_idle; return gets_idle; }
-static void nv_rs_rmapi_pause_user_mappings(u32 id, bool pause) { (void)id; mappings_away = pause; }
+static void nv_rs_ga10x_sleep_end(u32 id) { (void)id; mappings_away = false; }
 static int nv_rs_pm_enter_d3hot(struct pci_dev *p, bool runtime) { (void)p; assert(!runtime); return d3_error; }
 static int nv_rs_pm_power_on_and_verify(struct device *d, struct pci_dev *p, struct nv_rs_gpu_owner *o, void *g, u32 id,
                                         u32 q, bool *r)

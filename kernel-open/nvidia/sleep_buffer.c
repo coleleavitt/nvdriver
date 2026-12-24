@@ -117,8 +117,8 @@ int nv_rs_sleep_buffer_alloc(struct nv_rs_pci *pci, u64 bytes, void **out)
 
 		while ((PAGE_SIZE << order) > left)
 			--order;
-		if (order)
-			gfp |= __GFP_NORETRY | __GFP_COMP;
+		/* no OOM killer: without the memory the GPU is torn down instead */
+		gfp |= order ? __GFP_NORETRY | __GFP_COMP : __GFP_RETRY_MAYFAIL;
 		c->page = alloc_pages(gfp, order);
 		if (!c->page) {
 			if (!order)

@@ -132,6 +132,9 @@ fn save(g: &mut Ga10xGpu) -> Result<Saved, i32> {
     if last < base || !is_active(g) || g.mem.zero_fb || area_bytes == 0 || g.mem.any_lent() {
         return Err(EINVAL);
     }
+    if !g.sleep_ready {
+        return Err(ga10x_gsp::EBUSY); // it did not get quiet before the freeze, or a program came later
+    }
     let bytes = (last - base + 1) & !0xfff;
     let client = SleepBuffer::new(g.pci, bytes)?;
     let mut area = SleepBuffer::new(g.pci, area_bytes)?;

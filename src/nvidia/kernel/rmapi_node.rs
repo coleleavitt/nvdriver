@@ -14593,7 +14593,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_resolve_dmabuf_object(
         #[cfg(not(nv_rs_edu_guest))]
         let (dyn_bar1_cookie, count, bar1_deferred) = {
             let Some(g) = crate::ga10x::get(obj.gpu) else {
-                return status::NOT_SUPPORTED.0;
+                let asleep = crate::ga10x::nv_rs_ga10x_asleep(obj.gpu);
+                return if asleep { status::BUSY_RETRY.0 } else { status::NOT_SUPPORTED.0 };
             };
             let static_end = g.mem.bar1_mapped;
             // What the ranges mean must not change within one export: `is_active` is fixed while the node lock is
