@@ -8583,7 +8583,8 @@ EXPORT_SYMBOL(nv_rs_rmapi_register_kms_pages);
  * Caller holds `nv_rs_rmapi_lock` (strict lock order: nv_rs_rm_api_lock -> nv_rs_rmapi_lock ->
  * nv_rs_rmapi_alloc_lock). On success, caller owns `*out_pages` (put_page on each page + kvfree)
  * and must subsequently release `*out_pin_token` with `nv_rs_rmapi_os_release_kms_pages()`.
- * `*out_cache` is the pages' cache type (nv_rs_rmapi_user_cache); every CPU mapping has to use it. */
+ * `*out_cache` is the type of the kernel mapping of the pages, 0 cached, 1 uncached or 2 write-combined; it is 1 for a
+ * write-combined allocation whose direct map could only be made uncached. The caller's CPU mappings have to use it. */
 int nv_rs_rmapi_os_acquire_kms_pages(u64 token, u64 expected_bytes,
                                      struct page ***out_pages,
                                      u32 *out_page_count,
@@ -8660,7 +8661,7 @@ int nv_rs_rmapi_os_acquire_kms_pages(u64 token, u64 expected_bytes,
     }
     *out_pages = pages;
     *out_page_count = nr_pages;
-    *out_cache = nv_rs_rmapi_user_cache(alloc);
+    *out_cache = !alloc->kernel_uc ? 0 : nv_rs_rmapi_kernel_is_wc(alloc) ? 2 : 1;
     *out_pin_token = token;
 out_unlock:
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
