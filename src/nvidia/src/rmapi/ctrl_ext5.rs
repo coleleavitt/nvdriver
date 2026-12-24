@@ -702,7 +702,8 @@ fn dev_fifo_1714(params: &mut [u8]) -> NvStatus {
     }
 }
 
-/// `0x20800134` (`_nv057899rm`): `u32@0 == 0xffffffff` -> `INVALID_ARGUMENT`, else `NOT_SUPPORTED`.
+/// `0x20800134` (`_nv057899rm`): `u32@0 == 0xffffffff` -> `INVALID_ARGUMENT`, else `NOT_SUPPORTED`. Stock sets
+/// the ECC mode here (stock divergence SD-150).
 #[inline(never)]
 fn gpu_0134(params: &mut [u8]) -> NvStatus {
     if params.len() < 4 {

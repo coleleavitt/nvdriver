@@ -4,14 +4,15 @@ use core::{
 };
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::{
-    fan_cooler,
+    fan_cooler::{self, PmuFanOwnership},
     gv100_p0_boost::{VID0_PWM_0, VID0_PWM_1},
     gv100_pmu_tables, pmu_bar2, pmu_events,
     pmu_fbq::{
         self, FixedSurface, Io, Queue, Transport, COMMAND_ELEMENT, ELEMENTS, HPQ_HEAD, LPQ_HEAD,
         LPQ_OFFSET, MESSAGE_ELEMENT, MSGQ_HEAD, MSGQ_OFFSET, MSGQ_TAIL, REQUEST_OFFSET,
     },
-    pmu_irq_service as irq, pmu_volt,
+    pmu_irq_service::{self, self as irq},
+    pmu_level, pmu_unload, pmu_volt,
     registers::RegisterIo,
 };
 use nv_rs_core::mmu::bar2_setup::{self, Inputs, Plan, Wait};
@@ -44,6 +45,10 @@ struct State {
     pmu_vbios: RefCell<Option<PmuVbios>>,
     fan_channel_row: RefCell<Option<(u8, [u8; pmu_volt::THERM_CHANNEL_ENTRY_BYTES])>>,
     fan: RefCell<Option<FanSession>>,
+    kernel_state: RefCell<u32>,
+    events: RefCell<u32>,
+    deferred: RefCell<u32>,
+    reset_pending: RefCell<bool>,
 }
 
 struct PmuVbios(Vec<u8>);
@@ -329,6 +334,19 @@ enum Mode {
     Unclean(u8, u8),
 }
 
+const NOTE_PMU_UNLOAD: u32 = 0;
+const NOTE_EVENTS: u32 = 0;
+
+struct Parts {
+    notes: Notes,
+}
+
+struct Notes;
+
+impl Notes {
+    fn note(&self, _: u32, _: u32) {}
+}
+
 /// How the claim is lost once the reply is queued.
 #[derive(Clone, Copy, Debug)]
 enum ClaimLoss {
@@ -343,6 +361,7 @@ struct Post {
 
 struct PmuIo<'a, 'b> {
     state: &'a State,
+    parts: Parts,
     rpc: &'b RefCell<[u8; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]>,
     registers: Reg,
     regs: BTreeMap<u32, u32>,
@@ -426,6 +445,7 @@ impl<'a, 'b> PmuIo<'a, 'b> {
     ) -> Self {
         let mut io = Self {
             state,
+            parts: Parts { notes: Notes },
             rpc,
             registers: Reg::default(),
             regs: BTreeMap::from([
@@ -1115,8 +1135,29 @@ fn silent_therm_set_refuses_the_next_load_before_staging_until_a_clean_late_repl
     }
 }
 
+impl pmu_unload::Io for PmuIo<'_, '_> {
+    fn memory_system_quiesce(&mut self) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    fn reset_after_failure(&mut self) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    fn surface_cpu_unmap(&mut self) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    fn surface_unmap(&mut self) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    fn buffer_unmap(&mut self) -> Result<(), NvStatus> {
+        Ok(())
+    }
+}
+
+const FAN_ON: [u8; 4] = [0x12, 1, 1, 0];
+const FAN_OFF: [u8; 4] = [0x12, 1, 0, 0];
 const COOLERS: [u8; 4] = [0x12, 0, 0x16, 0];
 const POLICIES: [u8; 4] = [0x12, 0, 0x17, 0];
+const DETACH: [u8; 4] = [0x0f, 1, 0, 0];
 
 fn with_fan_image(image: Option<PmuVbios>, test: impl FnOnce(&mut PmuIo<'_, '_>)) {
     let state = State::default();
@@ -1145,6 +1186,10 @@ fn only_a_board_with_a_usable_fan_gets_a_fan_session() {
             assert_eq!((io.registers.fan_reads, io.posts.len()), (reads, 0), "{name}");
             let class = io.state.fan.borrow().as_ref().map(|fan| fan.cooling.vbios(&io.state.transport.borrow(), io));
             assert_eq!(class, opens.then_some(fan_cooler::VbiosCoolingConfig::Active { sci_fan: true }), "{name}");
+            // A second open keeps the session and what it posted.
+            io.state.fan.borrow_mut().as_mut().map(|fan| fan.posted = true);
+            assert_eq!(pmu_fan_session_open(io).is_some(), opens, "{name}");
+            assert_eq!(io.state.fan.borrow().as_ref().map(|fan| fan.posted), opens.then_some(true), "{name}");
             // The image outlives start-up only for the close of a fan session.
             startup_end(io);
             assert_eq!(io.state.pmu_vbios.borrow().is_some(), opens, "{name}");
@@ -1186,12 +1231,166 @@ fn fan_group_set_stages_the_whole_group_and_records_that_it_was_posted() {
         assert!(fan.posted);
         let again = |io: &mut PmuIo<'_, '_>| pmu_fan_group_set(io, 0, &mut fan, None);
         assert_without_bar2_or_posts(io, again, Rejected(0x63), 1);
+        // A write that fails in the middle of a group sends nothing.
+        let (whole, posts) = (io.surface.len(), io.posts.len());
+        io.surface.truncate(GV100_FAN_POLICY_GROUP.surface as usize + 0x80);
+        fan.posted = false;
+        assert_eq!(pmu_fan_group_set(io, 0, &mut fan, Some(RestoreRomV1)), Rejected(0x84));
+        assert_eq!((io.posts.len(), fan.posted), (posts, false));
+        io.surface.resize(whole, 0);
         // Without the image there is nothing to stage.
         io.state.pmu_vbios.take();
-        fan.posted = false;
         let policies = |io: &mut PmuIo<'_, '_>| pmu_fan_group_set(io, 0, &mut fan, Some(RestoreRomV1));
         assert_without_bar2_or_posts(io, policies, Rejected(0x84), 0);
         assert!(!fan.posted);
+    });
+}
+
+/// Runs the start-up end and the real unload with `image`. `start` is what the driver did with the fan before.
+fn unload_with_fan(
+    image: Option<PmuVbios>,
+    start: impl FnOnce(&mut PmuIo<'_, '_>),
+    check: impl FnOnce(&mut PmuIo<'_, '_>, &[[u8; 4]], Option<(u32, u32, u32)>),
+) {
+    reset_logs();
+    let state = State::default();
+    state.kernel_state.replace(irq::STATE_INIT_DONE);
+    state.pmu_vbios.replace(image);
+    let rpc = RefCell::new([0u8; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
+    let io = &mut PmuIo::started(&state, &rpc);
+    start(io);
+    startup_end(io);
+    let (opened, reads) = (io.posts.len(), io.registers.fan_reads);
+    assert!(pmu_unload_step(io).detached);
+    assert_eq!(io.registers.fan_reads, reads, "register read at close");
+    let sent: Vec<_> = io.posts[opened..].iter().map(|post| post.command).collect();
+    let logs = POWER_LOGS.with(|v| v.borrow().clone());
+    assert!(logs.len() <= 1 && logs.iter().all(|line| line.0 == 12));
+    check(io, &sent, logs.first().map(|&(_, load, coolers, policies)| (load, coolers, policies)));
+}
+
+/// Turns the fan on in stock's order, but goes on after a failure.
+fn fan_on(io: &mut PmuIo<'_, '_>) {
+    pmu_fan_session_open(io).unwrap();
+    let mut fan = io.state.fan.take().unwrap();
+    let initial = gv100_pmu_tables::Gv100FanPolicyGroupMode::InitialRomV1;
+    for mode in [None, Some(initial)] {
+        let _ = pmu_fan_group_set(io, 0, &mut fan, mode);
+    }
+    let _ = fan.cooling.load_pmu_fan(&mut io.state.transport.borrow_mut(), io);
+    io.state.fan.replace(Some(fan));
+}
+
+fn fan_ownership(io: &PmuIo<'_, '_>) -> PmuFanOwnership {
+    let fan = io.state.fan.borrow();
+    fan.as_ref().unwrap().cooling.ownership(&io.state.transport.borrow(), io).unwrap()
+}
+
+#[test]
+fn fan_close_turns_the_fan_off_and_restores_both_groups_before_the_detach() {
+    const GROUPS: std::ops::Range<usize> = 0x1_0650..0x1_1e70;
+    let open = RefCell::new(Vec::new());
+    let start = |io: &mut PmuIo<'_, '_>| {
+        fan_on(io);
+        assert_eq!(fan_ownership(io), PmuFanOwnership::Loaded);
+        open.replace(io.surface[GROUPS].to_vec());
+        io.surface[GROUPS].fill(0xa5);
+    };
+    unload_with_fan(Some(PmuVbios::with_fan()), start, |io, sent, log| {
+        assert_eq!(sent, [FAN_OFF, COOLERS, POLICIES, DETACH]);
+        assert_eq!(log, Some((0, 0, 0)));
+        assert_eq!(fan_ownership(io), PmuFanOwnership::NotLoaded);
+        // Only the ROM v1 byte of the policy header differs from the open.
+        let mut want = open.take();
+        assert_eq!((want[2], want[0xa12], want[0xa1c]), (0x16, 0x17, 1));
+        want[0xa1c] = 0;
+        assert!(io.surface[GROUPS] == want);
+    });
+}
+
+#[test]
+fn failed_fan_close_follows_stock_and_never_stops_the_detach() {
+    const NOT_SENT: u32 = u32::MAX;
+    const LATE: u32 = 0x8000_0065;
+    let all: &[_] = &[FAN_OFF, COOLERS, POLICIES, DETACH];
+    let off_only: &[_] = &[FAN_OFF, DETACH];
+    for (command, mode, want_sent, want_log) in [
+        (FAN_OFF, Mode::Fw(1), off_only, (0x56, NOT_SENT, NOT_SENT)),
+        (FAN_OFF, Mode::Silent, off_only, (LATE, NOT_SENT, NOT_SENT)),
+        (FAN_OFF, Mode::Unclean(0, 1), off_only, (0x8000_0000, NOT_SENT, NOT_SENT)),
+        (COOLERS, Mode::Fw(1), all, (0, 0x56, 0)),
+        (COOLERS, Mode::Silent, all, (0, LATE, 0)),
+        (POLICIES, Mode::Fw(1), all, (0, 0, 0x56)),
+        (POLICIES, Mode::Silent, all, (0, 0, LATE)),
+    ] {
+        let start = |io: &mut PmuIo<'_, '_>| {
+            fan_on(io);
+            io.therm_set_mode = Some((command[2], mode));
+        };
+        unload_with_fan(Some(PmuVbios::with_fan()), start, |io, sent, log| {
+            assert_eq!((sent, log), (want_sent, Some(want_log)), "{command:?} {mode:?}");
+            let off = fan_ownership(io) == PmuFanOwnership::NotLoaded;
+            assert_eq!(off, command != FAN_OFF, "{command:?} {mode:?}");
+        });
+    }
+    // The open failed at one command. The close is sent all the same, but not into an area that the PMU may still
+    // read, and no policies unless the PMU accepted the coolers.
+    for (command, mode, want_sent, want_log) in [
+        (FAN_ON, Mode::Silent, all, (0, 0, 0)),
+        (FAN_ON, Mode::Fw(1), all, (0, 0, 0)),
+        (COOLERS, Mode::Fw(1), all, (0, 0, 0)),
+        (COOLERS, Mode::Silent, off_only, (0, 0x63, 0x40)),
+    ] {
+        let start = |io: &mut PmuIo<'_, '_>| {
+            io.therm_set_mode = Some((command[2], mode));
+            fan_on(io);
+            let policies = io.posts.iter().any(|post| post.command == POLICIES);
+            let held = fan_ownership(io).is_held();
+            assert_eq!((policies, held), (command == FAN_ON, !matches!((command, mode), (FAN_ON, Mode::Fw(_)))));
+            io.therm_set_mode = None;
+        };
+        unload_with_fan(Some(PmuVbios::with_fan()), start, |io, sent, log| {
+            assert_eq!((sent, log), (want_sent, Some(want_log)), "{command:?} {mode:?}");
+            assert_eq!(fan_ownership(io), PmuFanOwnership::NotLoaded);
+        });
+    }
+}
+
+#[test]
+fn failed_fan_stop_checks_for_a_halted_pmu() {
+    with_fan_image(Some(PmuVbios::with_fan()), |io| {
+        reset_logs();
+        fan_on(io);
+        io.therm_set_mode = Some((FAN_OFF[2], Mode::Silent));
+        io.registers.cpuctl.set(0x10);
+        teardown_gv100_pmu_fan(io);
+        assert!(io.state.transport.borrow().is_falcon_halted());
+    });
+}
+
+#[test]
+fn unload_sends_no_fan_command_without_a_fan_session_of_its_own() {
+    let start = |io: &mut PmuIo<'_, '_>| pmu_fan_session_open(io).unwrap();
+    unload_with_fan(Some(PmuVbios::with_fan()), start, |_, sent, log| {
+        assert_eq!((sent, log), (&[DETACH][..], None), "nothing posted");
+    });
+    // FAN_LOAD(1) alone is enough for the close.
+    let start = |io: &mut PmuIo<'_, '_>| {
+        pmu_fan_session_open(io).unwrap();
+        let mut fan = io.state.fan.take().unwrap();
+        assert_eq!(fan.cooling.load_pmu_fan(&mut io.state.transport.borrow_mut(), io), pmu_fbq::PmuFanLoadReply::AckOk);
+        io.state.fan.replace(Some(fan));
+    };
+    unload_with_fan(Some(PmuVbios::with_fan()), start, |_, sent, log| {
+        assert_eq!((sent, log), (&[FAN_OFF, COOLERS, POLICIES, DETACH][..], Some((0, 0, 0))));
+    });
+    // A session that was opened on another transport cannot send here.
+    let mut foreign = None;
+    unload_with_fan(Some(PmuVbios::with_fan()), fan_on, |io, _, _| foreign = io.state.fan.take());
+    let start = |io: &mut PmuIo<'_, '_>| drop(io.state.fan.replace(foreign));
+    unload_with_fan(Some(PmuVbios::with_fan()), start, |_, sent, log| {
+        assert_eq!(sent, [DETACH]);
+        assert_eq!(log, Some((pmu_fbq::INVALID_STATE.0, u32::MAX, u32::MAX)));
     });
 }
 

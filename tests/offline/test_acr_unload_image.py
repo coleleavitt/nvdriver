@@ -14,6 +14,7 @@ TRAITS = ("RegisterIo", "clock_gating::Services", "flcn::Io", "acr_wpr_region::S
 FUNCTIONS = ("error_code", "unsupported_code", "status_code", "log_regions", "run_unload",
              "unload_step", "cleanup")
 BLOCKS = ("pub(crate) struct AcrIo<'a> {", "impl AcrIo<'_> {", "unsafe fn slice<'a>(",
+          "unsafe fn unload_buffers<'a>(",
           *(f"impl {name} for AcrIo<'_> {{" for name in TRAITS),
           *(f"fn {name}(" for name in FUNCTIONS))
 CONSTANTS = r"^(?:pub\(crate\) )?const (?:NOTE_|SERVICE_|PMU_|PCI_|PAGE|GRANTS)\w*: [^;]*;"

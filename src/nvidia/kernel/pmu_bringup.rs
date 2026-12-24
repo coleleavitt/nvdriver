@@ -5975,6 +5975,8 @@ fn pmu_unload_step(registers: &mut LockedGpuRegisters, parts: &mut Parts<'_>) ->
         io.parts.notes.note(NOTE_PMU_UNLOAD, 0);
         return unloaded;
     }
+    #[cfg(not(nv_rs_edu_guest))]
+    teardown_gv100_pmu_fan(&mut io);
     // Class unload returns before ACR has fenced the PMU, even on detach.
     *field!(io, reset_pending) = true;
     let transport = field!(io, transport);
@@ -6050,6 +6052,7 @@ fn cleanup(
         && !*field!(io, load_attempted)
         && *field!(io, kernel_state) == pmu_irq_service::STATE_NONE
         && !field!(io, space).in_use();
+    // A confirmed PMU stop ended the fan loop too: no fan input here (SD-135).
     let may_release = never_loaded || pmu_unload::cleanup_may_release_mappings(pmu_stopped, false);
     if !may_release {
         return retain_mappings(&mut io);
@@ -6359,7 +6362,9 @@ fn runtime_ina3221_poll(regs: &mut LockedGpuRegisters, port: u32, addr: u8) -> O
 // failed and polling stopped for this session. Stage 10 (PERF class, CPUCTL)
 // records a clean SET acknowledgment. VFE evaluation requires a later LOAD.
 // Stage 11 (channel, provider): both THERM SETs got a clean acknowledgment, and the
-// THERM_CHANNEL group had the fan policy's ROM row.
+// THERM_CHANNEL group had the fan policy's ROM row. Stage 12 (FAN_LOAD(0), SET 0x16,
+// SET 0x17): the fan close; 0 = accepted, all ones = not tried, else the status. Not sent, for example: 0x40 (no
+// coolers accepted; also the PMU's 0x35), 0x63 (area held), 0x84 (not staged), 0xc0 (transport failed, pass refused).
 // ---------------------------------------------------------------------------------------
 
 /// Size of `Persist::power_req_buf`: the largest built request
@@ -7160,12 +7165,13 @@ fn runtime_pmu_therm_load(io: &mut PmuIo<'_, '_>, gpu_id: u32) -> u32 {
 /// answer, is the `PmuFanOwnership` that `cooling` keeps on the transport.
 #[cfg(not(nv_rs_edu_guest))]
 struct FanSession {
-    #[allow(dead_code)] // Nothing sends FAN_LOAD yet.
     cooling: fan_cooler::Gv100CoolingSession,
     /// The registers behind the cooler rows, as read at open.
     words: gv100_pmu_tables::Gv100FanCoolerWords,
     /// A fan group was sent to the PMU in this session.
     posted: bool,
+    /// The PMU accepted a cooler group in this session.
+    coolers: bool,
 }
 
 /// Starts the fan session of a board with a fan that we can drive, before the first
@@ -7181,6 +7187,10 @@ fn pmu_fan_session_open(io: &mut PmuIo<'_, '_>) -> Option<()> {
         let class = fan_cooler::VbiosCoolingConfig::from_summary(summary);
         (class == fan_cooler::VbiosCoolingConfig::Active { sci_fan: true }).then_some((words, summary))
     };
+    // A second open must not forget what the first one posted.
+    if field!(io, fan).is_some() {
+        return Some(());
+    }
     let image = field!(io, pmu_vbios);
     let vb = image.as_ref().and_then(PmuVbios::tables)?;
     usable(&vb, Gv100FanCoolerWords::ASSUMED)?;
@@ -7189,14 +7199,13 @@ fn pmu_fan_session_open(io: &mut PmuIo<'_, '_>) -> Option<()> {
     let transport = field!(io, transport);
     let mut cooling = fan_cooler::Gv100CoolingSession::new(transport, io)?;
     cooling.set_vbios(transport, io, summary).ok()?;
-    *field!(io, fan) = Some(FanSession { cooling, words, posted: false });
+    *field!(io, fan) = Some(FanSession { cooling, words, posted: false, coolers: false });
     Some(())
 }
 
 /// Stages one fan group from the VBIOS image and sends its SET: the policies in
 /// `mode`, or the coolers without one. `Rejected(0x84)`: not staged, nothing sent.
 #[cfg(not(nv_rs_edu_guest))]
-#[allow(dead_code)] // Nothing turns the fan on yet.
 #[inline(never)]
 fn pmu_fan_group_set(
     io: &mut PmuIo<'_, '_>,
@@ -7204,6 +7213,10 @@ fn pmu_fan_group_set(
     fan: &mut FanSession,
     mode: Option<gv100_pmu_tables::Gv100FanPolicyGroupMode>,
 ) -> pmu_fbq::PmuFanLoadReply {
+    // stock divergence SD-135: no policies for coolers that the PMU does not have.
+    if mode.is_some() && !fan.coolers {
+        return pmu_fbq::PmuFanLoadReply::Rejected(pmu_fbq::INVALID_STATE.0);
+    }
     // stock divergence SD-142: not while the PMU may still read the area.
     let surface = match mode {
         None => pmu_fbq::FixedSurface::FanCoolerSet,
@@ -7233,7 +7246,46 @@ fn pmu_fan_group_set(
         staged.row_bytes(),
     );
     fan.posted |= field!(io, transport).last_execute_published();
+    fan.coolers |= mode.is_none() && reply == pmu_fbq::PmuFanLoadReply::AckOk;
     reply
+}
+
+/// Ends the fan session before the PMU is detached (`_nv027074rm`): FAN_LOAD(0),
+/// then the cooler SET and the policy SET without the ROM v1 byte. A refused
+/// FAN_LOAD(0) skips both SETs (`0x45dcc3`), a failed SET does not stop the next
+/// (`0x45df9a`). No failure stops the teardown.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn teardown_gv100_pmu_fan(io: &mut PmuIo<'_, '_>) {
+    use pmu_fbq::PmuFanLoadReply::{AckOk, Rejected, Uncertain};
+    let Some(mut fan) = field!(io, fan).take() else {
+        return;
+    };
+    // stock divergence SD-135: also after a GPU open that failed later than the fan session's.
+    if fan.posted || fan.cooling.requires_unload(field!(io, transport), io) {
+        // SAFETY: the locked GPU registers provide the live PCI token.
+        let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+        let mut sets = [u32::MAX; 2];
+        let unloaded = {
+            let transport = field!(io, transport);
+            fan.cooling.unload_pmu_fan(transport, io)
+        };
+        if unloaded.is_ok() {
+            let restore = gv100_pmu_tables::Gv100FanPolicyGroupMode::RestoreRomV1;
+            for (st, mode) in sets.iter_mut().zip([None, Some(restore)]) {
+                *st = match pmu_fan_group_set(io, gpu_id, &mut fan, mode) {
+                    AckOk => 0,
+                    Rejected(st) | Uncertain(st) => st,
+                };
+            }
+        } else {
+            pmu_handle_if_halted(io, gpu_id);
+        }
+        let load = unloaded.err().unwrap_or(0);
+        // SAFETY: the logger consumes only scalar values.
+        unsafe { nv_rs_pmu_power_log(gpu_id, 12, load, sets[0], sets[1]) };
+    }
+    *field!(io, fan) = Some(fan);
 }
 
 fn pmu_surface_at(base: u32, extent: u64, offset: u32, bytes: usize) -> Result<u32, NvStatus> {

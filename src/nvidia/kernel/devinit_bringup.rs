@@ -745,6 +745,62 @@ fn stage_devinit_dma(
     Ok((backing, mapping))
 }
 
+/// The ROM's PreOS image (app 1) in a DMA context of its own, so that keeping it does not keep
+/// the context of the ACR level.
+#[allow(dead_code)] // The next change starts the image.
+pub(crate) struct StagedPreos {
+    dma: LinuxDma,
+    pub(crate) descriptor: [u8; 0x54],
+}
+
+#[allow(dead_code)]
+impl StagedPreos {
+    /// Reads the image from the PROM and builds what the launcher wants. The PMU has to be
+    /// stopped: a PROM read halts a running one. Err: an errno, -2 for a ROM without the image.
+    #[inline(never)]
+    pub(crate) fn read(guard: &mut LockedGpuRegisters) -> Result<Self, i32> {
+        let first = guard.read(rom::PROM_BASE)?;
+        let rom = read_prom_image(first, &mut |at| guard.read(at), &mut HeapBuf::alloc)?;
+        let image = vbios_devinit::parse_preos_from_rom(rom.as_slice())
+            .map_err(|_| -22)?
+            .ok_or(-2)?;
+        // Not shared with `gp104_cold_post`: after a failure there the GPU may have to keep the
+        // context (`retain_devinit_dma`); a failure here always frees it.
+        let mut code = HeapBuf::alloc(DMA_BUF_BYTES).ok_or(-12)?;
+        let mut data = HeapBuf::alloc(DMA_BUF_BYTES).ok_or(-12)?;
+        let (code, data) = (code.as_mut_slice(), data.as_mut_slice());
+        let packed = vbios_devinit::pack_devinit_buffers(rom.as_slice(), &image, code, data)
+            .map_err(|_| -22)?;
+        let code = code.get(..packed.code_buf_size as usize).ok_or(-22)?;
+        let data = data.get(..packed.data_buf_size as usize).ok_or(-22)?;
+        // SAFETY: the lease behind `guard` is live, and its register lock is held.
+        let dma = unsafe { LinuxDma::from_owned_pci(guard.pci_token(), 32) };
+        let mut dma = dma.map_err(|error| error.0)?;
+        let staged = stage_devinit_dma(&mut dma, code)
+            .and_then(|code| Ok((code.1.address, stage_devinit_dma(&mut dma, data)?.1.address)));
+        let mut staging = Self { dma, descriptor: [0; 0x54] };
+        match staged {
+            Ok((code, data)) => {
+                staging.descriptor = vbios_devinit::build_preos_desc(&packed, image.entry, code, data);
+                Ok(staging)
+            }
+            Err(error) => {
+                // SAFETY: no address of this context was given to the device.
+                unsafe { staging.release() };
+                Err(error.0)
+            }
+        }
+    }
+
+    /// Frees the buffers. Dropping `self` instead keeps and reports them.
+    /// # Safety
+    /// The PMU never got their addresses, or can no longer use them.
+    pub(crate) unsafe fn release(mut self) {
+        // SAFETY: passed on to the caller; nothing else is in this context.
+        let _ = unsafe { self.dma.force_close() };
+    }
+}
+
 /// Minimal timer `Io` over the locked registers, for the legacy cold-post PTIMER seed only.
 /// Only the GM107/Pascal branch of `initialize_locked_for_chip` runs here: `write_time` calls
 /// `system_time` and writes `TIME_HI` then `TIME_LO`; it never reads `0x9430`, so `diagnostic`

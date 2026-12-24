@@ -8509,9 +8509,18 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		hs->hw_fb_format = commit->fb_format;
 		hs->hw_cursor_handle_id = cur_handle_id;
 		hs->hw_cursor_w = commit->cursor_w;
-		if (commit->connector_type == NV_RS_KMS_CONN_HDMI && dev->caps.is_gsp_rm) {
-			(void)kms_wait_core_idle_gsp(dev);
-			kms_send_hdmi_packets_gsp(dev, commit->dpy_id, head);
+		if (dev->caps.is_gsp_rm) {
+			if (commit->connector_type == NV_RS_KMS_CONN_HDMI) {
+				(void)kms_wait_core_idle_gsp(dev);
+				kms_send_hdmi_packets_gsp(dev, commit->dpy_id, head);
+			} else if (commit->connector_type == NV_RS_KMS_CONN_DP &&
+				   commit->audio_eld_len > 0U) {
+				/* Stock 580.178.04 DFP_SET_AUDIO_ENABLE (0x00731150, _nv025303rm)
+				 * matches the armed head displayId and DP_SET_AUDIO_MUTESTREAM
+				 * (0x00731359, _nv026574rm) requires the SOR to be active (else 0x1f),
+				 * so wait for the Core UPDATE to settle before enabling DP audio too. */
+				(void)kms_wait_core_idle_gsp(dev);
+			}
 		}
 		kms_audio_enable_head(dev, head, hs, commit);
 	} else {

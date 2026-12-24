@@ -4329,7 +4329,7 @@ static bool mock_link_train_ok = true;
 static bool mock_link_train_dsc = false;
 static bool mock_teardown_ok = true;
 static int mock_validate_mode_rc = 0;
-static u32 core_idle_waits, hdmi_packet_calls;
+static u32 core_idle_waits, hdmi_packet_calls, audio_enable_calls, audio_enable_idle_waits;
 static u32 detach_kickoff_calls = 0, link_train_calls = 0, pwr_on_calls = 0, pwr_off_calls = 0, teardown_calls = 0;
 static struct nv_rs_modeset_dma_buf *win_pb_watch;
 static struct {{ u32 m, d, put; }} win_log[32]; /* put: the PUT that covers the method */
@@ -4425,7 +4425,11 @@ static void kms_send_hdmi_packets_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 h
     (void)d; (void)dpy; (void)head;
     assert(core_idle_waits == ++hdmi_packet_calls);
 }}
-static void kms_audio_enable_head(struct nv_rs_kms_device *d, u32 head, struct nv_rs_kms_head_state *hs, const struct nv_rs_kms_head_commit *c) {{ (void)d; (void)head; (void)hs; (void)c; }}
+static void kms_audio_enable_head(struct nv_rs_kms_device *d, u32 head, struct nv_rs_kms_head_state *hs, const struct nv_rs_kms_head_commit *c) {{
+    (void)d; (void)head; (void)hs; (void)c;
+    audio_enable_calls++;
+    audio_enable_idle_waits = core_idle_waits;
+}}
 static int __attribute__((unused)) kms_set_monitor_power_gsp(struct nv_rs_kms_device *d, u32 dpy, bool on) {{
     (void)d; (void)dpy;
     if (on)
@@ -4902,10 +4906,37 @@ int main(void) {{
     assert(!hdmi_packet_calls);
     dev.caps.is_gsp_rm = true;
     c.connector_type = NV_RS_KMS_CONN_HDMI;
+    c.audio_eld_len = 0U;
     memset(&dev.heads[0], 0, sizeof(dev.heads[0]));
     c.enable = 1U;
-    assert(!kms_hw_commit_head(&dev, &c, NULL, NULL) && hdmi_packet_calls == 1U);
-    assert(!kms_hw_commit_head(&dev, &c, NULL, NULL) && hdmi_packet_calls == 1U);
+    assert(!kms_hw_commit_head(&dev, &c, NULL, NULL) && hdmi_packet_calls == 1U && core_idle_waits == 1U);
+    assert(!kms_hw_commit_head(&dev, &c, NULL, NULL) && hdmi_packet_calls == 1U && core_idle_waits == 1U);
+
+    /* DP modeset with audio on GSP-RM waits for Core idle before enabling audio (no HDMI packets);
+     * DP modeset without audio, fast flips, and pre-GSP commits skip the Core-idle wait. */
+    c.connector_type = NV_RS_KMS_CONN_DP;
+    c.audio_eld_len = 0U;
+    memset(&dev.heads[0], 0, sizeof(dev.heads[0]));
+    assert(!kms_hw_commit_head(&dev, &c, NULL, NULL) && core_idle_waits == 1U && hdmi_packet_calls == 1U);
+
+    c.audio_eld_len = 20U;
+    memset(&dev.heads[0], 0, sizeof(dev.heads[0]));
+    audio_enable_calls = 0U;
+    audio_enable_idle_waits = 0U;
+    assert(!kms_hw_commit_head(&dev, &c, NULL, NULL));
+    assert(core_idle_waits == 2U && hdmi_packet_calls == 1U);
+    assert(audio_enable_calls == 1U && audio_enable_idle_waits == 2U);
+
+    /* Fast flip on the same DP head with unchanged ELD does not re-wait for Core idle. */
+    dev.heads[0].hw_audio_active = true;
+    dev.heads[0].hw_audio_dpy_id = c.dpy_id;
+    dev.heads[0].hw_audio_eld_len = c.audio_eld_len;
+    assert(!kms_hw_commit_head(&dev, &c, NULL, NULL) && core_idle_waits == 2U);
+
+    /* Pre-GSP DP modeset with audio does not issue GSP Core-idle RPCs. */
+    dev.caps.is_gsp_rm = false;
+    memset(&dev.heads[0], 0, sizeof(dev.heads[0]));
+    assert(!kms_hw_commit_head(&dev, &c, NULL, NULL) && core_idle_waits == 2U);
     return 0;
 }}
 """

@@ -1833,6 +1833,20 @@ fn load_step(
     result
 }
 
+/// The workspace and the scratch of a launch on the PMU.
+/// # Safety
+/// Nothing else refers to either while the result lives.
+unsafe fn unload_buffers<'a>(prepared: &Prepared<'a>) -> (&'a mut Workspace, &'a mut [u8]) {
+    let buffers = prepared.buffers;
+    // SAFETY: `Buffers::allocate` sized and aligned both; the caller has them alone.
+    unsafe {
+        (
+            &mut *buffers.workspace.pointer.cast::<Workspace>().as_ptr(),
+            slice(&buffers.unload_scratch, prepared.sizes.2),
+        )
+    }
+}
+
 /// The unload with its logged results.
 #[inline(never)]
 fn unload_step(
@@ -1841,14 +1855,8 @@ fn unload_step(
     unload: &acr_unload::Inputs,
     falcon: &mut acr_unload::PmuFalcon,
 ) -> (Result<NvStatus, acr_load::Error>, bool) {
-    let buffers = prepared.buffers;
-    // Exclusively owned storage, as in `compose`.
-    let (workspace, scratch) = unsafe {
-        (
-            &mut *buffers.workspace.pointer.cast::<Workspace>().as_ptr(),
-            slice(&buffers.unload_scratch, prepared.sizes.2),
-        )
-    };
+    // SAFETY: exclusively owned storage, as in `compose`.
+    let (workspace, scratch) = unsafe { unload_buffers(prepared) };
     let mut state = acr_unload::PmuState::default();
     let result = run_unload(io, prepared.pack, workspace, scratch, unload, falcon, &mut state);
     io.notes.note(NOTE_UNLOAD_STATUS, status_code(&result));

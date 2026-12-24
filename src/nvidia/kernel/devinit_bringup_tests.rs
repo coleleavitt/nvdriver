@@ -552,6 +552,34 @@ fn unresolved_post_retry_dma_allocate_failure_stays_unconfirmed() {
 }
 
 #[test]
+fn preos_image_is_staged_from_the_prom_or_leaves_no_memory() {
+    for (app, failing_dma, expected) in [(1, 0, None), (4, 0, Some(-2)), (1, 1, Some(-12)), (1, 2, Some(-12))] {
+        let mut prom = synthetic_gv100_prom();
+        prom[0x306] = app;
+        let fixture = Fixture::new(0x1c81, DevinitProgress::Idle, 2, false);
+        // SAFETY: the PROM outlives its use here, and the fixture serializes the register access.
+        unsafe {
+            fixture_prom_set(prom.as_ptr(), prom.len());
+            let lease = gpu::GpuLease::acquire_pinned(fixture.raw).unwrap();
+            let mut guard = lease.lock_register_io().unwrap();
+            fixture_dma_counts_reset();
+            fixture_fail_nth_dma(failing_dma);
+            let staged = StagedPreos::read(&mut guard);
+            fixture_prom_set(core::ptr::null(), 0);
+            assert_eq!(staged.as_ref().err().copied(), expected, "app {app}, DMA {failing_dma}");
+            if let Ok(staged) = staged {
+                let address = |at: usize| u64::from_le_bytes(staged.descriptor[at..at + 8].try_into().unwrap());
+                // The code is staged first, and the fixture hands out rising addresses.
+                assert!(address(0x24) != 0 && address(0x24) < address(0x40));
+                assert_eq!(live_dma(), 2);
+                staged.release();
+            }
+        }
+        assert_eq!((live_dma(), mmio_writes()), (0, 0), "app {app}, DMA {failing_dma}");
+    }
+}
+
+#[test]
 fn unresolved_post_retry_with_clear_marker_relaunches_and_finishes_idle() {
     let firmware = synthetic_gv100_firmware(true);
     let prom = synthetic_gv100_prom();

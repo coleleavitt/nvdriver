@@ -131,8 +131,15 @@ fn container() -> Vec<u8> {
     out
 }
 
-#[test]
-fn image_is_freed_only_unpublished_or_after_a_confirmed_stop() {
+const NONE: u32 = u32::MAX;
+
+/// Runs `unload_step` on a running PMU that accepts the halt request and
+/// the reset, then `then`. `held`: the DMA context also holds a buffer of a PMU level.
+fn unloaded<T>(
+    host: Host, held: bool, byte_3aa: bool,
+    then: impl FnOnce(&mut AcrIo<'_>, &mut Prepared<'_>, &mut acr_unload::Inputs, &mut acr_unload::PmuFalcon,
+                      Result<NvStatus, acr_load::Error>, bool) -> T,
+) -> T {
     let bytes = container();
     let pack = Pack::parse(&bytes).unwrap();
     let size = acr_unload::scratch_bytes(&pack).unwrap();
@@ -141,7 +148,31 @@ fn image_is_freed_only_unpublished_or_after_a_confirmed_stop() {
     unload.acr = acr_unload::AcrBytes::GV100;
     (unload.gpu.byte_915, unload.mc_present) = (true, true);
     (unload.gpu_e00, unload.max_imem_words) = (1, 0x1_0000);
-    const NONE: u32 = u32::MAX;
+    let mut registers: HashMap<_, _> = [(PMU_CPUCTL, 0x20), (0x10_a108, 0x400e_0100), (0x10_a3c4, 0x77)].into();
+    registers.extend(&host.registers);
+    HOST.set(Host { registers, mastering: true, ..host });
+    let (mut workspace, mut scratch) = (Box::new(Workspace::new()), vec![0u8; size]);
+    let buffers = Buffers {
+        workspace: Storage { pointer: NonNull::from(&mut *workspace).cast() },
+        unload_scratch: Storage { pointer: NonNull::from(&mut scratch[..]).cast() },
+    };
+    let mut prepared = Prepared {
+        pack: &pack, buffers: &buffers, sizes: (0, 0, size),
+    };
+    let mut io = AcrIo {
+        registers: &mut LockedGpuRegisters, notes: Notes, default_us: 1, deadline_ns: 0,
+        gpu_cac: 0x20, records: &[], words, record: Default::default(), gpu_e00: 1,
+        check: inputs::GpuCheck { byte_915: true, word_69e4: 1, ..Default::default() }, service: 0,
+        heap: placement::InternalHeap::empty(), placed: Placed, granted: Default::default(), flush_saved: None,
+        dma: Some(LinuxDma { live: false, pmu: held, open: true }), image: None, flush: None, flush_address: None,
+    };
+    let mut falcon = acr_unload::PmuFalcon { byte_3aa, ..Default::default() };
+    let (result, stopped) = unload_step(&mut io, &prepared, &unload, &mut falcon);
+    then(&mut io, &mut prepared, &mut unload, &mut falcon, result, stopped)
+}
+
+#[test]
+fn image_is_freed_only_unpublished_or_after_a_confirmed_stop() {
     let (freed, kept): (&[_], &[_]) = (&["free", "close"], &["keep"]);
     for (case, after_start, fail_read, status, expected) in [
         ("confirmed stop", 0x10, NONE, Some(0), freed),
@@ -161,28 +192,13 @@ fn image_is_freed_only_unpublished_or_after_a_confirmed_stop() {
             (0, false, false), (0, true, true), (0, true, false),
             (PCI_BUS_MASTER, false, false), (PCI_BUS_MASTER, true, true), (PCI_BUS_MASTER, true, false),
         ] {
-            // A running PMU that accepts the halt request and the reset.
             let mailbox = u32::from(case == "halted with an error");
-            let registers = [(PMU_CPUCTL, 0x20), (0x8_7040, mailbox), (0x10_a108, 0x400e_0100), (0x10_a3c4, 0x77)].into();
-            HOST.set(Host { registers, after_start, fail_read, mastering: true, ..Host::default() });
-            let (mut workspace, mut scratch) = (Box::new(Workspace::new()), vec![0u8; size]);
-            let buffers = Buffers {
-                workspace: Storage { pointer: NonNull::from(&mut *workspace).cast() },
-                unload_scratch: Storage { pointer: NonNull::from(&mut scratch[..]).cast() },
-            };
-            let prepared = Prepared { pack: &pack, buffers: &buffers, sizes: (0, 0, size) };
-            let mut io = AcrIo {
-                registers: &mut LockedGpuRegisters, notes: Notes, default_us: 1, deadline_ns: 0,
-                gpu_cac: 0x20, records: &[], words, record: Default::default(), gpu_e00: 1,
-                check: inputs::GpuCheck { byte_915: true, word_69e4: 1, ..Default::default() }, service: 0,
-                heap: placement::InternalHeap::empty(), placed: Placed, granted: Default::default(), flush_saved: None,
-                dma: Some(LinuxDma { live: false, pmu: held, open: true }), image: None, flush: None, flush_address: None,
-            };
-            let mut falcon = acr_unload::PmuFalcon { byte_3aa: true, ..Default::default() };
-            let (result, stopped) = unload_step(&mut io, &prepared, &unload, &mut falcon);
-            assert_eq!(result.as_ref().ok().map(|status| status.0), status, "{case}: {result:?}");
-            assert_eq!(stopped, case == "confirmed stop", "{case}");
-            let done = cleanup(&mut io, command, retained);
+            let before = Host { registers: [(0x8_7040, mailbox)].into(), after_start, fail_read, ..Host::default() };
+            let done = unloaded(before, held, true, |io, _, _, _, result, stopped| {
+                assert_eq!(result.as_ref().ok().map(|status| status.0), status, "{case}: {result:?}");
+                assert_eq!(stopped, case == "confirmed stop", "{case}");
+                cleanup(io, command, retained)
+            });
             // The context is closed by force only with bus mastering off and nothing the PMU may use.
             let (events, notes): (&[_], _) = if expected == kept {
                 (kept, (3, 5))

@@ -2736,7 +2736,7 @@ pub struct GpuFacts {
     /// Hardware FBPA/L2 ECC enabled state from `0x9a050c` bit 0 (`NV_PFB_FBPA_ECC_CONTROL`).
     pub ecc_enabled: bool,
     /// GV100: ECC on or off for all units, read at activation (`nvml_ctrl::read_gv100_ecc_units`);
-    /// `None` when unknown, mixed or with `disable_ecc=1`. Only `0x2080012f` uses it.
+    /// `None` when unknown, mixed or with `disable_ecc=1`. Only `ecc_units_enabled` uses it.
     pub gv100_ecc_units: Option<bool>,
     /// The answer to `0x20800133` from `nvml_ctrl::read_ecc_modes`; `None` when not read, then `ecc_enabled` answers.
     pub ecc_modes: Option<crate::rmapi::nvml_ctrl::EccModes>,
@@ -3427,6 +3427,22 @@ impl GpuFacts {
             _ => None,
         }
     }
+    /// Whether the ECC units are on: `None` where `0x2080012f` answers NOT_SUPPORTED.
+    fn ecc_units_enabled(&self) -> Option<bool> {
+        let physical = self.is_physical();
+        // On GV100 `ecc_enabled` only decides when the unit states are unknown or mixed, or
+        // off without a valid `EEN` (stock divergence SD-113).
+        let units = self.gv100_ecc_units.filter(|_| physical && self.is_gv100());
+        if units == Some(false) && self.flash_inforom().is_some_and(|ir| ir.een_valid) {
+            return Some(false);
+        }
+        let on = self.ecc_enabled || units == Some(true);
+        (!physical || (on && self.vbios_ecc_capable != Some(false))).then_some(on)
+    }
+    /// Neither a virtual nor a simulated GPU.
+    fn is_physical(&self) -> bool {
+        !self.props.is_virtual && !self.props.simulation[3] && !self.props.simulation[4]
+    }
     /// 0x20801109 `NV2080_CTRL_CMD_FIFO_GET_INFO` (`_nv057711rm`) on a chip without GSP-RM.
     /// `channels` is the number of channel ids of the GPU. The indices without a proven
     /// value (0, 4, 6 to 9) give 0, as before.
@@ -3555,6 +3571,10 @@ impl GpuFacts {
     pub fn flash_inforom(&self) -> Option<&'static crate::gpu::gp100_inforom::Gp100InfoRom> {
         self.gp100_inforom
             .filter(|ir| ir.found && (self.arch()[0] == 0x130 || self.is_gv100()))
+    }
+    /// Whether `0x2080012f` shows units 0 (FBPA) and 1 (L2) enabled, for a physical GV100 only.
+    fn gv100_fb_ecc_on(&self) -> Option<bool> {
+        (self.is_physical() && self.is_gv100()).then(|| self.ecc_units_enabled() == Some(true))
     }
     /// Whether the board's product name is a Tesla-branded SKU. `0x20800102` index `0x11`
     /// (`TESLA_GRID_VWS_CAPABILITY`) is non-zero only on those boards, which is what lets
@@ -13872,12 +13892,22 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 )
             }
             CMD_ECC_GET_DETAILED_ERROR_COUNTS => {
-                crate::rmapi::nvml_ctrl::ecc_detailed_error_counts_with_dram(
-                    gpu.ecc_enabled,
+                // Stock `_nv044862rm` refuses L2 (unit 8) while unit 1 of `0x2080012f` is not enabled, and DRAM
+                // (unit 9) while unit 0 is not, before it checks the location [D][O]. The graphics units have no
+                // such test (`_nv031952rm`). Other chips keep the stored bit (stock divergence SD-113).
+                let gv100_fb_on = gpu.gv100_fb_ecc_on();
+                let refused = gv100_fb_on == Some(false) && matches!(get(params, 0), 8 | 9);
+                let st = crate::rmapi::nvml_ctrl::ecc_detailed_error_counts_with_dram(
+                    !refused && (gpu.ecc_enabled || gv100_fb_on.is_some()),
                     &gpu.live_ecc_per_fbpa_sbe,
                     &gpu.live_ecc_per_fbpa_dbe,
                     params,
-                )
+                );
+                if refused {
+                    status::NOT_SUPPORTED
+                } else {
+                    st
+                }
             }
             // GP100: no thermal policy (the GV100 table gives "GPU/Memory Max Operating Temp"
             // 83/85 C; stock 580.178.04 shows N/A for both on a Tesla P100 [O]) and only the two
@@ -14138,25 +14168,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 // `ecc_enabled` here is the pre-GSP/fallback signal, not a
                 // default for a live GSP reply. A GSP reply carrying enabled
                 // units never reaches this branch.
-                let physical =
-                    !gpu.props.is_virtual && !gpu.props.simulation[3] && !gpu.props.simulation[4];
-                // On GV100 `ecc_enabled` only decides when the unit states are unknown or mixed, or
-                // off without a valid `EEN` (stock divergence SD-113).
-                let ecc_off = physical
-                    && gpu.is_gv100()
-                    && gpu.gv100_ecc_units == Some(false)
-                    && gpu.flash_inforom().is_some_and(|ir| ir.een_valid);
-                let ecc_on = gpu.ecc_enabled
-                    || (physical && gpu.is_gv100() && gpu.gv100_ecc_units == Some(true));
-                if physical && !ecc_off && (gpu.vbios_ecc_capable == Some(false) || !ecc_on) {
+                let Some(ecc_on) = gpu.ecc_units_enabled() else {
                     // No ECC unit record is enabled (or the VBIOS gate says the
                     // board is not ECC-capable): stock answers NOT_SUPPORTED
                     // before filling any unit status. This is the GA10x consumer
                     // reply too, not just the pre-GSP path.
                     return status::NOT_SUPPORTED;
-                }
+                };
                 let p100_pcie_16gb = gpu.is_gp100() && gpu.pci_device_id >> 16 == 0x15f8;
-                if ecc_off {
+                if !ecc_on && gpu.is_physical() {
                     // Units 3 to 6 are supported whatever the state (`_nv005783rm`, stored by
                     // `_nv031926rm`, `_nv031920rm`, `_nv031922rm`, `_nv031915rm`). Units 0 and 1
                     // get their supported byte only with ECC on (`_nv044610rm`) [D]; it is taken

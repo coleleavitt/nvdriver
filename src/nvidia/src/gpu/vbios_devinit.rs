@@ -319,16 +319,19 @@ pub fn parse_devinit_from_acpi_rom(rom: &[u8]) -> Result<DevinitImage, Error> {
 /// Parses the ROM's PreOS image, which runs the board while no driver does: application 1, target 1 (`_nv037435rm`
 /// 263903-26394d, `_nv060132rm`). It has no tables and no scripts (`_nv060141rm`). `None`: the ROM lists none.
 pub fn parse_preos_from_rom(rom: &[u8]) -> Result<Option<DevinitImage>, Error> {
-    Ok(find_pmu_ucode(rom, false, 1)?.map(|(image, ..)| image))
+    let Some((desc_off, ..)) = find_pmu_ucode(rom, false, 1)? else {
+        return Ok(None);
+    };
+    read_pmu_ucode(rom, desc_off).map(|(image, _)| Some(image))
 }
 
-/// Finds `app` for target 1 in the ROM's PMU table. Returns its image with empty
-/// tables and scripts, its interface offset and the map for `logical_to_rom`.
+/// Finds `app` for target 1 in the ROM's PMU table. Returns where its descriptor is, for `read_pmu_ucode`, and the
+/// map for `logical_to_rom`. The image is not returned: moving one around becomes a `memcpy` call in the kernel object.
 fn find_pmu_ucode(
     rom: &[u8],
     honor_npde: bool,
     app: u8,
-) -> Result<Option<(DevinitImage, u32, usize, usize)>, Error> {
+) -> Result<Option<(usize, usize, usize)>, Error> {
     let bit_pos = rom
         .windows(6)
         .position(|w| w == b"\xff\xb8BIT\x00")
@@ -371,6 +374,7 @@ fn find_pmu_ucode(
     }
     let mut found = None;
     // As in stock: a row past the ROM's end is skipped (2622ae), an unreadable image fails (263958), the last counts.
+    // Rows of other applications are not checked, and bad sizes are refused (stock divergence SD-151).
     let rows = (rom.len() + tbl_es).saturating_sub(tbl_off + tbl_hs + 6) / tbl_es;
     for i in 0..tbl_ec.min(rows) {
         let eoff = i
@@ -383,16 +387,15 @@ fn find_pmu_ucode(
             .ok_or(Error::Truncated)?;
         let data_off = rd32(rom, eoff.checked_add(2).ok_or(Error::Truncated)?)? as usize;
         if app_id == app && tgt_id == 1 {
-            found = Some(read_pmu_ucode(
-                rom,
-                logical_to_rom(data_off, img0_len, uefi_skip),
-            )?);
+            let desc_off = logical_to_rom(data_off, img0_len, uefi_skip);
+            read_pmu_ucode(rom, desc_off)?;
+            found = Some((desc_off, img0_len, uefi_skip));
         }
     }
-    Ok(found.map(|(image, interface_off)| (image, interface_off, img0_len, uefi_skip)))
+    Ok(found)
 }
 
-/// The image behind one row of the PMU table, and its interface offset.
+/// The image behind one row of the PMU table, with empty tables and scripts, and its interface offset.
 fn read_pmu_ucode(rom: &[u8], desc_off: usize) -> Result<(DevinitImage, u32), Error> {
     let stored_sz = rd32(rom, desc_off)?;
     if stored_sz == 0 || (stored_sz & 1) != 0 {
@@ -447,8 +450,9 @@ fn read_pmu_ucode(rom: &[u8], desc_off: usize) -> Result<(DevinitImage, u32), Er
 }
 
 fn parse_devinit_from_rom_impl(rom: &[u8], honor_npde: bool) -> Result<DevinitImage, Error> {
-    let (image, interface_off, img0_len, uefi_skip) =
+    let (desc_off, img0_len, uefi_skip) =
         find_pmu_ucode(rom, honor_npde, 4)?.ok_or(Error::NoDevinitEntry)?;
+    let (image, interface_off) = read_pmu_ucode(rom, desc_off)?;
     let DevinitImage {
         ucode_rom_offset,
         dmem_offset,
