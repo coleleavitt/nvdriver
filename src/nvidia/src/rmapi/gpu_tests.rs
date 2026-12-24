@@ -1923,17 +1923,13 @@ fn rm_control_watchdog_perf_util_and_gpu_cache_info() {
         status::NOT_SUPPORTED.0
     );
 
-    // 4. CMD_ECC_GET_CLIENT_EXPOSED_COUNTERS_INFO (0x20803404, _nv057612rm): 2 bytes.
-    let mut ecc = std::vec![0xffu8; 2];
+    // 4. CMD_ECC_GET_REPAIR_STATUS (0x20803404): this GPU has no InfoROM.
+    let mut repair = std::vec![0xaau8; 2];
     assert_eq!(
-        ctrl(
-            &mut node,
-            CMD_ECC_GET_CLIENT_EXPOSED_COUNTERS_INFO,
-            &mut ecc
-        ),
-        0
+        ctrl(&mut node, CMD_ECC_GET_REPAIR_STATUS, &mut repair),
+        status::NOT_SUPPORTED.0
     );
-    assert_eq!(ecc, [1, 0]);
+    assert_eq!(repair, [0xaa, 0xaa]);
 
     // 5. CMD_GPU_GET_ID (0x20800142, _nv057815rm): 4-byte GPU ID.
     let mut gpu_id = std::vec![0xffu8; 4];
@@ -5050,7 +5046,10 @@ fn nvml_complete_parity_controls() {
 
     // 8. Board / Part / InfoROM (0x208001a4 / 0x2080014b)
     let mut part = [0u8; 16];
-    assert_eq!(nvml_ctrl::gpu_part_number(0x1db5, &mut part), status::OK);
+    assert_eq!(
+        nvml_ctrl::gpu_part_number(0x1db5, 0xa1, &mut part),
+        status::OK
+    );
     assert_eq!(u32::from_le_bytes(part[0..4].try_into().unwrap()), 0x1db5);
     let dev_id = (0x1db5u32 << 16) | 0x10de;
     let mut objv = [b'E', b'C', b'C', 0, 0];
@@ -13610,10 +13609,10 @@ fn gp100_pcie_16gb_short_name_matches_stock() {
     assert_eq!(short(0x1400_00a1, 0x1db5_10de), "GV100GL-A");
 }
 
-/// `0x20800111` on the GTX 850M (10de:1391): stock 580.196.11 answers "GM107-A" [O]. Another
-/// GM107 device id keeps "GM10x".
+/// `0x20800111` on the GTX 850M (10de:1391): stock 580.196.11 answers "GM107-A" [O], and stock
+/// 580.178.04 on the GTX 750 Ti (10de:1380) too [O]. Another GM107 device id keeps "GM10x".
 #[test]
-fn gtx_850m_short_name_matches_stock() {
+fn gm107_short_names_match_stock() {
     let short = |pci: u32| {
         let mut params = [0xaau8; 64];
         let facts = GpuFacts::new(0x1170_00a2, pci, 0x178d_1043, 0xa2);
@@ -13622,7 +13621,8 @@ fn gtx_850m_short_name_matches_stock() {
         String::from_utf8(params[..end].to_vec()).unwrap()
     };
     assert_eq!(short(0x1391_10de), "GM107-A");
-    assert_eq!(short(0x1380_10de), "GM10x");
+    assert_eq!(short(0x1380_10de), "GM107-A");
+    assert_eq!(short(0x1381_10de), "GM10x");
 }
 
 /// Product-table name resolution covers Ada (RTX 4070 Ti SUPER 0x2705, #533),
@@ -15980,6 +15980,38 @@ impl Gp100Subdevice {
     }
 }
 
+/// Expected replies: stock 580.178.04 `_nv057612rm` executed offline on GM107, GP102 and GV100: status 0x56
+/// and an unchanged buffer without an InfoROM, OK and two zero bytes with one.
+#[test]
+fn no_repair_is_pending_on_maxwell_pascal_and_volta() {
+    let ask = |sub: &mut Gp100Subdevice, size: usize| {
+        let mut params = std::vec![0xaau8; size];
+        let rc = sub.control(CMD_ECC_GET_REPAIR_STATUS, &mut params);
+        (rc, params)
+    };
+    let refused = (0x56, std::vec![0xaa, 0xaa]);
+    for (boot0, pci) in [
+        (0x1170_00a2, 0x1380_10de),
+        (0x1320_00a1, 0x1b38_10de),
+        (0x1400_00a1, 0x1db5_10de),
+    ] {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        assert_eq!(ask(&mut sub, 2), refused, "{pci:#x}");
+        if boot0 == 0x1170_00a2 {
+            sub.facts().props.inforom_valid = true;
+        } else {
+            sub.facts().gp100_inforom = Some(gp100_test_inforom());
+        }
+        assert_eq!(ask(&mut sub, 2), (0, std::vec![0, 0]), "{pci:#x}");
+        let short = (status::INVALID_ARGUMENT.0, std::vec![0xaa]);
+        assert_eq!(ask(&mut sub, 1), short, "{pci:#x}");
+    }
+    // GA102: GSP-RM did not answer, and the kernel side has no answer of its own.
+    let mut gsp = Gp100Subdevice::with_chip(0x1720_00a1, 0x2204_10de);
+    gsp.facts().props.inforom_valid = true;
+    assert_eq!(ask(&mut gsp, 2), refused);
+}
+
 /// Expected replies: stock 580.178.04 `_nv057669rm` executed offline for GM107, GP102 and GV100.
 /// Register words: stock register traces of a Tesla P40 and a Tesla V100. The P40 trace has no
 /// fuse words; 0 (nothing disabled) agrees with its 12 active LTCs (`0x12006c`).
@@ -16846,6 +16878,46 @@ fn part_number_takes_the_chip_sku_from_the_vbios() {
         other.facts().vbios_chip_sku = *b"892\0";
         assert_eq!(part(&mut other), answer(pci >> 16, b"892\0"), "{pci:#x}");
     }
+}
+
+/// `0x208001a4`: the revision comes from the chip. Expected values are replies of stock
+/// 580.178.04 run offline on GM107, GP102 and GV100 with the chip id registers set to each
+/// revision [E]. A GTX 750 Ti under stock prints "1380-400-A2" [O]. The node of this test has
+/// not activated its GPU, so no engine runs.
+#[test]
+fn part_number_takes_the_revision_from_the_chip() {
+    let check = |boot0: u32, pci: u32, sku: [u8; 4], want: (u32, u32)| {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        sub.facts().vbios_chip_sku = sku;
+        let mut reply = std::vec![0xa5u8; 16];
+        assert_eq!(sub.control(CMD_GPU_GET_PART_NUMBER, &mut reply), 0);
+        let word = |at: usize| u32::from_le_bytes(reply[at..at + 4].try_into().unwrap());
+        assert_eq!(
+            (word(0), (word(8), word(12))),
+            (pci >> 16, want),
+            "{boot0:#x} {pci:#x}"
+        );
+    };
+    for sku in [*b"400\0", [0; 4]] {
+        for (chip, pci) in [
+            (0x1170_0000, 0x1380_10de),
+            (0x1320_0000, 0x1b38_10de),
+            (0x1400_0000, 0x1db5_10de),
+        ] {
+            check(chip | 0xa2, pci, sku, (0xa, 2));
+            check(chip | 0xa1, pci, sku, (0xa, 1));
+            check(chip | 0xb1, pci, sku, (0xb, 1));
+            check(chip | 0xa0, pci, sku, (0xa, 0));
+        }
+        // GPUs with GSP-RM keep A1.
+        check(0x1620_00a2, 0x1e09_10de, sku, (0xa, 1));
+    }
+    // Chip id not read: refused for the whole GPU, no revision is made up.
+    let mut unread = Gp100Subdevice::with_chip(0, 0x1380_10de);
+    assert_eq!(
+        unread.control(CMD_GPU_GET_PART_NUMBER, &mut std::vec![0; 16]),
+        status::NOT_SUPPORTED.0
+    );
 }
 
 /// `0x20808546` thermal thresholds on P106-090: stock 580.196.07 reports GPU Shutdown Temp

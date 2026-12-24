@@ -9946,18 +9946,22 @@ mod tests {
         assert!(!method.contains("Some(0)"));
     }
 
-    /// Modeset `Fallback` frames are zeroed before they can be mapped.
+    /// Modeset (and HMM root) `Fallback` frames are zeroed before they can be mapped: both allocate through
+    /// `kernel_vram_alloc`.
     #[test]
     fn modeset_fallback_frames_are_zeroed() {
         let src = include_str!("../../kernel/rmapi_node.rs");
-        let alloc = src.split_once("fn modeset_vram_alloc(").unwrap().1;
+        let modeset = src.split_once("fn modeset_vram_alloc(").unwrap().1;
+        let modeset = modeset.split_once("fn kernel_vram_alloc(").unwrap().0;
+        assert!(modeset.contains("kernel_vram_alloc("));
+        let alloc = src.split_once("fn kernel_vram_alloc(").unwrap().1;
         let alloc = alloc.split_once("fn modeset_vram_free(").unwrap().0;
         let fallback = alloc.split_once("ScrubGrant::Fallback(video)").unwrap().1;
-        let fallback = fallback.split_once("Err(").unwrap().0;
+        let fallback = fallback.split_once("Err(st)").unwrap().0;
         assert!(fallback.contains("zero_granted_video"));
         assert!(fallback.contains(".is_err()"));
         assert!(fallback.contains("free_scatter_id(video.scatter_id)"));
-        assert!(fallback.contains("return -12; // -ENOMEM"));
+        assert!(fallback.contains("return Err(-12); // -ENOMEM"));
         let zero_pos = alloc.find("zero_granted_video").unwrap();
         let insert_pos = alloc
             .find(".insert(nv_rs_core::rmapi::memory::Object")
@@ -9972,11 +9976,15 @@ mod tests {
         assert!(zero.contains("scrub_video_memory_for_kind"));
     }
 
-    /// A modeset free must not scrub a scanout a dup or an export pin still holds.
+    /// A modeset free must not scrub a scanout a dup or an export pin still holds: it frees through
+    /// `kernel_vram_free`, which releases the frames only when unreferenced.
     #[test]
     fn modeset_free_releases_only_unreferenced_video() {
         let src = include_str!("../../kernel/rmapi_node.rs");
-        let free = src.split_once("fn modeset_vram_free(").unwrap().1;
+        let modeset = src.split_once("fn modeset_vram_free(").unwrap().1;
+        let modeset = modeset.split_once("\n}\n").unwrap().0;
+        assert!(modeset.contains("kernel_vram_free("));
+        let free = src.split_once("fn kernel_vram_free(").unwrap().1;
         let free = free.split_once("\n}\n").unwrap().0;
         assert!(free.contains("channel::release_video_if_unreferenced("));
         assert!(!free.contains("release_video_final"));

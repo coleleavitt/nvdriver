@@ -1378,24 +1378,30 @@ pub fn gpu_oem_board_info(params: &mut [u8]) -> NvStatus {
     status::NOT_SUPPORTED
 }
 
-/// 0x208001a4 `_nv057788rm` -> `_nv030456rm` (`NV2080_CTRL_CMD_GPU_GET_ID_INFO` /
-/// GPU part number, 16 bytes): `"1DB5-896-A1"`.
+/// 0x208001a4 `_nv057788rm` -> `_nv030456rm` (`NV2080_CTRL_CMD_GPU_GET_CHIP_DETAILS`, the GPU
+/// part number, 16 bytes) for a board whose chip SKU was not read: `"1DB5-896-A1"`.
 #[inline(never)]
-pub fn gpu_part_number(device_id: u16, params: &mut [u8]) -> NvStatus {
-    gpu_part_number_with_sku(device_id, *b"896\0", params)
+pub fn gpu_part_number(device_id: u16, revision: u32, params: &mut [u8]) -> NvStatus {
+    gpu_part_number_with_sku(device_id, *b"896\0", revision, params)
 }
 
-/// 0x208001a4 with the chip SKU given (`chipSku`, NUL-terminated), revision A1.
+/// 0x208001a4 with the chip SKU given (`chipSku`, NUL-terminated). `revision` is the major
+/// revision in bits 7:4 and the minor revision in bits 3:0 (`GpuFacts::part_revision`).
 #[inline(never)]
-pub fn gpu_part_number_with_sku(device_id: u16, chip_sku: [u8; 4], params: &mut [u8]) -> NvStatus {
+pub fn gpu_part_number_with_sku(
+    device_id: u16,
+    chip_sku: [u8; 4],
+    revision: u32,
+    params: &mut [u8],
+) -> NvStatus {
     if params.len() < 16 {
         return status::INVALID_PARAM_STRUCT;
     }
     zero_slice(params);
     put(params, 0x00, u32::from(device_id));
     params[0x04..0x08].copy_from_slice(&chip_sku);
-    put(params, 0x08, 0x0000_000a); // major rev A
-    put(params, 0x0c, 0x0000_0001); // minor rev 1
+    put(params, 0x08, revision >> 4 & 0xf); // major, 0xa prints as "A"
+    put(params, 0x0c, revision & 0xf); // minor
     status::OK
 }
 

@@ -1,0 +1,25 @@
+OK   pageableMemoryAccess: 1 (want 1)
+OK   GPU writes untouched memory: 0 (want 0)
+INFO video memory used by 16 MiB GPU-written pages: 16 MiB (with migration about 16, without about 0)
+OK   CPU reads what the GPU wrote (sampled words, every page): (0, None) (want (0, None))
+INFO CPU read-back of 16 MiB: 66 ms
+INFO CPU faults while reading back: 4145 -> MIGRATED
+OK   round 1: CPU and GPU writes both kept: (0, None) (want (0, None))
+OK   round 2: CPU and GPU writes both kept: (0, None) (want (0, None))
+OK   round 3: CPU and GPU writes both kept: (0, None) (want (0, None))
+OK   round 4: CPU and GPU writes both kept: (0, None) (want (0, None))
+OK   round 5: CPU and GPU writes both kept: (0, None) (want (0, None))
+OK   round 6: CPU and GPU writes both kept: (0, None) (want (0, None))
+OK   round 7: CPU and GPU writes both kept: (0, None) (want (0, None))
+OK   round 8: CPU and GPU writes both kept: (0, None) (want (0, None))
+OK   GPU adds 1 to CPU-written memory: 0 (want 0)
+OK   CPU sees the CPU values plus 1: (0, None) (want (0, None))
+OK   GPU writes before munmap: 0 (want 0)
+OK   GPU on new memory after munmap: 0 (want 0)
+OK   its pages read back: (0, None) (want (0, None))
+leave: store_index status 0, free 21808 MiB
+OK   process that left pages on the GPU exits cleanly: 0 (want 0)
+INFO video memory after that process ended: -19 MiB more used than before (want about 0)
+OK   GPU here still works after it: 0 (want 0)
+OK   and its pages are right: (0, None) (want (0, None))
+RESULT PASS

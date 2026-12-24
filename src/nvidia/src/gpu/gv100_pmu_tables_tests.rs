@@ -983,15 +983,15 @@ fn fan_cooler_set_row_reads_platform_fields_and_refuses_without_writing() {
     assert_eq!(all, (Some(()), BOTH.to_vec()));
     assert_eq!(out, expected);
 
-    // An active-high pin, a maximum of 100 %, and no hold or MAXFAN duty: the
-    // mask register is not touched.
+    // An active-high pin, a maximum of 100 %, and no hold: the mask register
+    // is not touched, and a MAXFAN duty above the maximum is still written.
     let mut other = rom.clone();
     other[PWM + 4] = 0xe0;
     other[ROW + 3] = 100;
-    other[ROW + 20..ROW + 24].fill(0);
+    other[ROW + 20..ROW + 24].copy_from_slice(&[0, 0, 0, 101]);
     expected[0x34] = 0;
     expected[0x18..0x1c].copy_from_slice(&[0, 0, 1, 0]);
-    expected[0x20..0x2c].fill(0);
+    expected[0x20..0x2c].copy_from_slice(&[0, 0, 0, 0, 0x8f, 2, 1, 0, 0, 0, 0, 0]);
     let no_hold = encode(&other, 2, Ok(CONFIG), LOST, &mut out);
     assert_eq!(no_hold, (Some(()), BOTH[..1].to_vec()));
     assert_eq!(out, expected);
@@ -1050,6 +1050,70 @@ fn fan_cooler_set_row_reads_platform_fields_and_refuses_without_writing() {
     rom.copy_within(ROW..ROW + 26, TABLE + 4 + 31 * 26);
     let last = encode(&rom, 31, Ok(CONFIG), Ok(EVENTS), &mut out);
     assert_eq!((last.0, &out[0x24..0x28]), (Some(()), &out[0x18..0x1c]));
+
+    // The group of slots 2 and 31, where only slot 2 has a hold.
+    const LAST: usize = TABLE + 4 + 31 * 26;
+    rom[LAST + 20..LAST + 22].fill(0);
+    let read = |rom: &[u8], config, events| {
+        let mut io = FanCoolerRegisters {
+            config,
+            events,
+            reads: Vec::new(),
+        };
+        let vbios = Vbios::new(rom, 0, 0x900, 0).unwrap();
+        (vbios.read_gv100_fan_cooler_words(&mut io), io.reads)
+    };
+    // Stages into a dirty surface through a sink that fails at call `fail`.
+    let stage = |rom: &[u8], words, fail| {
+        let (mut surface, mut calls) = ([0xa5; 0xa10], 0);
+        let vbios = Vbios::new(rom, 0, 0x900, 0).unwrap();
+        let staged = vbios.stage_gv100_fan_cooler_group(words, |at, bytes| {
+            calls += 1;
+            surface[at as usize - 0x10650..][..bytes.len()].copy_from_slice(bytes);
+            (calls != fail).then_some(())
+        });
+        (staged.map(|staged| staged.group()), calls, surface)
+    };
+    let (words, reads) = read(&rom, Ok(CONFIG), Ok(EVENTS));
+    assert_eq!(reads, BOTH);
+    let words = words.unwrap().unwrap();
+    let untouched = (None, 0, [0xa5; 0xa10]);
+    assert_eq!(stage(&rom, words, 0), untouched, "slot 32");
+    rom[TABLE + 3] = 32;
+    let mut image = [0; 0xa10];
+    image[..0x10].copy_from_slice(&[1, 0xff, 0x16, 0, 32, 0, 0, 0, 4, 0, 0, 0x80, 0, 0, 0, 0]);
+    let (rows, _) = image[0x10..].as_chunks_mut();
+    for slot in [2usize, 31] {
+        let row = &mut rows[slot];
+        encode(&rom, slot as u8, Ok(CONFIG), Ok(EVENTS), row);
+    }
+    assert_eq!(
+        stage(&rom, words, 0),
+        (Some(GV100_FAN_COOLER_GROUP), 33, image)
+    );
+    // The header goes last: a failed row leaves the old one, and no failed write gives a proof.
+    let (staged, _, surface) = stage(&rom, words, 32);
+    assert_eq!((staged, &surface[..0x10]), (None, &[0xa5; 0x10][..]));
+    assert_eq!(stage(&rom, words, 33).0, None, "header write");
+
+    let off = read(&rom, Ok(0), Ok(EVENTS)).0.unwrap();
+    assert_eq!(stage(&rom, off.unwrap(), 0), untouched, "source off");
+    let mut bad_rom = rom.clone();
+    bad_rom[LAST] = 1;
+    assert_eq!(stage(&bad_rom, words, 0), untouched, "last row type 1");
+    bad_rom[LAST] = 2;
+    bad_rom[TABLE + 1] = 5;
+    bad_rom.copy_within(TABLE + 4..TABLE + 4 + 32 * 26, TABLE + 5);
+    assert_eq!(stage(&bad_rom, words, 0), untouched, "5-byte header");
+    assert_eq!(read(&bad_rom, LOST, LOST).0, None, "not passive");
+    let lost = [read(&rom, LOST, Ok(EVENTS)), read(&rom, Ok(CONFIG), LOST)];
+    assert!(lost.iter().all(|(words, _)| words.is_none()));
+    rom[ROW] = 0;
+    rom[LAST] = 3;
+    assert_eq!(read(&rom, LOST, LOST), (Some(None), vec![]));
+    assert_eq!(stage(&rom, words, 0), untouched, "no cooler");
+    rom[0x98..0x9c].fill(0);
+    assert_eq!(read(&rom, LOST, LOST), (Some(None), vec![]), "no table");
 }
 
 #[test]

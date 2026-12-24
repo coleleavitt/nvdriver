@@ -650,6 +650,37 @@ a new entry starts at SD-26.
   comment `stock divergence SD-84`; `Pde0Batch2m`).
 - **Status**: Open.
 
+### SD-114: a device page whose address a GPU may still translate is not waited for when it is evicted
+- **Stock:** at a VA space's end and at GPU removal, `uvm_hmm_unregister_gpu` (`uvm_hmm.c:322-375`,
+  open-gpu-kernel-modules 615.71.09) migrates every device page of the GPU back to system memory and retries until
+  each one has moved (`uvm_hmm_pmm_gpu_evict_pfn`: `migrate_device_range`, the copy, a zeroed page if the copy
+  fails). Its GPU mappings are always torn down first, so every page moves in the end.
+- **nvidia_rs:** the same eviction runs at the VA space's end (`nv_rs_uvm_hmm_evict`) and at GA10x end, at removal and
+  before a suspend's teardown, while the GPU can still copy (`nv_rs_uvm_hmm_gpu_evict`), with a zeroed page when the
+  copy fails. Two differences remain. A device page whose address some block still has a PTE, a held page or a stale
+  page at (a GPU PTE clear or TLB invalidate that was not confirmed) is skipped, and the others are retried up to
+  `NV_RS_UVM_HMM_EVICT_TRIES` times rather than without end. A page left at the VA space's end stays in video memory,
+  unlinked, until a CPU access migrates it back or its GPU goes. A page left when its GPU goes stays device-private on a
+  retired range (`nv_rs_hmm_devmem_dead`), and its next CPU access gets a zeroed page without a copy. The video memory
+  roots under such pages stay reserved in the RM allocator while the GPU's stop is not confirmed (its DMA quarantined
+  after `ga10x::end`), so no later allocation is placed where the GPU may still write; once it is confirmed they go
+  back with the next release of empty roots. Every device page pins the module while it exists
+  (`rmmod` reports it in use), so a page an eviction left or such a copy still reads never reaches unloaded code; a CPU
+  access to a page such a copy still reads fails with SIGBUS until the stop is confirmed, rather than faulting again.
+- **Why:** moving such a page makes the kernel invalidate its CPU mapping, and that invalidation waits until the GPU's
+  TLB invalidate is confirmed or its DMA is confirmed stopped (`nv_rs_uvm_hmm_invalidate`). The eviction holds
+  `nv_rs_uvm_lock`, and at GPU removal the RM API node lock, which that confirmation (`nv_rs_uvm_hmm_gpu_quiesced`)
+  needs. Stock has no such page: it unmaps under its own locks and never keeps a translation it could not retire.
+- **Stock's likely reason:** the data of a device page exists only in that GPU's memory.
+- **Suspect it when:** after a GPU fault or a TLB invalidate failure with HMM migration on (`uvm_hmm_migration=1`), a
+  process reads zeros where its data was, or the log has "device pages could not go back to system memory" or "goes
+  with ... device pages not moved back".
+- **Code:** `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_hmm_evict`, `nv_rs_uvm_hmm_gpu_evict`,
+  `nv_rs_uvm_hmm_page_busy`, `NV_RS_UVM_HMM_EVICT_TRIES`, comment `stock divergence SD-114`);
+  `kernel-open/nvidia/hmm_adapter.c` (`nv_rs_hmm_devmem_migrate_to_ram`); `src/nvidia/kernel/rmapi_node.rs`
+  (`nv_rs_rmapi_gpu_remove`, `HMM_VRAM_CLIENT`).
+- **Status:** open.
+
 ## GSP
 
 ### SD-55: DMA buffers never start at an address that looks like a failed register read
@@ -1517,13 +1548,13 @@ a new entry starts at SD-26.
 
 ### SD-119: some GV100 fan cooler rows are refused where stock would encode them
 
-- **Stock**: 580.178.04 `_nv027035rm` keeps the whole word of `0x204b0` as the `MAXFAN` event mask (`0x4657c0`, `_nv059084rm` `0xa8a610`) when `OBJPMU+0x928` is set, as on GV100 (`_nv052503rm` `0xa11be8`), and `_nv051586rm` (`0x96daa0`) tests only bit 27 of `0x118f10`. A fault word passes both. Stock also encodes type-1 rows, other row lengths and other PWM sources, does not limit the PWM period (`_nv051645rm`), admits equal RPM or duty bounds when `OBJPMU+0x91a` is clear (`_nv027030rm`, `_nv027031rm`), and handles a nonzero floor duty behind `OBJPMU+0x926` and a board table (`_nv013272rm`, `_nv013273rm`).
-- **nvdriver**: The host encoder of a class 0x16 row refuses all of these. A refusal writes no part of the row.
+- **Stock**: 580.178.04 `_nv027035rm` keeps the whole word of `0x204b0` as the `MAXFAN` event mask (`0x4657c0`, `_nv059084rm` `0xa8a610`) when `OBJPMU+0x928` is set, as on GV100 (`_nv052503rm` `0xa11be8`), and `_nv051586rm` (`0x96daa0`) tests only bit 27 of `0x118f10`. A fault word passes both. Stock also encodes type-1 rows, other row lengths and other PWM sources, does not limit the PWM period (`_nv051645rm`), admits equal RPM or duty bounds when `OBJPMU+0x91a` is clear (`_nv027030rm`, `_nv027031rm`), and handles a nonzero floor duty behind `OBJPMU+0x926` and a board table (`_nv013272rm`, `_nv013273rm`). A cooler table header over 5 bytes lists cooler roles, and bit 0 of its ninth byte becomes byte `+0x0c` of the group (`_nv013029rm`, `_nv013262rm`). Each cooler object reads the registers for itself. A policy group whose table header names a slot without a policy fails (`_nv027128rm` `0x469167`, `0x4691a2`), and so does a table with more than one policy while `OBJPMU+0x92b` is clear, as on GV100 (`_nv013030rm` `0x2b4a13`). A failed or empty cooler group ends the fan setup before the policies (`_nv027163rm` `0x46de1b`). A SET clears its region and then fills it (`_nv017944rm` `0x942430`).
+- **nvdriver**: The encoder of a class 0x16 row refuses all of these, and the group refuses a table header over 4 bytes. One refused row refuses the group before anything is written. The registers are read once for all rows. The named slots and the number of policies are not checked, and the policy group does not ask for a staged cooler group: the caller must. The region is not cleared first: every byte is written once, rows before the header.
 - **Why**: A fault word is not a mask, and `0xbad.....` has bit 27 set, so it would pass as an enabled fan source. The other forms are in none of the eight VBIOS images seen, so there is no stock row to compare with.
 - **Stock's likely reason**: Guess: stock trusts register reads after devinit, and one parser serves all boards.
 - **Suspect it when**: A GV100 board with a fan gets no class 0x16 row although stock drives its fan.
 - **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`Vbios::write_gv100_fan_cooler_set_row`), `src/nvidia/src/gpu/fan_cooler.rs` (`read_max_fan_event_mask`).
-- **Status**: Open. The encoder has no caller.
+- **Status**: Open. The group writer has no caller in the module.
 
 ## VBIOS thermal channel admission
 
@@ -1660,9 +1691,9 @@ a new entry starts at SD-26.
   `OBD`, `OEM`, `ROM` on the boards seen) the first of the two in flash is read, good or not. The same goes for current
   blocks at different offsets that overlap, in every object: `_nv013754rm` (`76ec48` to `76ec64`) takes the first one
   in flash that covers the wanted byte, whatever the sequence bytes say, and a bad checksum there is the answer 0x25.
-- **nvdriver:** on the Tesla P100 PCIe 16 GB and GV100 it scans the PROM window for the `JFFS` block and writes no
-  register. A missing and a damaged `IMG` both answer `NOT_SUPPORTED`, and so does an empty version string; the 16th
-  version byte is always 0. The bytes of `0x2080013f` past `board699PartNumber`, which stock leaves alone, are zeroed.
+- **nvdriver:** on the Tesla P100 PCIe 16 GB and GV100, and for `PBL` on every Pascal board (SD-128), it scans the
+  PROM window for the `JFFS` block and writes no register. A missing and a damaged `IMG` both answer `NOT_SUPPORTED`,
+  and so does an empty version string; the 16th version byte is always 0. The bytes of `0x2080013f` past `board699PartNumber`, which stock leaves alone, are zeroed.
   It compares two current blocks for the same part in every object, whatever state bit 2 says. Of overlapping blocks at
   different offsets, `PBL` takes the good one with the higher sequence byte at each point where the block before it
   ended; `IMG` and `OBD` take the one whose offset had its first good block later in flash. A newer block for the same
@@ -1671,6 +1702,8 @@ a new entry starts at SD-26.
   missing, and answers `OBJECT_NOT_FOUND` when the first one is. Of two current blocks for the same part it checks that
   header bytes 9 to 15 are zero and the checksum (waived by state bit 3), but not every header field that stock checks.
   It compares sequence bytes modulo 256, and skips both when neither is good.
+  `0x20803404` (repair status) answers `NOT_SUPPORTED` until nvdriver has read an InfoROM, also on a board whose
+  InfoROM only stock finds; stock answers OK and two zero bytes there.
   `0x20801322` on GV100 reports the list in force (SD-111), or why the last activation read none. Stock
   (`_nv037253rm`) also keeps a list that it loaded, but after a failed read every call tries again, unless the object
   was found missing. Without an activation the
@@ -1698,7 +1731,8 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/gpu/gp100_inforom.rs` (`find_area`, `newer`, `pick_chunks_in_range`, `collect_versions`,
   `pick_chunk_covering`, `read_pbl_into`),
   `src/nvidia/kernel/rmapi_node.rs` (`apply_live_inforom_retired_pages`),
-  `src/nvidia/src/rmapi/nvml_ctrl.rs` (`gp100_inforom_image_version`, `gp100_oem_board_info`).
+  `src/nvidia/src/rmapi/nvml_ctrl.rs` (`gp100_inforom_image_version`, `gp100_oem_board_info`),
+  `src/nvidia/src/rmapi/gpu.rs` (`CMD_ECC_GET_REPAIR_STATUS`).
 - **Status:** open.
 
 ### SD-111: the first list of retired pages that has any stays in force until the GPU is removed
@@ -1712,8 +1746,8 @@ a new entry starts at SD-26.
   on and one for ECC off. Which of the two is kept back is chosen when the list is applied, and stays with it even if a
   later activation reads another ECC state. A list without pages stays against a failed read, but a later list with
   pages replaces it, also after a resume, where stock keeps its empty one: this only takes more pages out of use.
-  `0x20801322` always describes the list in force. A GPU that is added again after a removal starts without a list. The
-  Tesla P100 and older GPUs use the same code.
+  `0x20801322` always describes the list in force. A GPU that is added again after a removal starts without a list. All
+  Pascal boards and older GPUs use the same code.
 - **Why:** dropping a page from the list lets the allocator hand out memory that is known to be bad.
 - **Stock's likely reason:** guess: its list lives as long as the heap that was built from it.
 - **Suspect it when:** a page added to the flash while the GPU is bound is still used, or missing from
@@ -1722,7 +1756,31 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/kernel/rmapi_node.rs` (`apply_live_inforom_retired_pages`, `nv_rs_rmapi_gpu_add`).
 - **Status:** open.
 
+### SD-128: a GeForce with a list of retired pages would keep them out of use
+- **Stock:** `_nv043894rm` asks for the list when it builds the heap only on a Tesla and on some Quadro boards
+  (`_nv030208rm`, GPU slot `0x3b8`). The query `0x20801322` has no such test, and no test of the chip (`_nv037253rm`).
+- **nvdriver:** the page allocator gets the list of every Pascal board and of GV100. It keeps back what the query reports.
+- **Why:** a page that the board marks as bad is not good on a GeForce. No GeForce image seen has a list, so today
+  nothing changes there.
+- **Stock's likely reason:** guess: page retirement is a feature of the products with ECC memory.
+- **Suspect it when:** a GeForce, or a Quadro that stock leaves out, has a little less free memory than with stock and
+  `0x20801322` lists pages.
+- **Code:** `has_flash_page_list` in `src/nvidia/src/rmapi/gpu.rs`, `activate_legacy_runtime` in
+  `src/nvidia/kernel/rmapi_node.rs`.
+- **Status:** open.
+
 ## RM control translation
+
+### SD-133: the revision in the GPU part number comes from `PMC_BOOT_0`, not `PMC_BOOT_42`
+- **Stock:** `_nv030823rm` takes the major and minor revision from `PMC_BOOT_42` (`0xa00`, bits 19:16 and 15:12) when
+  the adapter is initialised. `0x208001a4` (`_nv030456rm`) returns them.
+- **nvdriver:** without GSP-RM it takes them from `PMC_BOOT_0` bits 7:4 and 3:0, which it already has.
+- **Why:** no second register read is needed. Both registers have the same revision in every register trace that has
+  them: GK208B B1 (`0xb060b0b1`, `0x106b100b`), GM107 A2, GP102 A1 and GV100 A1. Other chips were not compared.
+- **Stock's likely reason:** guess: `PMC_BOOT_42` is where it takes the whole chip id from.
+- **Suspect it when:** the last part of the GPU part number in `nvidia-smi -q` differs from stock.
+- **Code:** `part_revision` in `src/nvidia/src/rmapi/gpu.rs`.
+- **Status:** open.
 
 ### SD-122: the L2 layout query `0x20801328` is refused before activation, and is 0 for a partition that does not exist
 - **Stock:** `_nv057670rm` reads the registers during the query and always answers OK. On Pascal and Volta it gives LTC
@@ -1781,4 +1839,22 @@ a new entry starts at SD-26.
 - **Suspect it when:** a kernel client gets status `0x1f` from one of these two controls.
 - **Code:** `src/nvidia/src/rmapi/server.rs` (`control_with_version`), `src/nvidia/src/rmapi/node.rs`
   (`nested_plan`), `src/nvidia/kernel/gsp_route.rs` (`gpu_get_engines_v1_gsp`).
+- **Status:** open.
+
+### SD-127: R620 userspace on 580 GSP-RM is told the 620 ZBC depth table size, not the firmware's own
+- **Stock:** 620.85.02 CPU-RM forwards `NV9096_CTRL_CMD_GET_ZBC_CLEAR_TABLE_SIZE` (`0x9096_0106`, ROUTE_TO_PHYSICAL)
+  to 620 GSP-RM, whose handler answers DEPTH from a per-chip size HAL (3 on every variant that is not the 0 stub, so `(1, 2)`) and an
+  unknown table type with `(0, 0)` (`gsp_ga10x.bin` 620.85.02, ZbcApi export table). A GA102 capture shows
+  `(1, 2)`. 580 GSP-RM answers `(1, 15)` for DEPTH and for any type other than COLOR.
+- **nvdriver:** with `ga10x_gsp=1` (580 firmware) and a file that negotiated R620 or later, the 580 answer is
+  rewritten to the 620 one. The 580 firmware's depth table itself still has 15 entries, so a depth clear value
+  that lands at index 3 or above (a `SET_ZBC_DEPTH_CLEAR` with a new value; whether 620 firmware refuses that
+  third value is not established) is in the table but not in the range R620 userspace reads.
+- **Why:** 620 userspace walks every entry of the reported range with `0x9096_0107`; the 580 range cost 13 extra
+  controls per table walk (156 in one Vulkan CTS case) and differed from stock.
+- **Stock's likely reason:** not applicable (the 620 firmware has the smaller table).
+- **Suspect it when:** a Vulkan/GL depth fast clear with a non-default depth value behaves differently from stock
+  under 620 userspace on the 580 firmware, or `0x9096_0102` succeeds where stock refuses it.
+- **Code:** `src/nvidia/src/rmapi/r620_translate.rs` (`zbc_table_size_reply_r620`),
+  `src/nvidia/kernel/gsp_route.rs` (`r620_reply_on_580`).
 - **Status:** open.

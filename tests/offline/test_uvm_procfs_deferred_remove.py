@@ -267,6 +267,9 @@ static void misc_deregister(struct miscdevice *dev) { assert(dev == &nv_rs_uvm_d
 static struct work_struct nv_rs_uvm_drain_work;
 static void nv_rs_uvm_drain_cpu_dma_ht(void) {}
 static void nv_rs_uvm_hmm_orphans_free(void) { }
+/* H4's device-private ranges go at the end of nv_rs_uvm_node_exit, with no driver lock held */
+static void nv_rs_uvm_hmm_devmem_release(void) { assert(!locked && !rm_locked); }
+static void nv_rs_hmm_devmem_exit(void) { assert(!locked && !rm_locked); }
 /* nv_rs_uvm_node_cleanup releases the GPU in this slot (its last retain). */
 static u32 exit_release_slot = NV_RS_UVM_PROCFS_SLOTS;
 static void nv_rs_uvm_node_cleanup(void)

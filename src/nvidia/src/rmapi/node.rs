@@ -7521,6 +7521,32 @@ mod version_negotiation_tests {
         assert!(!node.userspace_from_r620_for_caller(fd3, fd3, 4242, None));
     }
 
+    /// The selection the R620 reply translations rely on (`gsp_route::r620_reply_on_580`, `map_memory`): the issuing
+    /// file's own negotiation decides across a registration to a file of the other version, and a file that never
+    /// negotiated is not R620 even though the driver advertises R620 (`negotiated_major` would say 620).
+    #[test]
+    fn userspace_from_r620_follows_the_issuing_file_never_the_advertised_version() {
+        let mut node: ControlNode<0, 0> = ControlNode::new();
+        node.configure_version_for_test(false, true, b"620.85.02");
+        let (r620_fd, r580_fd, quiet_fd) = (0x9201u64, 0x9202u64, 0x9203u64);
+        assert_eq!(
+            run_version_ioctl(&mut node, r620_fd, true, 0, b"620.85.02").0,
+            0
+        );
+        assert_eq!(
+            run_version_ioctl(&mut node, r580_fd, true, 0, b"580.178.04").0,
+            0
+        );
+        assert!(node.userspace_from_r620_for(r620_fd, r580_fd));
+        assert!(!node.userspace_from_r620_for(r580_fd, r620_fd));
+        // an issuing fd that never negotiated takes its registered target's version
+        assert!(node.userspace_from_r620_for(quiet_fd, r620_fd));
+        assert!(!node.userspace_from_r620_for(quiet_fd, r580_fd));
+        // and with no negotiation anywhere it is not R620, while the advertised version is
+        assert_eq!(node.negotiated_major(quiet_fd), Some(620));
+        assert!(!node.userspace_from_r620_for(quiet_fd, quiet_fd));
+    }
+
     #[test]
     fn build_version_0x101_reply_selects_r620_after_probe_fd_close() {
         let mut node: ControlNode<0, 0> = ControlNode::new();

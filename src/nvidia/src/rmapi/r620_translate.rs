@@ -333,6 +333,36 @@ pub const SIZE_620_FB_REMAPPED_BANKS: usize = 8_208;
 pub const SIZE_580_NVLINK_PLATFORM_INFO: usize = 39;
 pub const SIZE_620_NVLINK_PLATFORM_INFO: usize = 40;
 
+/// `NV9096_CTRL_CMD_GET_ZBC_CLEAR_TABLE_SIZE` (`ctrl9096.h:379`, 12 B: `indexStart`, `indexEnd`, `tableType`).
+pub const CMD_GET_ZBC_CLEAR_TABLE_SIZE: u32 = 0x9096_0106;
+
+/// Rewrites a 580 GSP-RM reply to `0x9096_0106` into what 620 GSP-RM answers, for R620+ userspace on the
+/// 580 firmware (`ga10x_gsp=1`). Stock CPU-RM only forwards it (`zbcapiCtrlCmdGetZbcClearTableSize`, flags
+/// 0x50048 with ROUTE_TO_PHYSICAL; `g_zbc_api_nvoc.c`), so the answer is the firmware's.
+///
+/// Both `gsp_ga10x.bin` handlers (method `0x9096_0106` of the ZbcApi export table, RISC-V disassembly):
+/// - 580.178.04: `indexStart = 1`; COLOR (1): `indexEnd` = color table size HAL - 1; every other type: 15.
+/// - 620.85.02: COLOR (1) and DEPTH (2): a per-chip table size HAL `n`, `(1, n - 1)`, or `(0, 0)` when `n` is
+///   0; STENCIL (3): `(1, 15)`; any other type: `(0, 0)`. The depth HAL returns 3 on every chip variant whose
+///   color HAL is not the 0 stub (variants seen: color 16 or 31), so DEPTH is `(1, 2)`.
+///
+/// Stock 620.85.02 on a GA102 answers COLOR `(1, 30)`, DEPTH `(1, 2)`, STENCIL `(1, 15)` (ioctl capture of a
+/// Vulkan CTS case); 580 GSP-RM answers DEPTH `(1, 15)`, so 620 userspace read 13 more depth entries
+/// (`0x9096_0107`) per table walk. COLOR and STENCIL are left as 580 answered. The 580 firmware's depth table
+/// still holds 15 entries: stock divergence SD-127.
+pub fn zbc_table_size_reply_r620(params: &mut [u8]) {
+    if params.len() < 12 {
+        return;
+    }
+    let (start, end) = match rd32(params, 8) {
+        1 | 3 => return,
+        2 => (1, 2),
+        _ => (0, 0),
+    };
+    wr32(params, 0, start);
+    wr32(params, 4, end);
+}
+
 /// Returns `true` when an R595/R620 userspace caller passes an oversized control
 /// parameter block that has no R580 translation and would otherwise fail with `0x1f`.
 pub fn is_unsupported_r620_control_on_580(cmd: u32, caller_size: usize) -> bool {
@@ -1681,6 +1711,28 @@ mod tests {
     extern crate std;
     use super::*;
     use std::vec;
+
+    /// 620 GSP-RM's `0x9096_0106` answers from 580 GSP-RM's: DEPTH `(1, 2)`, an unknown type `(0, 0)`, COLOR and
+    /// STENCIL unchanged; a short buffer is left alone.
+    #[test]
+    fn zbc_table_size_follows_the_620_firmware() {
+        let size = |start: u32, end: u32, table: u32| {
+            let mut p = [0u8; 12];
+            wr32(&mut p, 0, start);
+            wr32(&mut p, 4, end);
+            wr32(&mut p, 8, table);
+            zbc_table_size_reply_r620(&mut p);
+            (rd32(&p, 0), rd32(&p, 4), rd32(&p, 8))
+        };
+        assert_eq!(size(1, 30, 1), (1, 30, 1));
+        assert_eq!(size(1, 15, 2), (1, 2, 2));
+        assert_eq!(size(1, 15, 3), (1, 15, 3));
+        assert_eq!(size(1, 15, 0), (0, 0, 0));
+        assert_eq!(size(1, 15, 7), (0, 0, 7));
+        let mut short = [0xa5u8; 11];
+        zbc_table_size_reply_r620(&mut short);
+        assert_eq!(short, [0xa5u8; 11]);
+    }
 
     /// Stock 595.112.07 replies on a GTX 1650 Mobile without a fan (#2264).
     #[test]

@@ -1158,7 +1158,11 @@ fn internal_client_handles_are_reserved() {
         let st = server.alloc(&CALLER, &mut request, false, &mut [], objects);
         (st, request.new)
     };
-    for reserved in [INTERNAL_CLIENT_GOLDEN, INTERNAL_CLIENT_MODESET_VRAM] {
+    for reserved in [
+        INTERNAL_CLIENT_GOLDEN,
+        INTERNAL_CLIENT_MODESET_VRAM,
+        INTERNAL_CLIENT_HMM_VRAM,
+    ] {
         assert_eq!(
             alloc(&mut server, &mut objects, reserved).0,
             status::INSERT_DUPLICATE_NAME,

@@ -23,4 +23,5 @@ bool nv_rs_uvm_vma_is_managed(struct vm_area_struct *vma);
 /* HMM H3c (uvm_node.c): the GPU side of an HMM block's invalidation, for the notifier (hmm_adapter.c), which holds
  * nv_rs_hmm_lock: cookie is the block nv_rs_hmm_notifier_insert was given. */
 void nv_rs_uvm_hmm_invalidate(u64 cookie, u64 start, u64 end);
+bool nv_rs_uvm_hmm_cpu_fault_retire(void *block, u64 address);
 #endif

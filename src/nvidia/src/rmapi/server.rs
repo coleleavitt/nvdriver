@@ -36,14 +36,16 @@ pub const RESOURCE_HANDLE_COUNT: u32 = 0x0008_0000;
 pub const RESTRICTED_FIRST: u32 = 0xc9f0_0000;
 pub const RESTRICTED_LAST: u32 = 0xc9f7_ffff;
 /// Reserved range of internal client handles used by the driver outside the user handle
-/// allocator (`INTERNAL_CLIENT_MODESET_VRAM`, `INTERNAL_CLIENT_GOLDEN`, and future internal
+/// allocator (`INTERNAL_CLIENT_MODESET_VRAM`, `INTERNAL_CLIENT_GOLDEN`, `INTERNAL_CLIENT_HMM_VRAM`, and future internal
 /// clients). Non-kernel callers may never allocate or collide with any handle in this range.
 pub const INTERNAL_CLIENT_FIRST: u32 = 0xc1e0_f000;
 pub const INTERNAL_CLIENT_LAST: u32 = 0xc1e0_ffff;
 /// Client handles the driver uses outside this server: the GSP-RM golden-context client
-/// (`ga10x_objects`) and the owner of the modeset scanout records (`rmapi_node`).
+/// (`ga10x_objects`), the owner of the modeset scanout records and the owner of the HMM device-page roots
+/// (`rmapi_node`).
 pub const INTERNAL_CLIENT_GOLDEN: u32 = 0xc1e0_f001;
 pub const INTERNAL_CLIENT_MODESET_VRAM: u32 = 0xc1e0_f000;
+pub const INTERNAL_CLIENT_HMM_VRAM: u32 = 0xc1e0_f002;
 
 /// Returns `true` if `handle` falls in the driver's reserved internal client range (including
 /// the legacy `0xc1d0_f000` modeset handle).

@@ -9,7 +9,6 @@ use crate::gpu::registers::RegisterIo;
 use nv_rs_abi::NvStatus;
 
 mod ownership;
-#[cfg(not(target_os = "none"))]
 pub mod policy_curve;
 pub use ownership::PmuFanOwnership;
 
@@ -231,7 +230,6 @@ pub fn read_live_sci_fan_pwm_fxp16(cfg0: u32, cfg1: u32, inverted: bool) -> Opti
 
 /// Thermal word that stock hands to the PMU as the `MAXFAN` event mask, whole
 /// and unmasked (`_nv059084rm` `0xa8a610`). The name is ours.
-#[cfg(not(target_os = "none"))]
 pub const THERM_MAX_FAN_EVENTS: u32 = 0x0002_04b0;
 
 /// Reads the `MAXFAN` event mask of a cooler with this ROM hold time.
@@ -240,7 +238,6 @@ pub const THERM_MAX_FAN_EVENTS: u32 = 0x0002_04b0;
 /// `0xa11be8`), then reads the word once (`0x4657c0`). Without a hold the mask
 /// stays zero; `_nv027031rm` (`0x46538d`) refuses a zero mask with a hold.
 /// Refusing a failed read or a fault word is stock divergence SD-119.
-#[cfg(not(target_os = "none"))]
 pub fn read_max_fan_event_mask(io: &mut impl RegisterIo, hold_ms: u16) -> Option<u32> {
     if hold_ms == 0 {
         return Some(0);

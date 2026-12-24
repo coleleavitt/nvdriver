@@ -63,6 +63,11 @@ class FlashInfoRomActivationTests(unittest.TestCase):
             ["run_without_node_lock", "activate_gp100_inforom"],
         )
 
+    def test_every_pascal_board_reads_the_list_of_retired_pages(self):
+        code = " ".join((KERNEL / "rmapi_node.rs").read_text(encoding="utf-8").split())
+        self.assertIn("|f| (f.ecc_enabled, f.has_flash_page_list()));", code)
+        self.assertIn("(&mut *node, gpu_id, legacy_ecc_enabled, pci, flash_list);", code)
+
 
 if __name__ == "__main__":
     unittest.main()
