@@ -74,7 +74,7 @@ static unsigned int rtd3_delay_ms = 500;
 module_param(rtd3_delay_ms, uint, 0444);
 MODULE_PARM_DESC(rtd3_delay_ms, "RTD3 autosuspend idle delay in ms when rtd3_enable=1 (default: 500)");
 
-/* stock divergence SD-140 */
+/* stock divergence SD-170 */
 static bool s2idle_keep_gpu = false;
 module_param(s2idle_keep_gpu, bool, 0644);
 MODULE_PARM_DESC(s2idle_keep_gpu, "Leave a GPU that a CUDA program uses powered during suspend-to-idle on AC power, so the program survives (default: 0)");
