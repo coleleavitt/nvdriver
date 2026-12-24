@@ -90,6 +90,7 @@ unsafe extern "C" {
     /// Retires the UVM page tables in the GPU's kernel-side video memory (uvm_node.c); before `mem.fini`.
     fn nv_rs_uvm_vid_area_ending(gpu_id: u32);
     fn nv_rs_gsp_sleep_selftest() -> bool;
+    fn nv_rs_rmapi_pause_user_mappings(gpu_id: u32, pause: bool);
     /// `uvm_node.c`: waits for an HMM invalidation still using the GPU's record, after it left its slot.
     fn nv_rs_uvm_gpu_unpublished(gpu_id: u32);
     /// `uvm_node.c`: the GPU's DMA is confirmed stopped; the HMM pages held for its lost page trees go.
@@ -4448,6 +4449,33 @@ impl Ga10xGpu {
             hi | u64::from(hubs & 0xff) << 48 | u64::from(gen4) << 63,
         );
     }
+    /// Stops or restarts the scheduling of every channel of a program, as stock does around a system sleep
+    /// (`rm_stop_user_channels`, `rm_restart_user_channels`: `NV2080_CTRL_CMD_FIFO_DISABLE_USERMODE_CHANNELS`).
+    /// Channels of the kernel side go on.
+    #[inline(never)]
+    pub(crate) fn pause_user_channels(&mut self, pause: bool) -> Result<(), i32> {
+        let (client, subdevice) = (self.mem.info.client, self.mem.info.subdevice);
+        let t0 = ga10x_gsp::now_ns();
+        if pause {
+            // SAFETY: only changes the mappings of the programs' files; the RM API lock is held.
+            unsafe { nv_rs_rmapi_pause_user_mappings(self.gpu_id, true) };
+        }
+        let status = self.rm_control(client, subdevice, 0x2080_1117, &mut [u8::from(pause)]);
+        if !pause || status != Ok(0) {
+            // SAFETY: as above
+            unsafe { nv_rs_rmapi_pause_user_mappings(self.gpu_id, false) };
+        }
+        ga10x_gsp::note(
+            self.pci,
+            b"sleep: user channels (pause, status or errno, us)\0",
+            u64::from(pause),
+            status.map_or_else(|e| e as u64, u64::from),
+            (ga10x_gsp::now_ns() - t0) / 1000,
+            0,
+        );
+        if status? == 0 { Ok(()) } else { Err(EIO) }
+    }
+
     /// GSP-RM saves itself and boots from the save area, before the kernel side has any object in it.
     #[inline(never)]
     fn sleep_selftest(&mut self, info: &fw::StaticInfo) -> Result<(), i32> {
@@ -6156,6 +6184,27 @@ pub(crate) fn get(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
         }
     }
     None
+}
+
+/// `gsp_sleep_step`, development only: 1 pauses the programs of the first GPU, 0 lets them go on, 2 saves, overwrites
+/// and restores their video memory while they are paused.
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_sleep_step(step: u32) -> i32 {
+    let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
+    let first = SLOTS
+        .iter()
+        .filter(|s| s.state.load(Ordering::Acquire) == ACTIVE)
+        .map(|s| s.gpu_id.load(Ordering::Relaxed))
+        .min();
+    let Some(g) = first.and_then(get) else {
+        return ga10x_gsp::ENODEV;
+    };
+    match step {
+        0 | 1 => g.pause_user_channels(step == 1).err().unwrap_or(0),
+        2 => crate::ga10x_scrub::sleep_copy::exchange_client_memory(g),
+        _ => EINVAL,
+    }
 }
 
 /// Whether the GSP-RM that the driver booted on `gpu_id` still runs. A GPU that lost its power or was reset meanwhile

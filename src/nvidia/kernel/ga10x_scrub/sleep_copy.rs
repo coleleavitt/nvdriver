@@ -77,6 +77,68 @@ pub(crate) fn copy(g: &mut Ga10xGpu, vram: u64, buffer: &SleepBuffer, save: bool
     Ok(())
 }
 
+/// Pauses a GPU's programs, saves their video memory, overwrites it and puts it back: a sleep without the sleep.
+/// Returns 0 or a negative errno. On an error after the overwrite the programs stay paused, since their memory is lost.
+#[inline(never)]
+pub(crate) fn exchange_client_memory(g: &mut Ga10xGpu) -> i32 {
+    const SEED: u64 = 0xdead_51ee_b000;
+    const STEP: u64 = 256 << 20;
+    let (base, last) = (g.mem.client_base, g.mem.client_last);
+    if last < base || !is_active(g) {
+        return EINVAL;
+    }
+    let bytes = (last - base + 1) & !0xfff;
+    if bytes < STEP {
+        return EINVAL;
+    }
+    let (saved, junk) = match (SleepBuffer::new(g.pci, bytes), SleepBuffer::new(g.pci, STEP)) {
+        (Ok(saved), Ok(junk)) => (saved, junk),
+        (Err(e), _) | (_, Err(e)) => return e,
+    };
+    // SAFETY: a live buffer that no copy uses.
+    unsafe { nv_rs_sleep_buffer_fill(junk.handle, SEED) };
+    if let Err(e) = g.pause_user_channels(true) {
+        return e;
+    }
+    let t0 = ga10x_gsp::now_ns();
+    if let Err(e) = copy(g, base, &saved, true) {
+        saved.leak();
+        let _ = g.pause_user_channels(false);
+        return e;
+    }
+    let t1 = ga10x_gsp::now_ns();
+    let mut result = Ok(());
+    let mut at = 0;
+    while result.is_ok() && at + STEP <= bytes {
+        result = copy(g, base + at, &junk, false);
+        at += STEP;
+    }
+    // read the last overwritten step back: the programs' data is really gone
+    // SAFETY: the copies into the buffer's range have ended.
+    unsafe { nv_rs_sleep_buffer_fill(junk.handle, !SEED) };
+    let result = result.and_then(|()| copy(g, base + at - STEP, &junk, true));
+    // SAFETY: as above
+    let kept = unsafe { nv_rs_sleep_buffer_mismatches(junk.handle, SEED) };
+    let t2 = ga10x_gsp::now_ns();
+    let result = result.and_then(|()| copy(g, base, &saved, false));
+    let t3 = ga10x_gsp::now_ns();
+    if let Err(e) = result {
+        ga10x_gsp::error(g.pci, b"sleep exchange: FAILED, client memory lost (errno, bytes)\0", e as u64, bytes, 0, 0);
+        saved.leak();
+        junk.leak();
+        return e;
+    }
+    ga10x_gsp::note(
+        g.pci,
+        b"sleep exchange: done (bytes, words not overwritten in the last step, us to save, us to restore)\0",
+        bytes,
+        kept,
+        (t1 - t0) / 1000,
+        (t3 - t2) / 1000,
+    );
+    g.pause_user_channels(false).err().unwrap_or(0)
+}
+
 /// Writes a pattern to `bytes` of video memory at `vram` and reads it back into another buffer. The range must be free;
 /// its contents are lost. False when a copy did not end, so the channel may not be used further.
 #[inline(never)]

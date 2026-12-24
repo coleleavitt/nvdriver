@@ -124,4 +124,6 @@ void nv_rs_rmapi_os_release_cap(u64 token);
 /* external_client: the open counts as an external kernel client (nvidia_dev_get without reset_aware). */
 int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id, bool external_client);
 void nv_rs_rmapi_kernel_close_gpu(u32 gpu_id, bool external_client);
+void nv_rs_rmapi_pause_user_mappings(u32 gpu_id, bool pause);
+
 #endif
