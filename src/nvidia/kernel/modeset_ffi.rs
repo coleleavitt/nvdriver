@@ -1693,7 +1693,7 @@ pub unsafe extern "C" fn nv_rs_modeset_query_rm_mem(
 /// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock` -> `nv_rs_rmapi_alloc_lock`.
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub unsafe extern "C" fn nv_rs_modeset_acquire_rm_sysmem_pages(
+pub unsafe extern "C" fn nv_rs_modeset_acquire_rm_sysmem_pages_v2(
     h_client: u32,
     h_memory: u32,
     out_pages: *mut *mut core::ffi::c_void,

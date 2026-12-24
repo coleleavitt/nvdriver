@@ -85,12 +85,12 @@ extern void nv_rs_modeset_bar1_unmap(u32 gpu_id, u64 cookie);
 extern void nv_rs_modeset_register_bar1_revoke(void (*fn)(u32 gpu_id));
 extern int nv_rs_modeset_query_rm_mem(u32 h_client, u32 h_memory,
 				      struct nv_rs_modeset_vram_alloc *out);
-extern int nv_rs_modeset_acquire_rm_sysmem_pages(u32 h_client, u32 h_memory,
-						 struct page ***out_pages,
-						 u32 *out_page_count,
-						 u64 *out_size,
-						 u32 *out_cache,
-						 u64 *out_pin_token);
+extern int nv_rs_modeset_acquire_rm_sysmem_pages_v2(u32 h_client, u32 h_memory,
+						    struct page ***out_pages,
+						    u32 *out_page_count,
+						    u64 *out_size,
+						    u32 *out_cache,
+						    u64 *out_pin_token);
 extern int nv_rs_modeset_read_semsurf(u32 h_client, u32 h_semsurf,
 				      u64 index, u64 *out_value);
 extern int nv_rs_rmapi_register_kms_pages(u32 client, u32 device, u32 handle,
@@ -4542,7 +4542,7 @@ static struct nv_rs_kms_memory *kms_import_memory_fd(struct nv_rs_kms_device *de
 			u64 sys_size = 0;
 			u32 sys_cache = 0;
 			u64 sys_pin_token = 0;
-			int sys_rc = nv_rs_modeset_acquire_rm_sysmem_pages(
+			int sys_rc = nv_rs_modeset_acquire_rm_sysmem_pages_v2(
 				dev->h_client, h_mem, &sys_pages, &sys_page_count,
 				&sys_size, &sys_cache, &sys_pin_token);
 

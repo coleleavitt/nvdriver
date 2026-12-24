@@ -2414,7 +2414,7 @@ static int nv_rs_modeset_bar1_map(u32 gpu_id, u64 off, u64 size, u64 *out_phys, 
     return -1;
 }
 static void nv_rs_modeset_bar1_unmap(u32 gpu_id, u64 cookie) { (void)gpu_id; (void)cookie; }
-static int nv_rs_modeset_acquire_rm_sysmem_pages(u32 h_client, u32 h_mem,
+static int nv_rs_modeset_acquire_rm_sysmem_pages_v2(u32 h_client, u32 h_mem,
                                                  struct page ***out_pages, u32 *out_cnt,
                                                  u64 *out_size, u32 *out_cache, u64 *out_token) {
     (void)h_client; (void)h_mem;
