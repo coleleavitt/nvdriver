@@ -45,6 +45,11 @@ impl SaveArea {
     }
 }
 
+/// The bytes of the `ALLOC_MEMORY` message for a list of `pages` pages.
+fn heap_list_bytes(pages: u64) -> usize {
+    nv_rs_core::gpu::gsp_rpc::AllocMemoryHeader::wire_header_bytes() + pages as usize * 8
+}
+
 impl Ga10xGsp {
     /// Allocates the save area. GSP-RM's own video memory begins after the client heap of `info`; `comptag_bytes` is
     /// the size of its compression backing store.
@@ -71,14 +76,32 @@ impl Ga10xGsp {
         );
         let (wpr, heap) = sizes.ok_or(EINVAL)?;
         let heap = heap.checked_add(fw::align_up(comptag_bytes, GSP_PAGE)).ok_or(EINVAL)?;
+        if fw::rpc_records(heap_list_bytes(heap.div_ceil(GSP_PAGE)), RPC_ABI) > fw::RPC_LARGE_MAX_RECORDS {
+            return Err(E2BIG);
+        }
         let flags = page[0xf1];
+        let out: &mut [u8; gsp_sleep::SR_META_BYTES] = page.try_into().map_err(|_| EINVAL)?;
         self.save.free(&mut self.dma);
+        let allocated = self.sleep_allocate(wpr, heap, flags, out);
+        if allocated.is_err() {
+            // GSP-RM does not know the area yet
+            self.save.free(&mut self.dma);
+        }
+        allocated
+    }
+
+    fn sleep_allocate(
+        &mut self,
+        wpr: u64,
+        heap: u64,
+        flags: u8,
+        meta: &mut [u8; gsp_sleep::SR_META_BYTES],
+    ) -> Result<(), i32> {
         self.save.wpr = Radix3::alloc_save_area(self.pci, wpr)?;
         self.save.heap = Radix3::alloc_save_area(self.pci, heap)?;
         self.save.meta.alloc_into(&mut self.dma, GSP_PAGE)?;
-        let out: &mut [u8; gsp_sleep::SR_META_BYTES] = page.try_into().map_err(|_| EINVAL)?;
-        gsp_sleep::write_sr_meta(out, self.save.wpr.addr(), wpr, flags);
-        self.save.meta.write(&mut self.dma, 0, out)
+        gsp_sleep::write_sr_meta(meta, self.save.wpr.addr(), wpr, flags);
+        self.save.meta.write(&mut self.dma, 0, meta)
     }
 
     /// `ALLOC_MEMORY` of the save area for GSP-RM's own video memory as the object `memory`; the RM status.
@@ -103,7 +126,7 @@ impl Ga10xGsp {
             length: self.save.heap.bytes,
             page_count: pages as u32,
         };
-        let len = AllocMemoryHeader::wire_header_bytes() + list.len() * 8;
+        let len = heap_list_bytes(pages);
         let mut buf = Bytes::zeroed(len.max(fw::MAX_ELEMENT_BYTES))?;
         header.encode(list, buf.get()).map_err(|_| E2BIG)?;
         self.rpc_inplace(func::ALLOC_MEMORY, buf.get(), len).map(|(status, _)| status)
@@ -131,7 +154,8 @@ impl Ga10xGsp {
             u64::from(halted),
             (now_ns() - t0) / 1_000_000,
         );
-        self.running = false;
+        // a core that may still run gets the stop of the teardown
+        self.running = !halted;
         if halted && matches!(reply, Ok((0, _))) {
             Ok(())
         } else {
