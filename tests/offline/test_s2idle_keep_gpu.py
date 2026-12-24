@@ -46,6 +46,7 @@ static bool sleep_save_vram, asleep; static int save_result, d3_error, power_err
 static void nv_rs_modeset_notify_suspend(u32 id) { (void)id; --displays; }
 static void nv_rs_modeset_notify_resume(u32 id) { (void)id; ++displays; }
 static int nv_rs_ga10x_sleep_save(u32 id) { (void)id; asleep = save_result == 0; return save_result; }
+static bool unsupported; static bool nv_rs_ga10x_sleep_supported(u32 id) { (void)id; return !unsupported; }
 static bool exported; static bool nv_rs_dmabuf_any_live(void) { return exported; }
 static bool nv_rs_ga10x_asleep(u32 id) { (void)id; return asleep; }
 static int nv_rs_ga10x_sleep_restore(u32 id, bool powered) { (void)id; asleep = false; return powered ? restore_error : -EIO; }
@@ -117,6 +118,10 @@ int main(void) {
     exported = true;
     TORN_DOWN((sleep_save_vram = true, ac = false));
     exported = false;
+    /* a GPU whose GSP-RM cannot save itself is not prepared either */
+    reset(); sleep_save_vram = unsupported = true; quiesces = 0;
+    assert(nv_rs_pm_quiesce(&pdev.dev, &pdev) == 0 && quiesces == 0);
+    unsupported = false;
     /* its state does not return: it starts anew */
     reset(); sleep_save_vram = true; ac = false;
     assert(nv_rs_pmops_suspend(&pdev.dev) == 0 && asleep);
@@ -142,10 +147,10 @@ int main(void) {
     assert(nv_rs_pm_quiesce(&pdev.dev, &pdev) == 0 && quiesces == 2 && !mappings_away);
     /* channels left off by a failed restore: torn down once the diagnostic open is gone, not while it is there */
     for (int i = 0; i < 2; ++i) {
-        reset(); channels_off = true; diagnostic_held = i;
-        assert(nv_rs_pm_quiesce(&pdev.dev, NULL) == 0 && teardowns == !i && resumes == !i);
+        reset(); channels_off = mappings_away = true; diagnostic_held = i;
+        assert(nv_rs_pm_quiesce(&pdev.dev, NULL) == 0 && teardowns == !i && resumes == !i && mappings_away);
     }
-    channels_off = diagnostic_held = false;
+    channels_off = diagnostic_held = mappings_away = false;
     /* neither the saved state nor a teardown: no success */
     reset(); sleep_save_vram = true; ac = false;
     assert(nv_rs_pmops_suspend(&pdev.dev) == 0 && asleep);

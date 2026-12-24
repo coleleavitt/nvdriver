@@ -115,6 +115,8 @@ struct Saved {
     client: SleepBuffer,
     /// The kernel side's area.
     area: SleepBuffer,
+    /// [`crate::uvm_node::VID_PTE_CLEARS`] before the copy.
+    pte_clears: u64,
 }
 
 /// What [`sleep`] saved for [`wake`].
@@ -143,6 +145,7 @@ fn save(g: &mut Ga10xGpu) -> Result<Saved, i32> {
         let _ = g.pause_user_channels(false);
         return Err(e);
     }
+    let pte_clears = pte_clears();
     let saved = copy(g, base, &client, true).and_then(|()| copy(g, floor, &area, true));
     if let Err(e) = saved {
         client.abandon(g.gpu_id);
@@ -168,7 +171,7 @@ fn save(g: &mut Ga10xGpu) -> Result<Saved, i32> {
         return Err(e);
     }
     g.sleep_gsp(true)?;
-    Ok(Saved { client, area })
+    Ok(Saved { client, area, pte_clears })
 }
 
 /// Puts the pages in use of the kernel side's area back. The BAR0 window takes 0.4 ms for a page, so only the top of the
@@ -239,7 +242,14 @@ fn restore(g: &mut Ga10xGpu, mut saved: Saved) -> Result<(), i32> {
         (t2 - t1) / 1000,
         (t3 - t2) / 1000,
     );
+    if saved.pte_clears != pte_clears() {
+        return Err(crate::pci::ESTALE); // a restored table may map a page that the kernel has taken back
+    }
     g.pause_user_channels(false)
+}
+
+fn pte_clears() -> u64 {
+    crate::uvm_node::VID_PTE_CLEARS.load(core::sync::atomic::Ordering::SeqCst)
 }
 
 /// Before a system sleep: [`save`], kept for [`wake`]. Returns 0 or a negative errno. The caller holds the RM API node's

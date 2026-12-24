@@ -51,11 +51,15 @@ fn heap_list_bytes(pages: u64) -> usize {
 }
 
 impl Ga10xGsp {
+    pub(crate) fn sleep_supported(&self) -> bool {
+        !self.gmc && fsp::boots_through_cot(self.fw_family) && !fw::is_zero_fb_family(self.fw_family)
+    }
+
     /// Allocates the save area. GSP-RM's own video memory begins at `heap_end`; `comptag_bytes` is
     /// the size of its compression backing store.
     #[inline(never)]
     pub(crate) fn sleep_prepare(&mut self, heap_end: u64, comptag_bytes: u64) -> Result<(), i32> {
-        if self.gmc || !fsp::boots_through_cot(self.fw_family) || fw::is_zero_fb_family(self.fw_family) {
+        if !self.sleep_supported() {
             return Err(EOPNOTSUPP);
         }
         let mut page = Bytes::zeroed(gsp_sleep::SR_META_BYTES)?;

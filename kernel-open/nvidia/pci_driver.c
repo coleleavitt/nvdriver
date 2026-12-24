@@ -45,6 +45,7 @@ extern void nv_rs_gpu_pm_runtime_resume_finish(void *storage);
 extern int nv_rs_gpu_pm_verify_alive(void *storage);
 extern bool nv_rs_ga10x_gsp_alive(u32 gpu_id);
 extern bool nv_rs_ga10x_sleep_quiesce(u32 gpu_id);
+extern bool nv_rs_ga10x_sleep_supported(u32 gpu_id);
 extern bool nv_rs_ga10x_sleep_end(u32 gpu_id);
 extern int nv_rs_ga10x_sleep_save(u32 gpu_id);
 extern int nv_rs_ga10x_sleep_restore(u32 gpu_id, bool powered);
@@ -956,7 +957,7 @@ static bool nv_rs_pm_can_save(struct pci_dev *pdev, struct nv_rs_gpu_owner *owne
 {
     return READ_ONCE(sleep_save_vram) && !nv_rs_dmabuf_any_live() && !nv_rs_gpu_pm_is_suspended(nv_rs_gpu_owner_state(owner)) &&
            nv_rs_gpu_owner_runtime_active(owner) && nv_rs_uvm_gpu_in_use(nv_rs_pdev_gpu_id(pdev)) &&
-           nv_rs_pm_session_alive(pdev, owner);
+           nv_rs_pm_session_alive(pdev, owner) && nv_rs_ga10x_sleep_supported(nv_rs_pdev_gpu_id(pdev));
 }
 
 /* Saves the video memory and the GSP-RM state of a GPU that a program uses (sleep_save_vram). When this fails the GPU is

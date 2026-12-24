@@ -7612,6 +7612,11 @@ impl SysmemPageTree {
     }
 }
 
+/// Counts the PTEs in video memory that [`nv_rs_uvm_hmm_clear_pte`] clears. When it changes between the save and the
+/// restore of a sleep, the saved tables may still map a page that the kernel has taken back.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) static VID_PTE_CLEARS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 /// HMM H3c: the HMM invalidation callback clears one PTE it recorded. True when written.
 ///
 /// # Safety
@@ -7633,7 +7638,13 @@ pub unsafe extern "C" fn nv_rs_uvm_hmm_clear_pte(slot: *const HmmPteSlot) -> boo
             unsafe { nv_rs_uvm_write64_for_dev(dev, cpu, dma, coherent, offset, 0) };
             true
         }
-        HmmPteTable::Vid { window, pa } => vid_pt_wr64(&window, pa, 0),
+        HmmPteTable::Vid { window, pa } => {
+            // before and after the write, so that a copy of the table that misses it always sees a change
+            VID_PTE_CLEARS.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+            let written = vid_pt_wr64(&window, pa, 0);
+            VID_PTE_CLEARS.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+            written
+        }
     }
 }
 

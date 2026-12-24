@@ -4642,6 +4642,8 @@ impl Ga10xGpu {
         }
         // SAFETY: `boot_rm` runs with a live GSP; no other reference to it is held across the call.
         if unsafe { &mut *self.gsp }.sleep_register_heap(info.client, info.subdevice, KEPT) != Ok(0) {
+            // the reply may be what was lost
+            let _ = self.rm_free(info.client, info.subdevice, KEPT);
             return Ok(());
         }
         // SAFETY: as above
@@ -6427,6 +6429,15 @@ pub extern "C" fn nv_rs_ga10x_asleep(gpu_id: u32) -> bool {
     SLOTS
         .iter()
         .any(|s| s.state.load(Ordering::Acquire) == SLEEPING && s.gpu_id.load(Ordering::Relaxed) == gpu_id)
+}
+
+/// Whether GSP-RM can save its state on `gpu_id`.
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_sleep_supported(gpu_id: u32) -> bool {
+    let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
+    // SAFETY: `gsp` is live while the slot is published, which the lock keeps so.
+    get(gpu_id).is_some_and(|g| !g.gsp.is_null() && unsafe { (*g.gsp).sleep_supported() })
 }
 
 /// Whether the GSP-RM that the driver booted on `gpu_id` still runs. A GPU that lost its power or was reset meanwhile
