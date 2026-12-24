@@ -4585,7 +4585,10 @@ impl Ga10xGpu {
         let released = self.rm_free(client, subdevice, object);
         let code = |r: Result<u32, i32>| r.map_or_else(|e| e as u64, u64::from);
         ga10x_gsp::note(self.pci, b"sleep: FBSR_INIT, free (status or errno)\0", code(init), code(released), 0, 0);
-        if init? == 0 && released? == 0 { Ok(()) } else { Err(EIO) }
+        if released != Ok(0) {
+            return Err(EBUSY); // the object is still there
+        }
+        if init? == 0 { Ok(()) } else { Err(EIO) }
     }
 
     /// [`Self::sleep_register`] once the GPU is up.
@@ -4635,7 +4638,7 @@ impl Ga10xGpu {
         let ids = [info.client, info.device, info.subdevice];
         if let Err(e) = self.sleep_register(ids, info.gcx.gcoff_rtd3, info.heap_limit + 1, MEMORY) {
             ga10x_gsp::error(self.pci, b"sleep self-test: not prepared, skipped (errno)\0", e as u64, 0, 0, 0);
-            return Ok(());
+            return if e == EBUSY { Err(e) } else { Ok(()) };
         }
         // SAFETY: `boot_rm` runs with a live GSP; no other reference to it is held across the call.
         if unsafe { &mut *self.gsp }.sleep_register_heap(info.client, info.subdevice, KEPT) != Ok(0) {

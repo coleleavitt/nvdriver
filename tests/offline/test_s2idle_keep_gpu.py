@@ -46,6 +46,7 @@ static bool sleep_save_vram, asleep; static int save_result, d3_error, power_err
 static void nv_rs_modeset_notify_suspend(u32 id) { (void)id; --displays; }
 static void nv_rs_modeset_notify_resume(u32 id) { (void)id; ++displays; }
 static int nv_rs_ga10x_sleep_save(u32 id) { (void)id; asleep = save_result == 0; return save_result; }
+static bool exported; static bool nv_rs_dmabuf_any_live(void) { return exported; }
 static bool nv_rs_ga10x_asleep(u32 id) { (void)id; return asleep; }
 static int nv_rs_ga10x_sleep_restore(u32 id, bool powered) { (void)id; asleep = false; return powered ? restore_error : -EIO; }
 static bool gets_idle, mappings_away; static int quiesces;
@@ -111,6 +112,11 @@ int main(void) {
     /* not without a program, and not when the save fails */
     TORN_DOWN((sleep_save_vram = true, ac = false, in_use = false));
     TORN_DOWN((sleep_save_vram = true, ac = false, save_result = -EIO));
+    assert(displays == 0);
+    /* nor while another device can use its video memory */
+    exported = true;
+    TORN_DOWN((sleep_save_vram = true, ac = false));
+    exported = false;
     /* its state does not return: it starts anew */
     reset(); sleep_save_vram = true; ac = false;
     assert(nv_rs_pmops_suspend(&pdev.dev) == 0 && asleep);

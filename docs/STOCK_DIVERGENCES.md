@@ -1056,7 +1056,8 @@ a new entry starts at SD-26.
 - **nvdriver**: by default a sleep ends the programs (SD-48). With `sleep_save_vram=1` (GB20x with the 580 GSP-RM) the
   programs are paused, all video memory is copied to system memory, allocated or not, and GSP-RM saves itself. If any
   step fails the GPU is torn down as before. Hibernation still ends the programs, and one GPU at a time is saved.
-  A GPU without a CUDA program is torn down as before, also when a graphics program uses it. Before the kernel
+  A GPU without a CUDA program is torn down as before, also when a graphics program uses it, and so is every GPU while
+  video memory is exported to another device as a dma-buf (RM exports; not the PRIME path of the DRM driver). Before the kernel
   freezes the programs it takes their BAR mappings away and waits up to 5 s until GR0 is quiet for 20 ms, so that no
   running kernel is interrupted, not even one that spins until its program's CPU side writes a flag.
   A GPU that does not get quiet before the freeze, or is busy again after it, is torn down instead of saved. The page list of GSP-RM's own video memory

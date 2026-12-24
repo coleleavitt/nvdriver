@@ -15,6 +15,7 @@
 #include <linux/wait.h>
 #include <linux/workqueue.h>
 #include "dma_adapter.h"
+#include "dmabuf_p2p.h"
 #include "pci_adapter.h"
 #include "pci_driver.h"
 #include "platform_driver.h"
@@ -949,9 +950,11 @@ static bool nv_rs_pm_stays_on(struct pci_dev *pdev, struct nv_rs_gpu_owner *owne
 #endif
 }
 
+/* Not while video memory is exported to another device, which could use its addresses during the sleep: only the teardown
+ * takes them back. */
 static bool nv_rs_pm_can_save(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner)
 {
-    return READ_ONCE(sleep_save_vram) && !nv_rs_gpu_pm_is_suspended(nv_rs_gpu_owner_state(owner)) &&
+    return READ_ONCE(sleep_save_vram) && !nv_rs_dmabuf_any_live() && !nv_rs_gpu_pm_is_suspended(nv_rs_gpu_owner_state(owner)) &&
            nv_rs_gpu_owner_runtime_active(owner) && nv_rs_uvm_gpu_in_use(nv_rs_pdev_gpu_id(pdev)) &&
            nv_rs_pm_session_alive(pdev, owner);
 }
@@ -967,8 +970,11 @@ static bool nv_rs_pm_saved(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner)
         return false;
     nv_rs_modeset_notify_suspend(gpu_id);
     error = nv_rs_ga10x_sleep_save(gpu_id);
-    if (error)
+    if (error) {
+        /* the teardown stops the display again, unless it is refused and the GPU runs on */
+        nv_rs_modeset_notify_resume(gpu_id);
         dev_warn(&pdev->dev, "video memory not saved (%d): the sleep ends the programs that use the GPU\n", error);
+    }
     return error == 0;
 }
 

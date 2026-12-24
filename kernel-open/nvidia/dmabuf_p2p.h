@@ -140,6 +140,8 @@ struct nv_rs_dmabuf_removal {
  * removal. Freeing exported memory needs no revoke: the export's pin keeps it. */
 void nv_rs_dmabuf_revoke_pdev(struct pci_dev *pdev, struct nv_rs_dmabuf_removal *removal);
 void nv_rs_dmabuf_revoke_dyn_bar1(struct pci_dev *pdev);
+/* Whether an export of any GPU exists. */
+bool nv_rs_dmabuf_any_live(void);
 /* The static BAR1 window now ends at static_end: revoke the exports with an address above it. As
  * with a removal, the caller then drops their pins under nv_rs_rmapi_lock. */
 void nv_rs_dmabuf_revoke_bar1_above(struct pci_dev *pdev, u64 static_end);

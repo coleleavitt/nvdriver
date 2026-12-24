@@ -88,6 +88,10 @@ static LIST_HEAD(nv_rs_dmabuf_list);
 /* struct nv_rs_dmabuf_removal entries, under nv_rs_dmabuf_list_lock */
 static LIST_HEAD(nv_rs_dmabuf_removals);
 static atomic_t nv_rs_dmabuf_live_count = ATOMIC_INIT(0);
+bool nv_rs_dmabuf_any_live(void)
+{
+    return atomic_read(&nv_rs_dmabuf_live_count) != 0;
+}
 static const struct nv_rs_dmabuf_extent *nv_rs_dmabuf_map_extents(const struct nv_rs_dmabuf_priv *priv,
                                                                   u32 *num);
 static int nv_rs_dmabuf_bar1_get_locked(struct nv_rs_dmabuf_priv *priv);
