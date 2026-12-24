@@ -75,14 +75,18 @@ def sample_link(path):
     }
 
 
+def boot_clock_hash(path=Path("/proc/sys/kernel/random/boot_id")):
+    # Ephemeral per-boot clock domain, not a persistent host identifier.
+    boot_id = read_attr(path)
+    return hashlib.sha256(boot_id.encode("ascii")).hexdigest() if boot_id else None
+
+
 def profile(bdf, count, interval, sysfs=Path("/sys"), *, clock=time.monotonic,
             sleep=time.sleep, boot_id_path=Path("/proc/sys/kernel/random/boot_id")):
     if count < 1 or not math.isfinite(interval) or interval <= 0:
         raise ValueError("samples and interval must be positive; interval must be finite")
     paths = pci_path(sysfs, bdf)
-    # Ephemeral per-boot clock domain, not a persistent host identifier.
-    boot_id = read_attr(boot_id_path)
-    boot_hash = hashlib.sha256(boot_id.encode("ascii")).hexdigest() if boot_id else None
+    boot_hash = boot_clock_hash(boot_id_path)
     started = datetime.datetime.now(datetime.timezone.utc).isoformat()
     t0 = clock()
     samples = []

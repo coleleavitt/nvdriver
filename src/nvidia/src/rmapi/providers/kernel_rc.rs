@@ -20,13 +20,21 @@ pub const OP_SOFT_DISABLE: u32 = 0xe;
 /// Watchdog flags bit 1: disabled.
 pub const FLAG_DISABLED: u32 = 2;
 
-/// Host-side `KernelWatchdog` controls (`0x2080_2205`, `0x2080_2209..=0x2080_220c`, `0x2080_2210`):
+/// Host-side `KernelWatchdog` controls (`0x2080_2209..=0x2080_220c`, `0x2080_2210`):
 /// handled 100% by CPU-RM `ControlNode`, never forwarded to GSP-RM or `gsp_bringup`.
 pub const fn is_host_watchdog_control(cmd: u32) -> bool {
     matches!(
         cmd,
-        0x2080_2205 | 0x2080_2209 | 0x2080_220a | 0x2080_220b | 0x2080_220c | 0x2080_2210
+        0x2080_2209 | 0x2080_220a | 0x2080_220b | 0x2080_220c | 0x2080_2210
     )
+}
+
+/// The two controls that read RM's RC error list: the count (`0x2080_2205`, `_nv058613rm`) and one record
+/// (`0x2080_2213`, `_nv058614rm`). Both check the caller first (`_nv042158rm`,
+/// `krcSubdeviceCtrlGetErrorInfoCheckPermissions`): an administrator, or with MIG in use a client with the MIG
+/// monitor capability, else `INSUFFICIENT_PERMISSIONS`. The CPU-RM of a GSP-RM GPU then sends them to GSP-RM.
+pub const fn is_error_info_control(cmd: u32) -> bool {
+    matches!(cmd, 0x2080_2205 | 0x2080_2213)
 }
 
 /// KernelRc +0x220, +0x224, +0x228 and +0x148.

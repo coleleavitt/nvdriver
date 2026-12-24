@@ -226,6 +226,8 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--queued-transfers", action="store_true",
                         help="also time pinned copies queued on a private CUDA stream")
+    parser.add_argument("--transfer-evidence", action="store_true",
+                        help="also record synchronized samples, PCI address and boot hash for link correlation")
     args = parser.parse_args(argv)
     if torch is None:
         print(json.dumps({"passed": False, "error": "PyTorch is not installed"}))
@@ -239,7 +241,7 @@ def main(argv=None) -> int:
         torch.cuda.synchronize()
         del _init
         res.update(device_name=name, torch_version=torch.__version__)
-        res.update(bench_pcie_and_d2d(include_queued=args.queued_transfers))
+        res.update(bench_pcie_and_d2d(include_queued=args.queued_transfers, include_evidence=args.transfer_evidence))
         res.update(bench_pytorch())
         res.update(bench_llama_cpp())
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:

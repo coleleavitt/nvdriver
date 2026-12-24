@@ -37,6 +37,7 @@ use nv_rs_core::mmu::bar1_dynamic::{force_64k_for_aperture, BAR1_MAILBOX_RESERVE
 #[cfg(test)]
 use nv_rs_core::mmu::bar1_dynamic::{leaf_pte, BAR1_PAGE_4K, BAR1_SPARSE_ENTRY};
 use nv_rs_core::mmu::ramin::Aperture;
+use nv_rs_core::mmu::vram::RetiredPages;
 use nv_rs_core::rmapi::channel::{
     ContextBuffer, Engine, GrObject, Instance, KernelIds, Phase, PromoteEntry, RamfcPolicy,
     RunlistOwner, CONTEXT_BUFFERS, RUNQUEUES,
@@ -63,6 +64,8 @@ unsafe extern "C" {
     fn nv_rs_v100_internal_vram_mb() -> u32;
     fn nv_rs_gv100_irq_diag_log(gpu_id: u32, kind: u32, a: u32, b: u32, c: u32, d: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_os_cpu_clock(which: u32) -> u64;
     fn nv_rs_pascal_tlb_ack() -> u32;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
@@ -1464,6 +1467,7 @@ struct Gv100Bar1Io<'a> {
     live: bool,
     vram_floor: u64,
     vram_cursor: &'a mut u64,
+    retired_pages: &'a RetiredPages,
     last_alloc: Option<(u64, u64)>,
 }
 
@@ -1490,10 +1494,7 @@ impl DynBar1Io for Gv100Bar1Io<'_> {
 
     fn alloc_pt_page(&mut self) -> Option<u64> {
         let saved = *self.vram_cursor;
-        let next = saved.checked_sub(0x1000)? & !0xfff;
-        if next < self.vram_floor {
-            return None;
-        }
+        let next = self.retired_pages.block_below(saved, 0x1000, 0x1000, self.vram_floor)?;
         *self.vram_cursor = next;
         self.last_alloc = Some((next, saved));
         Some(next)
@@ -1643,6 +1644,8 @@ pub struct LiveEngine {
     /// Initial `vram_cursor` at `activate` / `activate_legacy` (top of the internal allocator window).
     pub vram_cursor_init: u64,
     pub vram_floor: u64,
+    /// Known-bad pages that no allocation from the window may contain (GV100 only).
+    retired_pages: RetiredPages,
     pub dummy_page: u64,
     /// Lazily-allocated GV100 MMU v2 root page directory (`PDE3`) for the RM-managed
     /// default VA space (used by `libnvcuvid.so.1` / `libnvidia-encode.so.1` channels).
@@ -1923,6 +1926,7 @@ impl LiveEngine {
             vram_cursor: 0x7_fd00_0000,
             vram_cursor_init: 0x7_fd00_0000,
             vram_floor: 0x7_eec0_0000,
+            retired_pages: RetiredPages::EMPTY,
             dummy_page: 0,
             rm_default_pdb: 0,
             last_map_unconfirmed: false,
@@ -2650,10 +2654,7 @@ impl LiveEngine {
 
     fn alloc_vram(&mut self, bytes: u64, align: u64) -> Option<u64> {
         let align = align.max(0x1000);
-        let next = self.vram_cursor.checked_sub(bytes)? & !(align - 1);
-        if next < self.vram_floor {
-            return None;
-        }
+        let next = self.retired_pages.block_below(self.vram_cursor, bytes, align, self.vram_floor)?;
         self.vram_cursor = next;
         Some(next)
     }
@@ -3165,10 +3166,8 @@ impl LiveEngine {
         // cannot starve channel instance blocks, runlists, or GR context buffers, while letting
         // the RM default root allocate down to `vram_floor` (exact parity with the base allocator
         // on clamped Pascal GPUs such as GP100 with `vram_limit_mb=128`, where the arena is 12 MiB).
-        let next = self.vram_cursor.checked_sub(bytes)? & !0xfff;
-        if next < self.pt_floor(is_default_root) {
-            return None;
-        }
+        let floor = self.pt_floor(is_default_root);
+        let next = self.retired_pages.block_below(self.vram_cursor, bytes, 0x1000, floor)?;
         self.vram_cursor = next;
         if bytes == 0x1000 {
             let _ = self.owned_pt_4k.push(Pt4kAllocation {
@@ -6387,6 +6386,7 @@ impl LiveEngine {
         vram_usable: u64,
         golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
         bar2_plan: &nv_rs_core::mmu::bar2_setup::Plan,
+        retired_pages: &[(u32, u64)],
         runlists: &dyn RunlistOwner,
     ) -> Result<(), i32> {
         if self.pt_quiescence_unconfirmed {
@@ -6442,6 +6442,7 @@ impl LiveEngine {
         self.vram_cursor = vram_cursor;
         self.vram_cursor_init = vram_cursor;
         self.vram_floor = vram_floor;
+        self.retired_pages.load(gpu_id, retired_pages);
         self.free_blocks.clear_and_free();
         self.disarm_pgraph_irq();
         self.runtime_gen = NEXT_RUNTIME_GEN.fetch_add(1, Ordering::Relaxed);
@@ -6671,6 +6672,7 @@ impl LiveEngine {
                 live: self.active && !self.pci.is_null(),
                 vram_floor: self.vram_floor,
                 vram_cursor: &mut self.vram_cursor,
+                retired_pages: &self.retired_pages,
                 last_alloc: None,
             };
             self.dyn_bar1.retry_pending_unmaps(&io);
@@ -6697,6 +6699,7 @@ impl LiveEngine {
             live: self.active && !self.pci.is_null(),
             vram_floor: self.vram_floor,
             vram_cursor: &mut self.vram_cursor,
+            retired_pages: &self.retired_pages,
             last_alloc: None,
         };
         self.dyn_bar1.ensure_dir(&mut io, dir_idx)
@@ -6718,6 +6721,7 @@ impl LiveEngine {
             live: self.active && !self.pci.is_null(),
             vram_floor: self.vram_floor,
             vram_cursor: &mut self.vram_cursor,
+            retired_pages: &self.retired_pages,
             last_alloc: None,
         };
         self.dyn_bar1
@@ -6734,6 +6738,7 @@ impl LiveEngine {
             live: self.active && !self.pci.is_null(),
             vram_floor: self.vram_floor,
             vram_cursor: &mut self.vram_cursor,
+            retired_pages: &self.retired_pages,
             last_alloc: None,
         };
         self.dyn_bar1.unmap(&io, cookie);
@@ -6748,6 +6753,7 @@ impl LiveEngine {
             live: !self.pci.is_null(),
             vram_floor: self.vram_floor,
             vram_cursor: &mut self.vram_cursor,
+            retired_pages: &self.retired_pages,
             last_alloc: None,
         };
         self.dyn_bar1.restore(&io)
@@ -8793,6 +8799,8 @@ impl LiveEngine {
         self.vram_floor = floor;
         self.vram_cursor = cursor;
         self.vram_cursor_init = cursor;
+        // Only the client heap has the list of these chips (stock divergence SD-125).
+        self.retired_pages.load(gpu_id, &[]);
         self.free_blocks.clear_and_free();
         if vram_probed {
             if let Err(error) = self.init_pascal_userd_bar1(profile.id) {
@@ -10525,6 +10533,26 @@ impl Engine for LiveEngine {
         status::OK
     }
 
+    /// The readback comes after the flush, so it does not only show the write on its way. On a GPU
+    /// that is gone the first access fails, and nothing is written.
+    fn instance_write_checked(
+        &mut self,
+        _gpu: u32,
+        instance: Instance,
+        offset: u32,
+        value: u32,
+    ) -> NvStatus {
+        let address = instance.address + u64::from(offset);
+        let written = self
+            .pramin_write32_checked(address, value)
+            .and_then(|()| self.flush_bus_checked());
+        match written {
+            Ok(()) if self.pramin_read32_checked(address) == Some(value) => status::OK,
+            Ok(()) => status::INVALID_STATE,
+            Err(error) => error,
+        }
+    }
+
     fn instance_write64(
         &mut self,
         _gpu: u32,
@@ -11424,6 +11452,7 @@ impl LiveEnginePool {
         vram_usable: u64,
         golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
         bar2_plan: &nv_rs_core::mmu::bar2_setup::Plan,
+        retired_pages: &[(u32, u64)],
         runlists: &dyn RunlistOwner,
     ) -> Result<(), i32> {
         if self.has_retained_recovery(gpu_id) {
@@ -11445,6 +11474,7 @@ impl LiveEnginePool {
             vram_usable,
             golden,
             bar2_plan,
+            retired_pages,
             runlists,
         )
     }
@@ -13166,6 +13196,14 @@ impl Engine for LiveEnginePool {
         }
     }
 
+    #[cfg(not(nv_rs_edu_guest))]
+    fn cpu_clock(&mut self, clock: u8) -> Option<u64> {
+        // SAFETY: reads a clock of the kernel. No arguments but the clock, no memory, no sleep.
+        let time = unsafe { nv_rs_os_cpu_clock(u32::from(clock)) };
+        // 0: this architecture has no such clock.
+        (time != 0).then_some(time)
+    }
+
     fn evict_sysmem_from_l2(&mut self, gpu: u32) -> Result<(), NvStatus> {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.evict_sysmem_from_l2(gpu),
@@ -13195,6 +13233,11 @@ impl Engine for LiveEnginePool {
             |offset| pci_read32_checked(pci, u64::from(offset)),
             params,
         )
+    }
+
+    fn read_bar0(&mut self, gpu: u32, register: u32) -> Result<u32, NvStatus> {
+        let engine = self.by_gpu_mut(gpu).ok_or(status::NOT_SUPPORTED)?;
+        pci_read32_checked(engine.pci, u64::from(register))
     }
 
     fn services_replayable_faults(&mut self, gpu: u32) -> bool {
@@ -13262,6 +13305,19 @@ impl Engine for LiveEnginePool {
     fn instance_write(&mut self, gpu: u32, instance: Instance, words: &[(u32, u32)]) -> NvStatus {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.instance_write(gpu, instance, words),
+            None => status::INVALID_STATE,
+        }
+    }
+
+    fn instance_write_checked(
+        &mut self,
+        gpu: u32,
+        instance: Instance,
+        offset: u32,
+        value: u32,
+    ) -> NvStatus {
+        match self.by_gpu_mut(gpu) {
+            Some(e) => e.instance_write_checked(gpu, instance, offset, value),
             None => status::INVALID_STATE,
         }
     }
@@ -16105,7 +16161,7 @@ mod tests {
         let golden = nv_rs_core::gpu::gr_golden::GoldenRegions::default();
         let plan = test_gv100_bar2_plan();
         assert_eq!(
-            pool.activate(TSG_GPU, mock.pci(), 0x1000, 0, 0, false, 0x4_0000_0000, &golden, &plan, table),
+            pool.activate(TSG_GPU, mock.pci(), 0x1000, 0, 0, false, 0x4_0000_0000, &golden, &plan, &[], table),
             Ok(())
         );
     }
@@ -16273,6 +16329,53 @@ mod tests {
             }
         }
         assert!(!pool.confirms_preempt(TSG_GPU + 1, 0), "no engine");
+        pool.clear_and_free();
+    }
+
+    /// 0x0080170f answers OK only when the timeslice word is in the instance block. On a GPU that is
+    /// gone the wait for the preempt reads 0, which looks complete; the write then fails.
+    #[test]
+    fn channel_timeslice_needs_a_write_that_arrives() {
+        const TIMESLICE: u64 = 0xf8;
+        let mock = MockPraminGuard::install();
+        let mut pool = LiveEnginePool::new();
+        let mut table = RmTable::new_in();
+        activate_gv100(&mut pool, &mock, &table);
+        pool.engines[0].arch_mode = EngineArchMode::Pascal(ChipId::Gp102);
+        open_tsg(&mut table, &mut pool, 0x100, 1);
+        let address = table.channel(1, 0x101).unwrap().instance.address + TIMESLICE;
+        let word = || mock.with(|m| m.vram.get(&address).copied());
+        let set = |table: &mut RmTable, pool: &mut LiveEnginePool, microseconds: u16| {
+            let mut params = [0u8; 16];
+            params[..4].copy_from_slice(&0x101u32.to_le_bytes());
+            params[8..10].copy_from_slice(&microseconds.to_le_bytes());
+            table.set_channel_properties(pool, 1, 0, &params)
+        };
+        assert_eq!(word(), Some(0x1000_3080));
+        assert_eq!(set(&mut table, &mut pool, 2000), status::OK);
+        assert_eq!(word(), Some(0x1000_30fa));
+
+        // The write fails.
+        mock.with(|m| m.fail_write_phys = Some(address));
+        assert_eq!(set(&mut table, &mut pool, 60), status::INVALID_STATE);
+        assert_eq!(word(), Some(0x1000_30fa));
+        // The readback fails, or it shows another word.
+        mock.with(|m| {
+            m.fail_write_phys = None;
+            (m.fail_read_phys, m.fail_read_remaining) = (Some(address), 1);
+        });
+        assert_eq!(set(&mut table, &mut pool, 60), status::INVALID_STATE);
+        mock.with(|m| (m.ones_read_phys, m.ones_read_remaining) = (Some(address), 1));
+        assert_eq!(set(&mut table, &mut pool, 60), status::INVALID_STATE);
+        assert_eq!(set(&mut table, &mut pool, 60), status::OK);
+        assert_eq!(word(), Some(0x1000_003c));
+
+        // Every access fails.
+        let pci = core::mem::replace(&mut pool.engines[0].pci, core::ptr::null_mut());
+        assert_eq!(set(&mut table, &mut pool, 2000), status::INVALID_STATE);
+        pool.engines[0].pci = pci;
+        assert_eq!(word(), Some(0x1000_003c));
+        assert_eq!(set(&mut table, &mut pool, 2000), status::OK);
         pool.clear_and_free();
     }
 
@@ -19389,6 +19492,7 @@ mod tests {
                 0x4_0000_0000,
                 &golden,
                 &bar2_plan,
+                &[],
                 &runlists,
             ),
             Err(-16)
@@ -19637,6 +19741,7 @@ mod tests {
                 0x4_0000_0000,
                 &golden,
                 &bar2_plan,
+                &[],
                 &runlists,
             ),
             Ok(())
@@ -19671,6 +19776,7 @@ mod tests {
                 0x4_0000_0000,
                 &golden,
                 &bar2_plan,
+                &[],
                 &runlists,
             ),
             Err(-16)
@@ -19772,6 +19878,7 @@ mod tests {
                 0x4_0000_0000,
                 &golden,
                 &bar2_plan,
+                &[],
                 &runlists,
             ),
             Ok(())
@@ -25705,6 +25812,7 @@ mod tests {
             12 * 1024 * 1024,
             &golden,
             &bar2_plan,
+            &[],
             &runlists,
         );
         assert_eq!(err, Err(-12));
@@ -25756,6 +25864,7 @@ mod tests {
             0x4_0000_0000,
             &golden,
             &bar2_plan,
+            &[],
             &runlists,
         );
         assert_eq!(err, Err(-5));
@@ -25777,6 +25886,7 @@ mod tests {
                 0x4_0000_0000,
                 &golden,
                 &bar2_plan,
+                &[],
                 &runlists,
             ),
             Ok(())
@@ -26127,6 +26237,7 @@ mod tests {
                 0x4_0000_0000,
                 &golden,
                 &bar2_plan,
+                &[],
                 &runlists,
             ),
             Ok(())
@@ -26157,6 +26268,7 @@ mod tests {
                 0x4_0000_0000,
                 &golden,
                 &bar2_plan,
+                &[],
                 &runlists,
             ),
             Ok(())
@@ -26173,6 +26285,7 @@ mod tests {
                 0x4_0000_0000,
                 &golden,
                 &bar2_plan,
+                &[],
                 &runlists,
             ),
             Ok(())
@@ -26253,6 +26366,7 @@ mod tests {
                 0x4_0000_0000,
                 &golden,
                 &bar2_plan,
+                &[],
                 &runlists,
             ),
             Ok(())
@@ -26295,6 +26409,7 @@ mod tests {
                 0x4_0000_0000,
                 &golden,
                 &bar2_plan,
+                &[],
                 &runlists,
             ),
             Err(-16)
@@ -26345,6 +26460,7 @@ mod tests {
                 0x4_0000_0000,
                 &golden,
                 &bar2_plan,
+                &[],
                 &runlists,
             ),
             Ok(())
@@ -26417,6 +26533,65 @@ mod tests {
             eng.map_rm_default_sysmem(PAGE, 1, 0, 1, false),
             status::NOT_SUPPORTED
         );
+    }
+
+    /// The runtime window of a GV100 holds nothing on a retired page, from the first allocation of
+    /// the activation on. Without one every address is the one recorded before the check existed.
+    #[test]
+    fn runtime_window_goes_around_the_retired_pages_of_its_gpu() {
+        const G: u32 = TSG_GPU;
+        let mock = MockPraminGuard::install();
+        mock.with(|m| m.fecs_golden_ok = true);
+        let (table, mut pool) = (RmTable::new_in(), LiveEnginePool::new());
+        let golden = nv_rs_core::gpu::gr_golden::GoldenRegions::default();
+        let plan = test_gv100_bar2_plan();
+        let blocks = |pool: &mut LiveEnginePool, pages: &[(u32, u64)]| {
+            pool.activate(G, mock.pci(), 0x18_0000, 0, 0, false, 0x4_0000_0000, &golden, &plan, pages, &table)
+                .unwrap();
+            let e = &pool.engines[0];
+            [
+                (e.dummy_page, 0x1000),
+                (e.runlist_bufs[15][1], RUNLIST_BYTES),
+                (e.gr_ctx_vram, 0x18_0000),
+                (e.bundle_cb_phys, u64::from(GOLDEN_BUNDLE_CB_SIZE)),
+                (e.pagepool_phys, GOLDEN_PAGEPOOL_SIZE),
+                (e.attrib_cb_phys, u64::from(GOLDEN_ATTRIB_CB_SIZE)),
+                (e.scrub_ce.inst_vram, 0x1000),
+            ]
+        };
+        let clean = blocks(&mut pool, &[(G + 1, 0x3_fcff_f000)]);
+        let recorded = [
+            0x3_fcff_f000, 0x3_fcbf_f000, 0x3_fca7_f000, 0x3_fca7_6000, 0x3_fca5_6000, 0x3_fc0d_3000, 0x3_fc0b_d000,
+        ];
+        assert_eq!(clean.map(|(base, _)| base), recorded);
+        // Retire the first and the last page of each of these blocks.
+        let pages = clean.map(|(base, bytes)| [(G, base), (G, (base + bytes - 1) & !0xfff)]);
+        for (base, bytes) in blocks(&mut pool, pages.as_flattened()) {
+            let hit = |&&(_, page): &&(u32, u64)| page < base + bytes && base < page + 0x1000;
+            assert_eq!(pages.as_flattened().iter().find(hit), None);
+        }
+        // Each allocator takes the page below the retired one, or none if the window ends there.
+        let e = &mut pool.engines[0];
+        let (top, page) = (e.vram_cursor, e.vram_cursor - 0x1000);
+        e.retired_pages.load(G, &[(G, page)]);
+        for (floor, expected) in [(page - 0x1000, Some(page - 0x1000)), (page, None)] {
+            e.vram_floor = floor;
+            assert_eq!(e.alloc_vram(0x1000, 0x1000), expected);
+            e.vram_cursor = top;
+            assert_eq!(e.alloc_vram_pt_for_root(0x1000, true), expected);
+            e.vram_cursor = top;
+            let (pci, vram_cursor, retired_pages) = (e.pci, &mut e.vram_cursor, &e.retired_pages);
+            let mut io =
+                Gv100Bar1Io { pci, live: true, vram_floor: floor, vram_cursor, retired_pages, last_alloc: None };
+            assert_eq!(io.alloc_pt_page(), expected);
+            io.free_pt_page(page - 0x1000);
+            assert_eq!(e.vram_cursor, top);
+        }
+        // A Pascal GPU that gets the slot later starts without the list.
+        let gp100 = nv_rs_core::gpu::legacy_hal::chip::profile_for_chip(ChipId::Gp100);
+        e.activate_legacy(G, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false).unwrap();
+        assert_eq!(e.retired_pages.block_below(top, 0x1000, 0x1000, 0), Some(page));
+        pool.clear_and_free();
     }
 
     #[test]
@@ -27313,7 +27488,7 @@ mod tests {
             let golden = nv_rs_core::gpu::gr_golden::GoldenRegions::default();
             let plan = test_gv100_bar2_plan();
             assert_eq!(
-                pool.activate(GPU, mock.pci(), 0x1000, 0, 0, false, 0x4_0000_0000, &golden, &plan, table),
+                pool.activate(GPU, mock.pci(), 0x1000, 0, 0, false, 0x4_0000_0000, &golden, &plan, &[], table),
                 Ok(())
             );
             let next = Cell::new(0xcaf0_0000);

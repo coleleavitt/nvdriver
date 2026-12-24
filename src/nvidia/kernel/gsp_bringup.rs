@@ -1485,6 +1485,17 @@ impl GspRpcEngine {
             total,
             gsp_abi(),
         )?;
+        // GSP-RM's status for the control itself is in the reply's control header (`rpcRmApiControl_GSP`). A read of
+        // the RC error list needs it: a refusal must not reach the client as an empty list. It leaves `params` alone.
+        // The reply is complete here (`ContinuationAssembler::is_complete`); a shorter one ended in TIMEOUT above.
+        if nv_rs_core::rmapi::providers::kernel_rc::is_error_info_control(cmd) {
+            let (header, body) = rx_buf[..total].split_at(RM_CONTROL_HEADER_BYTES);
+            let status = if st == NvStatus::OK { NvStatus(idx::u32(header, 12)) } else { st };
+            if status == NvStatus::OK {
+                idx::copy(params, body);
+            }
+            return Ok(status);
+        }
         copy_back_rm_control(rx_buf, rx_len, params);
         Ok(st)
     }
@@ -5459,10 +5470,14 @@ mod tests {
         assert!(slot.reserve(gpu_id + 1).is_some());
     }
 
-    /// `NVOS46_PARAMETERS` and the RPC's `NVOS46_PARAMETERS_v03_00` differ after `flags`: 0x28 is `kindOverride` in
-    /// the escape and `dmaOffset` in the RPC.
-    #[test]
-    fn forwarded_map_memory_dma_uses_the_escape_layout() {
+    /// Runs [`forward_escape`] on a legacy session whose message queue holds GSP-RM's `reply` (function, RPC result,
+    /// payload): what it returned, and the session's workspace with the request in its command queue.
+    fn forward_with_reply(
+        (func_id, result, payload): (u32, u32, &[u8]),
+        escape: u32,
+        top: &mut [u8],
+        params: &mut [u8],
+    ) -> (Option<NvStatus>, HeapWorkspace) {
         unsafe extern "C" {
             fn fixture_pci_create() -> *mut c_void;
             fn fixture_pci_close(pci: *mut c_void) -> i32;
@@ -5471,13 +5486,44 @@ mod tests {
             fn fixture_mmio_set(offset: u64, value: u32);
         }
         const GPU: u32 = 0x0001_0305;
-        const ASKED: u64 = 0x0000_7f00_2000_0000;
-        const MAPPED: u64 = 0x0000_7f00_1000_0000;
         let _guard = test_quarantine_lock();
-        // SAFETY: the DMA fixture returns a new PCI handle, closed at the end of this test.
+        // SAFETY: the DMA fixture returns a new PCI handle, closed at the end of this function.
         let pci = unsafe { fixture_pci_create() };
         assert!(!pci.is_null());
+        let mut ws = HeapWorkspace::allocate().unwrap();
+        let mut head = 0;
+        let mut gsp = MockGspHost::new();
+        let msgq = &mut ws.as_mut().msgq;
+        push_gsp_reply(&mut gsp, msgq, &mut head, func_id, 0, result, payload);
+        // SAFETY: the kernel unit tests run on one thread; `pci` and `ws` outlive the session's use of them.
+        let forwarded = unsafe {
+            fixture_mmio_enable();
+            fixture_mmio_set(u64::from(msgq_head_reg(0).unwrap()), head);
+            with_test_session(GPU, || {
+                let session = &mut (*ptr::addr_of_mut!(GSP_SESSIONS)).sessions[0];
+                session.engine.reset(RingIndices::new(GSP_RING_PAGES), 16);
+                session.pci = pci;
+                session.workspace = ws.as_mut();
+                let forwarded = forward_escape(GPU, escape, top, params);
+                let session = &mut (*ptr::addr_of_mut!(GSP_SESSIONS)).sessions[0];
+                session.pci = ptr::null_mut();
+                session.workspace = ptr::null_mut();
+                forwarded
+            })
+        };
+        // SAFETY: as above.
+        unsafe { fixture_mmio_disable() };
+        // SAFETY: created above, and no session refers to it any more.
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        (forwarded, ws)
+    }
 
+    /// `NVOS46_PARAMETERS` and the RPC's `NVOS46_PARAMETERS_v03_00` differ after `flags`: 0x28 is `kindOverride` in
+    /// the escape and `dmaOffset` in the RPC.
+    #[test]
+    fn forwarded_map_memory_dma_uses_the_escape_layout() {
+        const ASKED: u64 = 0x0000_7f00_2000_0000;
+        const MAPPED: u64 = 0x0000_7f00_1000_0000;
         for status in [NvStatus::OK, NvStatus::INVALID_ARGUMENT] {
             let mut top = [0u8; 0x40];
             for (i, b) in top.iter_mut().enumerate() {
@@ -5491,38 +5537,10 @@ mod tests {
                 idx::put_u64(&mut expected, 0x30, MAPPED);
             }
 
-            let mut ws = HeapWorkspace::allocate().unwrap();
             let mut reply = [0u8; MAP_MEMORY_DMA_PAYLOAD_BYTES];
             idx::put_u64(&mut reply, 0x28, MAPPED);
-            let mut head = 0;
-            let mut gsp = MockGspHost::new();
-            push_gsp_reply(
-                &mut gsp,
-                &mut ws.as_mut().msgq,
-                &mut head,
-                func::MAP_MEMORY_DMA,
-                0,
-                status.0,
-                &reply,
-            );
-            // SAFETY: the kernel unit tests run on one thread; `pci` and `ws` outlive the session's use of them.
-            let forwarded = unsafe {
-                fixture_mmio_enable();
-                fixture_mmio_set(u64::from(msgq_head_reg(0).unwrap()), head);
-                with_test_session(GPU, || {
-                    let session = &mut (*ptr::addr_of_mut!(GSP_SESSIONS)).sessions[0];
-                    session.engine.reset(RingIndices::new(GSP_RING_PAGES), 16);
-                    session.pci = pci;
-                    session.workspace = ws.as_mut();
-                    let forwarded = forward_escape(GPU, 0x57, &mut top, &mut []);
-                    let session = &mut (*ptr::addr_of_mut!(GSP_SESSIONS)).sessions[0];
-                    session.pci = ptr::null_mut();
-                    session.workspace = ptr::null_mut();
-                    forwarded
-                })
-            };
-            // SAFETY: as above.
-            unsafe { fixture_mmio_disable() };
+            let reply = (func::MAP_MEMORY_DMA, status.0, &reply[..]);
+            let (forwarded, mut ws) = forward_with_reply(reply, 0x57, &mut top, &mut []);
             assert_eq!(forwarded, Some(status));
 
             let frame = &ws.as_mut().cmdq[..MSG_PAGE_BYTES];
@@ -5533,8 +5551,37 @@ mod tests {
             assert_eq!(MapMemoryDmaPayload::decode(sent).unwrap().dma_offset, ASKED);
             assert_eq!(top, expected);
         }
-        // SAFETY: created above, and no session refers to it any more.
-        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
+
+    /// GSP-RM's status for an RC error list read is the answer: the escape counts as handled, so no native answer
+    /// follows, and a refusal leaves the caller's buffer as it is.
+    #[test]
+    fn forwarded_rc_error_list_refusal_is_final() {
+        let refused = NvStatus::NOT_SUPPORTED;
+        for (cmd, len) in [(0x2080_2205u32, 4usize), (0x2080_2213, 0x2008)] {
+            // the status of the RPC and of the control, the parameter bytes in the reply, the answer
+            for (rpc, control, got, expected) in [
+                (NvStatus::OK, NvStatus::OK, len, NvStatus::OK),
+                (NvStatus::OK, refused, len, refused),
+                (refused, NvStatus::OK, len, refused),
+                // the rest of the reply never comes: also a refusal is lost
+                (NvStatus::OK, refused, 0, nv_rs_core::rmapi::status::TIMEOUT),
+            ] {
+                let mut top = [0u8; 0x20];
+                idx::put_u32(&mut top, 8, cmd);
+                idx::put_u32(&mut top, 24, len as u32);
+                let mut params = std::vec![0xaau8; len];
+                let mut reply = std::vec![0x77u8; RM_CONTROL_HEADER_BYTES + got];
+                idx::put_u32(&mut reply, 12, control.0);
+                idx::put_u32(&mut reply, 16, got as u32);
+                let reply = (func::GSP_RM_CONTROL, rpc.0, &reply[..]);
+                let (forwarded, _) = forward_with_reply(reply, 0x2a, &mut top, &mut params);
+                assert_eq!(forwarded, Some(expected), "{cmd:#x}");
+                assert_eq!(idx::u32(&top, 28), expected.0);
+                let byte = if expected == NvStatus::OK { 0x77 } else { 0xaa };
+                assert!(params.iter().all(|b| *b == byte), "{cmd:#x}");
+            }
+        }
     }
 
     #[test]

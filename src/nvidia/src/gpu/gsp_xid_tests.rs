@@ -337,6 +337,29 @@ fn line_formatting_bounds() {
 }
 
 #[test]
+fn fast_path_rc_ends_the_wait_of_a_texted_log_for_its_rc() {
+    let log = log_payload(31, 0, 8, STOCK_MMU_TEXT);
+    let rc = RcTriggered::parse(&rc_payload(31, 8, 0)).unwrap();
+    let fast = RcTriggered::parse(&rc_payload(XID_FAST_PATH, 0, 0)).unwrap();
+    // 580.178.04: the ack is answered before the queue sees it (ga10x_gsp.rs), which ends the wait the same way
+    for given in [false, true] {
+        let mut q = XidQueue::new();
+        assert_ne!(
+            q.push_os_error_log(&OsErrorLog::parse(&log).unwrap()),
+            LogPush::Full
+        );
+        if given {
+            assert!(!q.push_rc_triggered(&fast));
+        } else {
+            q.fast_path_rc();
+        }
+        // no RC of the log came before the ack: a later RC of that channel is a new error with its own line
+        assert!(q.push_rc_triggered(&rc), "{given}");
+        assert_eq!(lines(&mut q, None).len(), 2, "{given}");
+    }
+}
+
+#[test]
 fn rc_first_pair_leaves_no_latch_for_the_next_rc() {
     let log = log_payload(31, 0, 8, STOCK_MMU_TEXT);
     let rc = RcTriggered::parse(&rc_payload(31, 8, 0)).unwrap();

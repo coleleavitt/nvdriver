@@ -28,6 +28,8 @@ pub const RAMIN_SC_PDB_VALID: u32 = 0x298;
 pub const RAMIN_SC_PAGE_DIR_BASE: u32 = 0x2a0;
 /// RAMFC word that holds the VEID in bits 5:0 beyond the zeroed range.
 pub const RAMFC_VEID_WORD: u32 = 0x218;
+/// The timeslice of the channel: timeout in bits 7:0, scale in 15:12, enable in bit 28.
+pub const RAMFC_TIMESLICE_WORD: u32 = 0xf8;
 
 const PDB_TARGET_SYS_COHERENT: u32 = 2;
 const PDB_VOLATILE: u32 = 1 << 2;

@@ -752,6 +752,32 @@ nv_rs_entries_withdrawn() { # nv_rs_entries_withdrawn FORM RELEASE KVER PCI_BDF
     fi
 }
 
+# Filter the managed GRUB source. Only a compatible 580 hook can keep booting another kernel while modules
+# change. Keep an entry only if its single linux line names that other kernel explicitly.
+nv_rs_filter_entries() { # nv_rs_filter_entries all|modules|stage2 FORM KVER
+    awk -v mode="$1" -v form="$2" -v kver="$3" '
+        /^menuentry \047/ && (mode != "stage2" || / \(Stage 2\)\047/) {
+            entry = $0 ORS
+            images = other = 0
+            next
+        }
+        !entry { print; next }
+        {
+            entry = entry $0 ORS
+            if ($1 ~ /^linux(16|efi)?$/) {
+                images++
+                image = $2
+                other = sub(/^\/(boot\/)?vmlinuz-/, "", image) && image ~ /^[[:alnum:]_.+~-]+$/ && image != kver
+            }
+        }
+        /^}/ {
+            if (mode == "modules" && form == "580" && images == 1 && other)
+                printf "%s", entry
+            entry = ""
+        }
+    '
+}
+
 nv_rs_init_system() { # prints systemd or runit
     if [ -d /run/systemd/system ]; then
         echo systemd

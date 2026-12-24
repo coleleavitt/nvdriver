@@ -1096,17 +1096,16 @@ struct mm_struct *nv_rs_uvm_mm_retain(struct nv_rs_uvm_handle *va)
 
 void nv_rs_uvm_mm_release(struct nv_rs_uvm_handle *va)
 {
-    bool wake;
-
     if (!va)
         return;
     spin_lock(&va->mm_lock);
     if (!WARN_ON(va->mm_retained == 0))
         va->mm_retained--;
-    wake = va->mm_retained == 0 && !va->mm_alive;
-    spin_unlock(&va->mm_lock);
-    if (wake)
+    /* woken under mm_lock: the mm file's release sees no retainer only through nv_rs_uvm_mm_unretained, which takes
+     * the same lock, so it cannot go on (and its fput free va) before this wake_up is done with va */
+    if (va->mm_retained == 0 && !va->mm_alive)
         wake_up(&va->mm_wait);
+    spin_unlock(&va->mm_lock);
 }
 
 static bool nv_rs_uvm_mm_unretained(struct nv_rs_uvm_handle *va)
@@ -1178,6 +1177,7 @@ struct nv_rs_hmm_block {
 
 extern bool nv_rs_uvm_hmm_clear_pte(const struct nv_rs_hmm_pte_slot *slot);
 extern bool nv_rs_uvm_hmm_tlb_invalidate(u32 gpu_id);
+extern bool nv_rs_uvm_hmm_gpu_ending(u32 gpu_id);
 extern void nv_rs_uvm_hmm_prepare(u32 gpu_id, u64 va_space, u64 address);
 
 /* Page i's stale page (nv_rs_uvm_hmm_page_replaced) goes: the GPU's translation to it is retired. Under
@@ -1354,10 +1354,15 @@ static bool nv_rs_uvm_hmm_retire_pass(struct nv_rs_hmm_block *block, u64 first, 
  * unmap waited for, before the callback returns): the recorded PTEs cleared, one TLB invalidate of the GPU, then the
  * pages' dma unmapped. Called by the notifier (hmm_adapter.c) under nv_rs_hmm_lock, without the UVM or RM API lock:
  * the PTE writes and the invalidate need neither (nv_rs_uvm_hmm_clear_pte, nv_rs_uvm_hmm_tlb_invalidate). Does not
- * return while the GPU may still translate to a page of the range. When an attempt is not confirmed it drops
- * nv_rs_hmm_lock while it sleeps and retries, so GPU teardown/quiescence (nv_rs_uvm_hmm_gpu_quiesced) can proceed;
- * block->invalidating keeps the fault worker from mapping pages of the block meanwhile, and the callback is running on
- * its notifier so block stays alive until it returns (mmu_interval_notifier_remove waits for it). */
+ * return while the GPU may still translate to a page of the range that is not held. When an attempt is not confirmed
+ * it drops nv_rs_hmm_lock while it sleeps and retries; block->invalidating keeps the fault worker from mapping pages of
+ * the block meanwhile, and the callback is running on its notifier so block stays alive until it returns
+ * (mmu_interval_notifier_remove waits for it). Once the GPU's end has begun no attempt can be confirmed any more (its
+ * record is no longer published): the callback stops waiting, as stock's uvm_tracker_wait ends on the global fatal
+ * error rather than spinning on (uvm_tracker.c [OGKM 615]), and the pages stay held, referenced and DMA-mapped, so a
+ * GPU access that may still come reaches a page nobody reuses. They go when the GPU's DMA is confirmed stopped
+ * (nv_rs_uvm_hmm_gpu_quiesced), or never. The wait thus never depends on nv_rs_uvm_hmm_gpu_quiesced, whose
+ * nv_rs_uvm_lock a task that reclaims into this callback may hold. */
 void nv_rs_uvm_hmm_invalidate(u64 cookie, u64 start, u64 end)
 {
     struct nv_rs_hmm_block *block = (struct nv_rs_hmm_block *)(uintptr_t)cookie;
@@ -1373,6 +1378,11 @@ void nv_rs_uvm_hmm_invalidate(u64 cookie, u64 start, u64 end)
     last = (end - 1 - (block->start & ~(NV_RS_HMM_BLOCK_SIZE - 1))) >> PAGE_SHIFT;
     block->invalidating++;
     while (!nv_rs_uvm_hmm_retire_pass(block, first, last)) {
+        if (nv_rs_uvm_hmm_gpu_ending(block->gpu_id)) {
+            pr_err_ratelimited("nvidia_rs: UVM: HMM invalidate: GPU %x is ending; pages kept until its DMA stop is confirmed\n",
+                               block->gpu_id);
+            break;
+        }
         nv_rs_hmm_unlock();
         msleep(1);
         nv_rs_hmm_lock();

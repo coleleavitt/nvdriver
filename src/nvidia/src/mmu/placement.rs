@@ -727,7 +727,7 @@ pub const FREE_RANGES: usize = 16;
 /// The free ranges of the internal heap region for contiguous requests that
 /// grow down, as `_nv035538rm` serves them after `_nv043803rm` chose page
 /// size, size and alignment. Not modelled, and therefore not to be assumed:
-/// blacklisted (retired) pages inside the region, noncontiguous requests,
+/// blacklisted (retired) pages inside the region (stock divergence SD-125), noncontiguous requests,
 /// fixed-address requests and requests of other owners than RM.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InternalHeap<const N: usize = FREE_RANGES> {

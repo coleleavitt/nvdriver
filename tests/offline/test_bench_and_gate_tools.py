@@ -150,6 +150,17 @@ class TestLlamaAndPerfBench(unittest.TestCase):
                     self.assertEqual(report["error"], str(error))
                     self.assertEqual("copy" in report, stage is pytorch or stage is llama)
 
+    def test_perf_bench_requests_evidence_and_queued_copies_together(self):
+        mod, _ = self.perf_tool()
+        with (
+            mock.patch.object(mod, "bench_pcie_and_d2d", return_value={}) as copy,
+            mock.patch.object(mod, "bench_pytorch", return_value={}),
+            mock.patch.object(mod, "bench_llama_cpp", return_value={}),
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(mod.main(["--queued-transfers", "--transfer-evidence"]), 0)
+            copy.assert_called_once_with(include_queued=True, include_evidence=True)
+
     def test_perf_bench_rejects_unusable_cuda_event_times(self):
         mod, torch = self.perf_tool()
         with mock.patch.dict(sys.modules, {"torch": torch}):

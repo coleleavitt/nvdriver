@@ -2291,6 +2291,7 @@ static int nv_rs_hmm_vma_check(struct mm_struct *mm, u64 addr, u64 *start, u64 *
 static int nv_rs_rmapi_node_trylock(void) { if (g_rmapi_lock) return 0; g_rmapi_lock = 1; return 1; }
 bool nv_rs_uvm_hmm_clear_pte(const struct nv_rs_hmm_pte_slot *slot) { (void)slot; return false; }
 bool nv_rs_uvm_hmm_tlb_invalidate(u32 gpu_id) { (void)gpu_id; return false; }
+bool nv_rs_uvm_hmm_gpu_ending(u32 gpu_id) { (void)gpu_id; return false; }
 void nv_rs_uvm_hmm_prepare(u32 gpu_id, u64 va_space, u64 address) {
     (void)gpu_id; (void)va_space; (void)address;
 }

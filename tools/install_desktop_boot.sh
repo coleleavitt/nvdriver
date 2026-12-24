@@ -10,7 +10,10 @@
 #   615.71.09, NV_RS_DRIVER_VERSION overrides) selects what Stage 1 loads; for a driver profile build the bridge with
 #   `make modeset-bridge NV_RS_MODESET_RELEASE=<release>` first. Stage 2 is 580-only: on a host whose installed
 #   release is not 580.x, NV_RS_DRIVER_VERSION=580.178.04 installs the 580 stack (its Stage 2 entry needs no stock
-#   module; its Stage 1 entry needs the 580 stock modules)
+#   module; its Stage 1 entry needs the 580 stock modules). A 580 install whose bridge is built for another release
+#   publishes Stage 2 alone, which does not load the bridge, and withdraws Stage 1 until a 580 bridge is installed
+# - Installs a set that loads together (each module checked against the core and the modules it imports from) and
+#   replaces it as a set: every entry that loads a module that changes is withdrawn before the first one is replaced
 # - The modules must be signed with a MOK key (MOK_KEY/MOK_CERT or the usual locations, tools/sign_modules.sh). On a
 #   machine without Secure Boot, module.sig_enforce or lockdown, NV_RS_ALLOW_UNSIGNED=1 accepts unsigned modules,
 #   unless an entry this install publishes (GRUB_CMDLINE_LINUX*) or one the menu already offers enforces signatures
@@ -98,6 +101,8 @@ desktop_modules=("${staged_modules[@]}")
 BRIDGE_KO="${STAGE}/$(basename -- "${BRIDGE_KO}")"
 
 STOCK_DESC="kernel/nvidia-580-open"
+# 0 when a 580 install publishes Stage 2 alone (a bridge of another release)
+PUBLISH_STAGE1=1
 if [ "${NV_RS_FORM}" != 580 ]; then
     # Stage 1 loads these files by path (insmod; modprobe would pull in the stock nvidia.ko through
     # `depends: video,nvidia`). Refuse before changing anything unless they and the bridge are this release.
@@ -135,13 +140,17 @@ else
     # for a driver profile (make modeset-bridge NV_RS_MODESET_RELEASE=<release>) shares the output path and refuses
     # the 580 nvidia_rs at boot. Checked on the staged copy, the bytes installed, before anything is changed, as
     # reload_stage1.sh does; the boot hook still checks it against the stock release at each boot.
+    # Stage 2 does not load the bridge: with one of another release only Stage 2 is published, and Stage 1 (its entry,
+    # and the bridge an earlier install left, which may not go with this core) is withdrawn until a 580 bridge is
+    # installed.
     BRIDGE_RELEASE="$(modinfo -F version "${BRIDGE_KO}" 2>/dev/null || true)"
     case "${BRIDGE_RELEASE}" in
         580.*) ;;
         *)
-            echo "error: the modeset bridge is built for ${BRIDGE_RELEASE:-an unknown release}, not a 580 release;" \
-                "rebuild it with make modeset-bridge (NV_RS_MODESET_RELEASE unset or 580.x). Nothing was changed." >&2
-            exit 1
+            echo "note: the modeset bridge is built for ${BRIDGE_RELEASE:-an unknown release}, not a 580 release:" \
+                "only the Stage 2 entry is published, which does not load it. Rebuild it with make modeset-bridge" \
+                "(NV_RS_MODESET_RELEASE unset or 580.x) and run this again for Stage 1." >&2
+            PUBLISH_STAGE1=0
             ;;
     esac
     # 580 also installs Stage 2, which loads no stock module: without readable stock modules at their canonical
@@ -152,10 +161,35 @@ else
         STOCK_DESC="$(dirname "${STOCK_MODESET_580}")"
     fi
     for module in nvidia-modeset nvidia-drm; do
-        if ! nv_rs_stock_deps_installed "${KVER}" "$(nv_rs_stock_580_pair_ko "${KVER}" "${module}")" > /dev/null; then
+        if [ "${PUBLISH_STAGE1}" = 1 ] &&
+            ! nv_rs_stock_deps_installed "${KVER}" "$(nv_rs_stock_580_pair_ko "${KVER}" "${module}")" > /dev/null; then
             echo "note: the Stage 1 entry will refuse to load (${module}); Stage 2 does not need it" >&2
         fi
     done
+fi
+if [ "${PUBLISH_STAGE1}" = 0 ]; then
+    kept_modules=()
+    for module in "${desktop_modules[@]}"; do
+        if [ "$module" != "${BRIDGE_KO}" ]; then
+            kept_modules+=("$module")
+        fi
+    done
+    desktop_modules=("${kept_modules[@]}")
+fi
+# What an entry loads must load together: every nv_rs_* symbol a module imports exported, with the same CRC, by the
+# modules loaded before it (tools/check_module_pair.py). Checked on the staged copies, the bytes installed, before
+# anything is signed or changed: the bridge and the Stage 2 modules import from the core, nvidia_rs_drm.ko from
+# nvidia_rs_modeset.ko as well.
+if [ "${PUBLISH_STAGE1}" = 1 ]; then
+    nv_rs_check_module_pair "${BRIDGE_KO}" "${STAGE}/nvidia_rs.ko" \
+        "the modeset bridge and nvidia_rs.ko this install installs" || exit 1
+fi
+if [ "${NV_RS_FORM}" = 580 ]; then
+    nv_rs_check_module_pair "${STAGE}/nvidia_rs_modeset.ko" "${STAGE}/nvidia_rs.ko" \
+        "the Stage 2 nvidia_rs_modeset.ko and nvidia_rs.ko this install installs" || exit 1
+    nv_rs_check_module_pair "${STAGE}/nvidia_rs_drm.ko" "${STAGE}/nvidia_rs.ko" \
+        "the Stage 2 nvidia_rs_drm.ko and nvidia_rs.ko this install installs (with nvidia_rs_modeset.ko)" \
+        "${STAGE}/nvidia_rs_modeset.ko" || exit 1
 fi
 
 # What a Stage 1 boot needs besides the release files, checked before any entry is withdrawn (1b) so that the earlier
@@ -201,17 +235,29 @@ fi
 # modprobe.d and the GRUB entry being published before signing, withdrawing entries, or installing.
 nv_rs_check_entry_devfile_compat "${STAGE}/nvidia_rs.ko" "/vmlinuz-${KVER} ro ${KERNEL_CMDLINE}" || exit 1
 nv_rs_sign_modules "${REPO_ROOT}" "${desktop_modules[@]}"
+# Whether a module an entry loads changes (or a 580 install drops the bridge): the entries are then withdrawn before
+# the first module is replaced (1b), so a run stopped between the replacements never leaves an entry that loads a
+# mixed set.
+SET_CHANGES=0
+for module in "${desktop_modules[@]}"; do
+    if ! cmp -s -- "$module" "${DEST_DIR}/$(basename -- "$module")"; then
+        SET_CHANGES=1
+    fi
+done
+if [ "${PUBLISH_STAGE1}" = 0 ] && [ -e "${DEST_DIR}/nvidia_rs_modeset_bridge.ko" ]; then
+    SET_CHANGES=1
+fi
 
-# Withdraws the menu entries whose titles match the awk pattern from /etc/grub.d/42_nvidia_rs and regenerates the
-# menu (written to a non-executable temporary file first, which grub-mkconfig skips).
-withdraw_entries() { # withdraw_entries AWK_TITLE_PATTERN
-    awk "/^menuentry '$1/ { skip = 1 } !skip { print } skip && /^}/ { skip = 0 }" \
-        /etc/grub.d/42_nvidia_rs > "$(nv_rs_staged /etc/grub.d/42_nvidia_rs)"
-    nv_rs_publish /etc/grub.d/42_nvidia_rs 0755
+# Write to a non-executable temporary file first, which grub-mkconfig skips.
+withdraw_entries() { # withdraw_entries all|modules|stage2
+    local menu=/etc/grub.d/42_nvidia_rs staged
+    staged="$(nv_rs_staged "${menu}")"
+    nv_rs_filter_entries "$1" "${NV_RS_FORM}" "${KVER}" < "${menu}" > "${staged}"
+    nv_rs_publish "${menu}" 0755
     nv_rs_grub_update
 }
 # Nothing above changed boot state. From the withdrawal below to the published entries (step 5) the menu offers no
-# nvidia_rs entry, and an interruption there would leave it so (the stock entry 0 still boots): the install runs to its
+# affected entry, and an interruption there would leave it so (the stock entry 0 still boots): the install runs to its
 # end from here.
 nv_rs_finish_uninterrupted /run/nvidia-rs-install.log || exit 1
 # Signing above changes no boot state, so a missing signing key stops the install before this point.
@@ -238,15 +284,27 @@ if nv_rs_entries_withdrawn "${NV_RS_FORM}" "${NV_RS_RELEASE}" "${KVER}" "${PCI_B
     fi
     if [ -f /etc/grub.d/42_nvidia_rs ]; then
         echo "=== 1b. Withdrawing the nvidia_rs entries from the GRUB menu (${HOOK_DESC}) ==="
-        withdraw_entries ".*"
+        withdraw_entries all
     elif published_has "nv_rs_desktop="; then
         echo "=== 1b. Regenerating the GRUB menu without the nvidia_rs entries (${HOOK_DESC}) ==="
+        nv_rs_grub_update
+    fi
+elif [ "${SET_CHANGES}" = 1 ] ||
+    { [ "${PUBLISH_STAGE1}" = 0 ] && { published_has "nv_rs_desktop=stage1" ||
+        { [ -f /etc/grub.d/42_nvidia_rs ] && grep -q "^menuentry '.* (Stage 1)'" /etc/grub.d/42_nvidia_rs; }; }; }; then
+    # The same hook, but other modules: an entry offered while they are replaced one by one would load a mixed set
+    # (a new core with the earlier bridge, or a Stage 2 pair of two generations, which the KMS handshake refuses).
+    if [ -f /etc/grub.d/42_nvidia_rs ]; then
+        echo "=== 1b. Withdrawing the nvidia_rs entries from the GRUB menu (their modules change) ==="
+        withdraw_entries modules
+    elif published_has "nv_rs_desktop="; then
+        echo "=== 1b. Regenerating the GRUB menu without the nvidia_rs entries (their modules change) ==="
         nv_rs_grub_update
     fi
 elif [ "${NV_RS_FORM}" != 580 ]; then
     if [ -f /etc/grub.d/42_nvidia_rs ] && grep -q "^menuentry '.* (Stage 2)'" /etc/grub.d/42_nvidia_rs; then
         echo "=== 1b. Withdrawing the 580 Stage 2 entry from the GRUB menu ==="
-        withdraw_entries ".* \\(Stage 2\\)'"
+        withdraw_entries stage2
     elif published_has "nv_rs_desktop=stage2"; then
         # The source no longer offers Stage 2 (withdrawn or removed by an interrupted run) but the menu still does.
         echo "=== 1b. Regenerating the GRUB menu without the stale Stage 2 entry ==="
@@ -256,7 +314,15 @@ fi
 
 echo "=== 2. Installing signed modules to ${DEST_DIR} (stock ${STOCK_DESC} untouched) ==="
 install -d -m 0755 "${DEST_DIR}"
-install -m 0644 "${desktop_modules[@]}" "${DEST_DIR}/"
+# Each module is written beside its installed copy first (nv_rs_staged: .NAME.new, which neither depmod nor modprobe
+# takes for a module), then each is renamed over it: a failed write leaves the installed set as it was, and what an
+# interruption between the renames leaves (signals are ignored from 1b on; a crash or a power loss) no entry offers.
+for module in "${desktop_modules[@]}"; do
+    install -m 0644 "$module" "$(nv_rs_staged "${DEST_DIR}/$(basename -- "$module")")"
+done
+for module in "${desktop_modules[@]}"; do
+    nv_rs_publish "${DEST_DIR}/$(basename -- "$module")" 0644
+done
 depmod -a "${KVER}"
 
 echo "=== 3. Installing udev policy helper and rules (/etc/udev/rules.d/72-nvidia-rs.rules) ==="
@@ -624,9 +690,13 @@ EOF
 exec tail -n +3 $0
 # Managed by tools/install_desktop_boot.sh — do not edit manually.
 EOF
-    grub_entry 1
+    if [ "${PUBLISH_STAGE1}" = 1 ]; then
+        grub_entry 1
+    fi
     if [ "${NV_RS_FORM}" = 580 ]; then
-        echo ""
+        if [ "${PUBLISH_STAGE1}" = 1 ]; then
+            echo ""
+        fi
         grub_entry 2
     fi
 } > "$(nv_rs_staged /etc/grub.d/42_nvidia_rs)"
@@ -644,6 +714,11 @@ if [ "${NV_RS_FORM}" != 580 ]; then
     done
     depmod -a "${KVER}"
 fi
+if [ "${PUBLISH_STAGE1}" = 0 ]; then
+    # Nor the bridge of an earlier install beside a core it may not go with: the Stage 1 entry that loaded it is gone.
+    rm -f -- "${DEST_DIR}/nvidia_rs_modeset_bridge.ko"
+    depmod -a "${KVER}"
+fi
 
 echo "=== 6. Verifying GRUB menu entries (entry 0 must remain stock ${GRUB_DIST}) ==="
 grep -E "^menuentry " "${NV_RS_GRUB_CFG}" | nl -v 0
@@ -652,18 +727,25 @@ echo "Installed cleanly for driver ${NV_RS_RELEASE}. Permanent default remains e
 if [ "${GRUB_STYLE}" = generic ]; then
     # GRUB clears a grub-reboot entry from inside GRUB (save_env); whether that works depends on the file system
     # of /boot/grub. Picking the entry by hand never writes grubenv and falls back to entry 0 on the next boot.
-    echo "To boot into nvidia_rs Stage 1 once, pick it in the GRUB menu at the next boot:"
-    echo "  '${GRUB_DIST} — nvidia_rs Desktop (Stage 1)'"
+    if [ "${PUBLISH_STAGE1}" = 1 ]; then
+        echo "To boot into nvidia_rs Stage 1 once, pick it in the GRUB menu at the next boot:"
+        echo "  '${GRUB_DIST} — nvidia_rs Desktop (Stage 1)'"
+    fi
     if [ "${NV_RS_FORM}" = 580 ]; then
         echo "  Stage 2 (zero stock modules): '${GRUB_DIST} — nvidia_rs Desktop (Stage 2)'"
     fi
 else
-    echo "To boot once into nvidia_rs Stage 1:"
-    echo "  sudo grub-reboot 'Ubuntu — nvidia_rs Desktop (Stage 1)'"
+    if [ "${PUBLISH_STAGE1}" = 1 ]; then
+        echo "To boot once into nvidia_rs Stage 1:"
+        echo "  sudo grub-reboot 'Ubuntu — nvidia_rs Desktop (Stage 1)'"
+    fi
     if [ "${NV_RS_FORM}" = 580 ]; then
         echo "To boot once into nvidia_rs Stage 2 (zero stock modules):"
         echo "  sudo grub-reboot 'Ubuntu — nvidia_rs Desktop (Stage 2)'"
     fi
+fi
+if [ "${PUBLISH_STAGE1}" = 0 ]; then
+    echo "No Stage 1 entry: the modeset bridge is built for ${BRIDGE_RELEASE:-an unknown release}, not 580 (make modeset-bridge, then run this again)."
 fi
 if [ "${NV_RS_FORM}" != 580 ]; then
     echo "No Stage 2 entry: Stage 2 (own nvidia_rs_modeset.ko) is 580-only (NV_RS_DRIVER_VERSION=580.178.04 installs the 580 stack instead)."

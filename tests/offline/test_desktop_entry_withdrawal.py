@@ -37,6 +37,29 @@ def hook_615(kver, release=RELEASE):
 
 
 class EntryWithdrawalTests(unittest.TestCase):
+    def test_module_replacement_keeps_only_entries_for_another_580_kernel(self):
+        def entry(stage, image):
+            return (f"menuentry 'Linux — nvidia_rs Desktop (Stage {stage})' {{\n"
+                    f"\tlinux\t{image} ro nv_rs_desktop=stage{stage}\n\tinitrd /initrd.img\n}}\n")
+
+        header = "#!/bin/sh\nexec tail -n +3 $0\n"
+        older = entry(1, "/boot/vmlinuz-6.8.0-45") + entry(2, "/vmlinuz-6.8.0-45")
+        current = entry(1, "/vmlinuz-6.8.0-45+") + entry(2, "/boot/vmlinuz-6.8.0-45+")
+        unknown = entry(1, "/vmlinuz")
+        for mode, form, kept in (
+            ("modules", "580", older),
+            ("modules", "615", ""),
+            ("all", "580", ""),
+            ("stage2", "615", entry(1, "/boot/vmlinuz-6.8.0-45") + entry(1, "/vmlinuz-6.8.0-45+") + unknown),
+        ):
+            with self.subTest(mode=mode, form=form):
+                result = subprocess.run(
+                    ["bash", "-c", '. "$1"; nv_rs_filter_entries "$2" "$3" "$4"', "filter",
+                     str(ROOT / "tools/desktop_release.sh"), mode, form, "6.8.0-45+"],
+                    input=header + older + current + unknown, capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, header + kept)
+
     def test_580_install_for_another_kernel_keeps_the_entries(self):
         # The older kernel's entries keep loading that kernel's modules with the hook this install writes.
         self.assertFalse(withdrawn(hook_580("6.8.0-45-generic"), "580", "", "6.11.0-9-generic"))

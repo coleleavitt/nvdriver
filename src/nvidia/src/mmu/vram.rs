@@ -3,6 +3,7 @@
 //! Owning an arena does not initialize DRAM, scrub VPR, stop engines, or remove
 //! OS framebuffer users. A kernel supplier must prove those before admission.
 use super::pramin::Registers;
+use crate::gpu::vbios_devinit::INFOROM_PBL_MAX_ENTRIES;
 use core::{
     num::NonZeroU64,
     sync::atomic::{AtomicU64, Ordering},
@@ -513,6 +514,49 @@ pub const fn gv100_vram_window_with_reserve(vram_usable: u64, reserve_mb: u32) -
     let cursor = top.saturating_sub(reserve_top);
     let floor = cursor.saturating_sub(engine_span);
     (cursor, floor, floor.saturating_sub(1))
+}
+
+/// The retired 4 KiB pages of one GPU, which the runtime window goes around (stock divergence SD-125).
+pub struct RetiredPages {
+    count: usize,
+    pages: [u64; INFOROM_PBL_MAX_ENTRIES],
+}
+
+impl RetiredPages {
+    pub const EMPTY: Self = Self {
+        count: 0,
+        pages: [0; INFOROM_PBL_MAX_ENTRIES],
+    };
+
+    /// Takes the pages of `gpu` from the `(gpu, address)` list of the client heap
+    /// (`rmapi::memory::Table::retired_pages`), which holds at most as many per GPU as fit here.
+    pub fn load(&mut self, gpu: u32, list: &[(u32, u64)]) {
+        self.count = 0;
+        for &(_, page) in list.iter().filter(|entry| entry.0 == gpu) {
+            if let Some(slot) = self.pages.get_mut(self.count) {
+                *slot = page;
+                self.count += 1;
+            }
+        }
+    }
+
+    /// The highest `align`ed block of `bytes` below `cursor` without a retired page, or `None` if
+    /// it would start below `floor`. `align` is a power of two.
+    pub fn block_below(&self, cursor: u64, bytes: u64, align: u64, floor: u64) -> Option<u64> {
+        let mut top = cursor;
+        loop {
+            let base = top.checked_sub(bytes)? & !(align - 1);
+            if base < floor {
+                return None;
+            }
+            let hit = |&&page: &&u64| page < base + bytes && base < page + 0x1000;
+            match self.pages[..self.count].iter().find(hit) {
+                // The page starts below `top`, so every round goes further down.
+                Some(&page) => top = page,
+                None => return Some(base),
+            }
+        }
+    }
 }
 
 /// Top-of-VRAM reservation stock 580.196.11 takes on a 6 GiB GP106 P106-090: stock CUDA
@@ -1064,6 +1108,33 @@ impl<'a, const N: usize> Heap<'a, N> {
 mod tests {
     extern crate std;
     use super::*;
+    #[test]
+    fn blocks_go_around_the_retired_pages_and_are_unchanged_without_any() {
+        let mut retired = RetiredPages::EMPTY;
+        // In pages. GPU 7 has 0x9e, 0x98 and 0x97; that of GPU 8 does not count.
+        let at = |page: u64| page << 12;
+        let pages = [(7, 0x9e), (8, 0x9c), (7, 0x98), (7, 0x97)].map(|(gpu, page)| (gpu, at(page)));
+        for (cursor, bytes, align, floor, without, with) in [
+            (0xa0, 1, 1, 0, Some(0x9f), Some(0x9f)),
+            (0x9f, 1, 1, 0, Some(0x9e), Some(0x9d)),
+            (0xa0, 2, 1, 0, Some(0x9e), Some(0x9c)),
+            (0xa0, 6, 1, 0, Some(0x9a), Some(0x91)),
+            (0x9e, 5, 1, 0, Some(0x99), Some(0x99)),
+            (0xa0, 1, 8, 0, Some(0x98), Some(0x90)),
+            (0x99, 1, 1, 0x96, Some(0x98), Some(0x96)),
+            (0x99, 1, 1, 0x97, Some(0x98), None),
+            (0x99, 3, 1, 0x97, None, None),
+            (1, 2, 1, 0, None, None),
+        ] {
+            let (top, floor) = (at(cursor) + 8, at(floor));
+            for (list, expected) in [(&pages[..], with), (&[], without)] {
+                retired.load(7, list);
+                let block = retired.block_below(top, at(bytes), at(align), floor);
+                assert_eq!(block, expected.map(at), "{cursor:#x} {bytes} {align}");
+            }
+        }
+    }
+
     #[test]
     fn uvm_pma_window_is_disjoint_from_rm_heap_and_internal_pool() {
         const M: u64 = 1 << 20;

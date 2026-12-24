@@ -72,6 +72,14 @@ class Transfers(unittest.TestCase):
                     self.bench(fault=fault, queued=True)
                 self.check_released()
 
+    def test_evidence_keeps_queued_transfers(self):
+        report = bench_pcie_and_d2d(include_queued=True, include_evidence=True, d2d_bytes=4096, pcie_bytes=2048)
+        self.assertIn("pcie_h2d_queued_gbps", report)
+        self.assertIn("pcie_d2h_queued_gbps", report)
+        self.assertEqual([p["name"] for p in report["transfer_evidence"]["phases"]], ["d2d", "h2d", "d2h"])
+        self.assertEqual([self.cuda.fake_count(i) for i in (4, 5)], [12, 12])
+        self.check_released()
+
     def test_rejects_wrong_transfer_result_even_if_cuda_returns_success(self):
         with self.assertRaisesRegex(RuntimeError, "incorrect device data"):
             self.bench(fault=3)

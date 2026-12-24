@@ -2968,6 +2968,8 @@ impl Ga10xGsp {
                 // `ROBUST_CHANNEL_FAST_PATH_ERROR` record with `ECC_NOTIFIER_WRITE_ACK` and stops there
                 if abi.event("ECC_POSSIBLE_ERR_FAST_PATH").is_none() && rc.except_type == gsp_xid::XID_FAST_PATH {
                     self.owe_ecc_ack();
+                    // the RC records before it were processed: a texted error log still waiting for its RC gets none
+                    self.xid.fast_path_rc();
                     // the watched CE scrubber channel still learns of its fault (the scrubber's handoff, not stock's);
                     // a VF's ChIDs are its own (`gfid` != 0), never the scrubber's
                     if rc.gfid == 0 && rc.chid != 0 && rc.chid == self.scrub_watch_chid {

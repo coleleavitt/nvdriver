@@ -1336,6 +1336,7 @@ def check_rm_controls_unicorn_oracle() -> dict:
         ("0x20800ade", "_nv057602rm", b"\xaa" * 16, None, 0x56, b"\xaa" * 16),
         ("0x20800ae7", "_nv057989rm", b"\xaa" * 1, None, 0x56, b"\xaa" * 1),
         ("0x20801353", "_nv057767rm", b"\xaa" * 8, None, 0x56, b"\xaa" * 8),
+        # 0x40: this harness gives RM no call context; with one, an empty error list is OK and outputRecordSize 0.
         ("0x20802213", "_nv058614rm", b"\xaa" * 32, None, 0x40, b"\xaa" * 32),
         ("0x2080270e", "_nv057748rm", b"\xaa" * 8, None, 0x0, b"\xaa" * 8),
         ("0x20802802", "_nv058213rm", b"\xaa" * 4, None, 0x3f, b"\xaa" * 4),

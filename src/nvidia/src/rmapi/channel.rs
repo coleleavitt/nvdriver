@@ -106,6 +106,7 @@ pub const CMD_SCHEDULE: u32 = 0xa06c_0101;
 pub const CMD_SET_TIMESLICE: u32 = 0xa06c_0103;
 pub const CMD_PREEMPT: u32 = 0xa06c_0105;
 pub const CMD_CHANNEL_LIST: u32 = 0x80_170d;
+pub const CMD_SET_CHANNEL_PROPERTIES: u32 = 0x80_170f;
 pub const CMD_CLASS_ENGINE_ID: u32 = 0x906f_0101;
 pub const CMD_CHANNEL_SCHEDULE: u32 = 0xa06f_0103;
 pub const CMD_CHANNEL_BIND: u32 = 0xa06f_0104;
@@ -351,6 +352,12 @@ pub trait Engine {
         Err(status::NOT_SUPPORTED)
     }
 
+    /// A clock of the CPU by its `NV2080_TIMER_GPU_CPU_TIME_CPU_CLK_ID_*`: 1 = OS time (us since the
+    /// epoch), 2 = TSC, 3 = monotonic raw time (ns). `None` when there is no such clock.
+    fn cpu_clock(&mut self, _clock: u8) -> Option<u64> {
+        None
+    }
+
     /// The dummy page of the zombie-subcontext workaround (`kfifoGetDummyPageMemDesc`,
     /// KernelFifo+0x470; one zeroed 4 KiB page of video memory made by KernelFifo
     /// PostLoad `_nv040427rm`): its physical address. Subcontext 0 of a channel in a
@@ -411,6 +418,18 @@ pub trait Engine {
     /// 32-bit little-endian stores `(byte offset, value)` into the mapped instance
     /// block, in this order. Level 4.
     fn instance_write(&mut self, gpu: u32, instance: Instance, words: &[(u32, u32)]) -> NvStatus;
+
+    /// [`Self::instance_write`] of one word that answers OK only after the word was read back. An
+    /// engine that can't do that refuses.
+    fn instance_write_checked(
+        &mut self,
+        _gpu: u32,
+        _instance: Instance,
+        _offset: u32,
+        _value: u32,
+    ) -> NvStatus {
+        status::INVALID_STATE
+    }
 
     /// One 64-bit store into the mapped instance block (the address limit at 0x208).
     fn instance_write64(
@@ -1140,6 +1159,12 @@ pub trait Engine {
     /// is active for `gpu` (stock answers `0x56` without a bus-interface object).
     fn pex_counters(&mut self, _gpu: u32, _params: &mut [u8]) -> NvStatus {
         status::NOT_SUPPORTED
+    }
+
+    /// A BAR0 register of `gpu` for a control that answers from it. Defaults to `NOT_SUPPORTED`, the answer when no
+    /// engine is active for `gpu`.
+    fn read_bar0(&mut self, _gpu: u32, _register: u32) -> Result<u32, NvStatus> {
+        Err(status::NOT_SUPPORTED)
     }
 
     /// Returns `true` if `gpu` may still have an active hardware/GSP address space whose PTEs are
@@ -3166,9 +3191,9 @@ impl<A: RmAlloc> Table<A> {
                 [sync, asynchronous]
             };
             let thread = usize::from(flags >> CHANNEL_FLAG_THREAD_SHIFT & 3 != SHARE_SYNC);
-            // `clientGetResourceRefByType(hLegacykCtxShare{Sync,Async})` (kernel_channel.c:704-711): the group stays in
-            // legacy mode after the client freed one of its shares on its own, so the retry finds the handle gone and
-            // the channel fails with the lookup's status. Stock keeps the stale handle and would take a share that
+            // `clientGetResourceRefByType(hLegacykCtxShare{Sync,Async})` (kernel_channel.c:705-716, OGKM 615.71.09): the
+            // group stays in legacy mode after the client freed one of its shares on its own, so the retry finds the
+            // handle gone and the channel fails with the lookup's status. Stock keeps the stale handle and would take a share that
             // reused it; here a freed share's handle is cleared (`internal_free_internal`), which only refuses more.
             let share = legacy_shares[thread];
             if share == 0 || self.share(request.client, share).is_none() {
@@ -5549,6 +5574,96 @@ impl<A: RmAlloc> Table<A> {
                 }
             }
         }
+    }
+
+    /// 0x80170f `NV0080_CTRL_CMD_FIFO_SET_CHANNEL_PROPERTIES` (16 bytes: hChannel, property, value)
+    /// for the timeslice in the RAMFC of a channel: property 0 sets it in microseconds, at least
+    /// `minimum_us`, and property 2 disables it (`_nv019355rm`, which answers 1 and 3 with
+    /// NOT_SUPPORTED too). The properties 4, 5, 7 and 8 of stock are not implemented.
+    ///
+    /// Stock takes a scheduled channel off the hardware, writes the word and starts the channel
+    /// again (`_nv027720rm`). This does the same with the channel disabled and its group
+    /// preempted; the channel stays bound and on the runlist. Nothing is written after a stop that
+    /// failed. Every channel of the group that ran runs again in any case, also this one: stock
+    /// leaves it off after an error, but there the next schedule of the group enables it, and here
+    /// that does nothing for a group that runs. A runlist without a confirmed preempt answers
+    /// NOT_SUPPORTED (stock divergence SD-121).
+    pub fn set_channel_properties(
+        &mut self,
+        engine: &mut dyn Engine,
+        client: u32,
+        minimum_us: u64,
+        params: &[u8],
+    ) -> NvStatus {
+        if params.len() < 16 {
+            return status::INVALID_PARAM_STRUCT;
+        }
+        let handle = word(params, 0);
+        let Some(channel) = self.channel_ref(client, handle) else {
+            return status::INVALID_CHANNEL;
+        };
+        let (gpu, instance) = (channel.gpu, channel.instance);
+        if channel.physical == 0
+            || channel.stop_began
+            || channel.recovery_unconfirmed
+            || !engine.present(gpu)
+        {
+            return status::INVALID_STATE;
+        }
+        let timeslice = match (word(params, 4), quad(params, 8)) {
+            (0, microseconds) if microseconds >= minimum_us => {
+                let (timeout, scale) = Self::encode_timeslice(microseconds);
+                1 << 28 | u32::from(scale) << 12 | u32::from(timeout)
+            }
+            (2, _) => 0,
+            _ => return status::NOT_SUPPORTED,
+        };
+        let write = move |engine: &mut dyn Engine| {
+            let mut result = engine.instance_begin(gpu, instance, Phase::Ramfc);
+            if result == status::OK {
+                let offset = image::RAMFC_TIMESLICE_WORD;
+                result = engine.instance_write_checked(gpu, instance, offset, timeslice);
+                engine.instance_end(gpu, instance, Phase::Ramfc);
+            }
+            result
+        };
+        if !channel.bound
+            && !channel.enabled
+            && !channel.on_runlist
+            && channel.runlist_removal_state == 0
+        {
+            return write(engine);
+        }
+        let (id, group, group_id) = (channel.id, channel.group, channel.group_id);
+        if !engine.confirms_preempt(gpu, channel.runlist) {
+            return status::NOT_SUPPORTED;
+        }
+        // On its own first: the group is preempted also when a disable failed, and then the host
+        // could load this channel again during the write. So a failed disable of another channel does
+        // not stop the write, only its status is returned.
+        let disabled = engine.disable(gpu, id);
+        if disabled != status::OK {
+            // No stop began. The disable may have reached the GPU all the same.
+            if let Some(channel) = self
+                .channel_mut(client, handle)
+                .filter(|channel| channel.enabled)
+            {
+                channel.enable_owed = engine.enable(gpu, id) != status::OK;
+                if channel.enable_owed {
+                    engine.enable_owed(gpu);
+                }
+            }
+            return disabled;
+        }
+        let (written, enabled) = self.with_group_disabled(engine, client, group, |engine| {
+            let stopped = engine.preempt_group(gpu, group_id, true, None);
+            if stopped == status::OK {
+                write(engine)
+            } else {
+                stopped
+            }
+        });
+        group_status(written, enabled)
     }
 
     /// 0x80170d `NV0080_CTRL_CMD_FIFO_GET_CHANNELLIST` (24 bytes: numChannels and two

@@ -31,7 +31,14 @@ use crate::fifo::{self, RamfcParameters, RamfcServices, RunlistChannel};
 use crate::mmu::{ramin::Aperture, vram};
 use nv_rs_abi::{CardInfo, NvStatus, PciInfo};
 extern crate std;
-use std::{boxed::Box, collections::BTreeMap, format, string::String, vec, vec::Vec};
+use std::{
+    boxed::Box,
+    collections::{BTreeMap, VecDeque},
+    format,
+    string::String,
+    vec,
+    vec::Vec,
+};
 
 #[path = "channel_model_tests.rs"]
 mod channel_model_tests;
@@ -57,6 +64,10 @@ pub(super) struct RecordingEngine {
     pub time: u64,
     /// When set, [`Engine::read_ptimer_checked`] fails with it instead of returning `time`.
     pub ptimer_error: Option<NvStatus>,
+    /// The PTIMER read of this GPU fails with `GPU_IS_LOST`.
+    pub lost_gpu: Option<u32>,
+    /// The next clock reads, in order: 0 and the PTIMER, or a CPU clock and its time.
+    pub clocks: VecDeque<(u8, u64)>,
     pub log: Vec<String>,
     /// Words of each instance block, by (address, offset).
     pub words: BTreeMap<(u64, u32), u32>,
@@ -65,6 +76,8 @@ pub(super) struct RecordingEngine {
     pub fail: Option<(&'static str, NvStatus)>,
     /// The unbind of this channel fails.
     fail_unbind: Option<u32>,
+    /// The disable of this channel fails.
+    fail_disable: Option<u32>,
     /// A preempt on this runlist confirms nothing.
     unconfirmed_runlist: Option<u32>,
     pub gr_reset: bool,
@@ -81,6 +94,8 @@ pub(super) struct RecordingEngine {
     instances: u64,
     /// Method buffers the core handed back for reuse.
     pub reused: Vec<u64>,
+    /// The BAR0 registers a control can read; every other one is refused.
+    pub bar0: BTreeMap<u32, u32>,
 }
 
 impl Default for RecordingEngine {
@@ -99,11 +114,14 @@ impl Default for RecordingEngine {
             },
             time: 0x1122_3344_5566_7788,
             ptimer_error: None,
+            lost_gpu: None,
+            clocks: VecDeque::new(),
             log: Vec::new(),
             words: BTreeMap::new(),
             buffers: Vec::new(),
             fail: None,
             fail_unbind: None,
+            fail_disable: None,
             unconfirmed_runlist: None,
             gr_reset: false,
             scrub_rebuild_runlist: None,
@@ -117,6 +135,7 @@ impl Default for RecordingEngine {
             reused: Vec::new(),
             pinned_userd_block_owner: None,
             instances: 0,
+            bar0: BTreeMap::new(),
         }
     }
 }
@@ -140,6 +159,12 @@ impl Engine for RecordingEngine {
     fn present(&self, _: u32) -> bool {
         self.present
     }
+    fn read_bar0(&mut self, _: u32, register: u32) -> Result<u32, NvStatus> {
+        self.bar0
+            .get(&register)
+            .copied()
+            .ok_or(status::NOT_SUPPORTED)
+    }
     fn kernel_ids(&mut self, _: u32) -> KernelIds {
         self.kernel
     }
@@ -154,11 +179,20 @@ impl Engine for RecordingEngine {
     fn timestamp(&mut self, _: u32) -> [u32; 2] {
         [(self.time >> 32) as u32, self.time as u32]
     }
-    fn read_ptimer_checked(&mut self, _: u32) -> Result<u64, NvStatus> {
+    fn read_ptimer_checked(&mut self, gpu: u32) -> Result<u64, NvStatus> {
         match self.ptimer_error {
+            _ if self.lost_gpu == Some(gpu) => Err(crate::gpu::stage::GPU_IS_LOST),
             Some(st) => Err(st),
-            None => Ok(self.time),
+            None => Ok(self.clocks.pop_front().map_or(self.time, |(clock, time)| {
+                assert_eq!(clock, 0, "a CPU clock is next");
+                time
+            })),
         }
+    }
+    fn cpu_clock(&mut self, clock: u8) -> Option<u64> {
+        let (next, time) = self.clocks.pop_front()?;
+        assert_eq!(clock, next);
+        Some(time)
     }
     fn map_default_sysmem(
         &mut self,
@@ -268,6 +302,20 @@ impl Engine for RecordingEngine {
         }
         self.result("write")
     }
+    fn instance_write_checked(
+        &mut self,
+        gpu: u32,
+        instance: Instance,
+        offset: u32,
+        value: u32,
+    ) -> NvStatus {
+        let before = self.word(instance.address, offset);
+        let result = self.instance_write(gpu, instance, &[(offset, value)]);
+        if let (true, Some(before)) = (result != status::OK, before) {
+            self.words.insert((instance.address, offset), before);
+        }
+        result
+    }
     fn instance_modify(
         &mut self,
         _: u32,
@@ -322,6 +370,9 @@ impl Engine for RecordingEngine {
     }
     fn disable(&mut self, _: u32, channel: u32) -> NvStatus {
         self.log.push(format!("disable ch={channel:x}"));
+        if self.fail_disable == Some(channel) {
+            return status::INVALID_STATE;
+        }
         self.result("disable")
     }
     fn channel_idle(&mut self, _: u32, channel: u32) {
@@ -8643,6 +8694,302 @@ fn bind_context(world: &mut World, handle: u32) {
 fn record(world: &World, handle: u32) -> super::channel::Channel {
     let channels = &world.node.classes.channels;
     channels.channel(world.client, handle).unwrap()
+}
+
+const SET_CHANNEL_PROPERTIES: u32 = 0x0080_170f;
+
+/// NV0080_CTRL_CMD_FIFO_SET_CHANNEL_PROPERTIES on a channel that is not scheduled. The words are
+/// those of stock 580.178.04: `_nv019355rm` executed offline for GM107, GP102 and GV100.
+#[test]
+fn channel_properties_set_the_timeslice_of_an_idle_channel() {
+    const RAMFC_TIMESLICE: u32 = 0xf8;
+    let request = |channel: u32, property: u32, value: u64| {
+        let mut params = [0u8; 16];
+        put(&mut params, 0, channel);
+        put(&mut params, 4, property);
+        params[8..].copy_from_slice(&value.to_le_bytes());
+        params
+    };
+    let set = |world: &mut World, channel, property, value| {
+        let params = request(channel, property, value);
+        world.control(DEVICE, SET_CHANNEL_PROPERTIES, &params).0
+    };
+    for (boot, pci, minimum) in [
+        (0x1170_00a2, 0x1380, 0),
+        (0x1320_00a1, 0x1b38, 60),
+        (0x1400_00a1, 0x1db5, 0),
+    ] {
+        let mut world = World::new();
+        world.compute_group(TSG, SHARE);
+        let params = ChannelParams::workload(0, NOTIFIER, SHARE);
+        assert_eq!(world.channel(TSG, CH0, &params).0, 0);
+        let other = world.root(0x1000);
+        world.populate(other);
+        // The channel is the same on each chip; only the minimum depends on it.
+        *world.node.gpus.facts_mut(GPU).unwrap() =
+            GpuFacts::new(boot, pci << 16 | 0x10de, 0x10de, boot as u8);
+        let instance = record(&world, CH0).instance.address;
+        assert_eq!(
+            world.engine.word(instance, RAMFC_TIMESLICE),
+            Some(0x1000_3080)
+        );
+        world.engine.take();
+        for (property, value, stock) in [
+            (0, 2000, 0x1000_30fa),
+            (0, 60, 0x1000_003c),
+            (2, 0, 0),
+            (0, 0x7f_8000, 0x1000_f0ff),
+            (0, 1024, 0x1000_3080),
+        ] {
+            assert_eq!(set(&mut world, CH0, property, value), 0, "{boot:#x}");
+            assert_eq!(
+                world.engine.word(instance, RAMFC_TIMESLICE),
+                Some(stock),
+                "{boot:#x} property {property} value {value}"
+            );
+        }
+        // Only the instance block is touched.
+        assert!(world
+            .engine
+            .take()
+            .iter()
+            .all(|step| step.contains(&format!("{instance:x}"))));
+
+        // Refused requests keep the word.
+        for (property, value) in [(1, 2000), (3, 2000), (6, 2000)] {
+            assert_eq!(set(&mut world, CH0, property, value), 0x56);
+        }
+        assert_eq!(set(&mut world, SHARE, 0, 2000), 0x21);
+        assert_eq!(set(&mut world, CH1, 0, 2000), 0x21);
+        let client = world.client;
+        world.client = other;
+        assert_eq!(set(&mut world, CH0, 0, 2000), 0x21);
+        world.client = client;
+        world.engine.fail = Some(("begin", NvStatus(0x65)));
+        assert_eq!(set(&mut world, CH0, 0, 2000), 0x65);
+        world.engine.fail = None;
+        assert_eq!(
+            world.engine.word(instance, RAMFC_TIMESLICE),
+            Some(0x1000_3080)
+        );
+        let (status, word) = if minimum > 59 {
+            (0x56, 0x1000_3080)
+        } else {
+            (0, 0x1000_003b)
+        };
+        assert_eq!(set(&mut world, CH0, 0, 59), status, "{boot:#x}");
+        assert_eq!(world.engine.word(instance, RAMFC_TIMESLICE), Some(word));
+    }
+}
+
+/// Sets the timeslice of `CH0`: the status, the timeslice word after it and the engine steps.
+fn set_timeslice_word(world: &mut World, value: u32) -> (u32, u32, Vec<String>) {
+    let mut params = [0u8; 16];
+    put(&mut params, 0, CH0);
+    put(&mut params, 8, value);
+    world.engine.take();
+    let instance = record(world, CH0).instance.address;
+    let status = world.control(DEVICE, SET_CHANNEL_PROPERTIES, &params).0;
+    let word = world.engine.word(instance, 0xf8).unwrap();
+    (status, word, world.engine.take())
+}
+
+/// A group of `CH0` and `CH1` that runs.
+fn running_pair() -> World {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    for (n, handle) in [CH0, CH1].into_iter().enumerate() {
+        let params = ChannelParams::workload(n as u64, NOTIFIER, SHARE);
+        assert_eq!(world.channel(TSG, handle, &params).0, 0);
+        bind_context(&mut world, handle);
+    }
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    world
+}
+
+/// Like stock `_nv027720rm`, a scheduled channel is off the GPU while its timeslice is written. The
+/// write comes after the confirmed preempt, and the whole group runs again after it, also when the
+/// write failed.
+#[test]
+fn channel_properties_stop_a_scheduled_channel_for_the_write() {
+    let mut world = running_pair();
+    let (first, second) = (world.id(CH0), world.id(CH1));
+    let (instance, group) = (
+        record(&world, CH0).instance.address,
+        record(&world, CH0).group_id,
+    );
+    let stop = [
+        format!("disable ch={first:x}"),
+        format!("disable ch={first:x}"),
+        format!("disable ch={second:x}"),
+        format!("preempt group={group:x} wait=1 timeout=None"),
+    ];
+    let write = [
+        format!("begin {instance:x} Ramfc"),
+        format!("write {instance:x}+f8 = 100030fa"),
+        format!("end {instance:x} Ramfc"),
+    ];
+    let start = [
+        format!("enable ch={first:x}"),
+        format!("enable ch={second:x}"),
+    ];
+    let steps = [&stop[..], &write, &start].concat();
+    assert_eq!(
+        set_timeslice_word(&mut world, 2000),
+        (0, 0x1000_30fa, steps)
+    );
+    for handle in [CH0, CH1] {
+        let channel = record(&world, handle);
+        assert!(channel.enabled && channel.bound && channel.on_runlist && !channel.enable_owed);
+    }
+
+    world.engine.fail = Some(("begin", NvStatus(0x65)));
+    let steps = [&stop[..], &write[..1], &start].concat();
+    assert_eq!(
+        set_timeslice_word(&mut world, 60),
+        (0x65, 0x1000_30fa, steps)
+    );
+    assert!(record(&world, CH0).enabled && record(&world, CH1).enabled);
+
+    // A write that did not arrive: the error, the old word, and both channels run again.
+    world.engine.fail = Some(("write", status::INVALID_STATE));
+    let steps = [&stop[..], &write, &start].concat();
+    let failed = set_timeslice_word(&mut world, 2000);
+    assert_eq!(failed, (0x40, 0x1000_30fa, steps));
+    assert!(record(&world, CH0).enabled && record(&world, CH1).enabled);
+
+    // The disable of the other channel fails. This channel is off and the preempt is confirmed, so
+    // the word is written. The client gets the error, and both channels run again.
+    world.engine.fail = None;
+    world.engine.fail_disable = Some(second);
+    let (status, word, steps) = set_timeslice_word(&mut world, 60);
+    assert_eq!((status, word), (0x40, 0x1000_003c));
+    assert!(steps.ends_with(&start));
+    assert!(record(&world, CH0).enabled && record(&world, CH1).enabled);
+    world.engine.fail_disable = None;
+
+    // A channel that was off before stays off. The other one still runs again.
+    let channels = &mut world.node.classes.channels;
+    let channel = channels.channels.iter_mut().flatten();
+    for channel in channel.filter(|channel| channel.handle == CH0) {
+        channel.enabled = false;
+    }
+    let (status, word, steps) = set_timeslice_word(&mut world, 1024);
+    assert_eq!((status, word), (0, 0x1000_3080));
+    assert!(steps.contains(&start[1]) && !steps.contains(&start[0]));
+    assert!(!record(&world, CH0).enabled);
+}
+
+/// The submission of the group's schedule failed after its channels were enabled, so the next
+/// schedule enables none of them again. A timeslice request in between, whose preempt fails, must
+/// leave all of them on: else that schedule answers OK for a channel that is off.
+#[test]
+fn channel_properties_leave_a_pending_schedule_complete() {
+    let on = |steps: &[String], id: u32| {
+        let last = steps
+            .iter()
+            .rev()
+            .find(|step| step.ends_with(&format!("able ch={id:x}")));
+        last.is_none_or(|step| step.starts_with("enable"))
+    };
+    for (failing, answer) in [(None, 0), (Some(("preempt", NvStatus(0x65))), 0x65)] {
+        let mut world = World::new();
+        world.compute_group(TSG, SHARE);
+        for (n, handle) in [CH0, CH1].into_iter().enumerate() {
+            let params = ChannelParams::workload(n as u64, NOTIFIER, SHARE);
+            assert_eq!(world.channel(TSG, handle, &params).0, 0);
+            bind_context(&mut world, handle);
+        }
+        let ids = [CH0, CH1].map(|handle| world.id(handle));
+        world.engine.fail = Some(("runlist-submit", NvStatus(0x65)));
+        assert_eq!(
+            world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+            0x65
+        );
+        assert!(ids.iter().all(|&id| on(&world.engine.log, id)));
+
+        world.engine.fail = failing;
+        let (status, word, mut steps) = set_timeslice_word(&mut world, 2000);
+        let expected = if answer == 0 {
+            0x1000_30fa
+        } else {
+            0x1000_3080
+        };
+        assert_eq!((status, word), (answer, expected));
+
+        world.engine.fail = None;
+        assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+        steps.extend(world.engine.take());
+        assert!(steps.iter().any(|step| step.starts_with("runlist-submit")));
+        for (handle, id) in [CH0, CH1].into_iter().zip(ids) {
+            assert!(on(&steps, id), "{answer:#x} {id}: {steps:?}");
+            assert!(record(&world, handle).enabled);
+        }
+    }
+}
+
+/// Nothing is written while the host can still have the channel.
+#[test]
+fn channel_properties_write_nothing_without_a_confirmed_stop() {
+    const DEFAULT: u32 = 0x1000_3080;
+    // The preempt fails: both channels run again, as before the request.
+    let mut world = running_pair();
+    let start = [CH0, CH1].map(|handle| format!("enable ch={:x}", world.id(handle)));
+    world.engine.fail = Some(("preempt", NvStatus(0x65)));
+    let (status, word, steps) = set_timeslice_word(&mut world, 2000);
+    assert_eq!((status, word), (0x65, DEFAULT));
+    assert!(steps.ends_with(&start));
+    let (channel, other) = (record(&world, CH0), record(&world, CH1));
+    assert!(channel.enabled && !channel.enable_owed && other.enabled);
+    world.engine.fail = None;
+    assert_eq!(world.free(CH0), 0);
+    assert!(record(&world, CH1).enabled);
+
+    // The disable fails: no stop, and the channel is enabled again.
+    let mut world = running_pair();
+    let start = [CH0, CH1].map(|handle| format!("enable ch={:x}", world.id(handle)));
+    world.engine.fail = Some(("disable", NvStatus(0x40)));
+    let (status, word, steps) = set_timeslice_word(&mut world, 2000);
+    assert_eq!((status, word), (0x40, DEFAULT));
+    assert_eq!(steps[1..], start[..1]);
+    assert!(record(&world, CH0).enabled);
+
+    // A runlist whose preempt confirms nothing, and no running engine: nothing is touched.
+    world.engine.fail = None;
+    world.engine.unconfirmed_runlist = Some(record(&world, CH0).runlist);
+    let refused = set_timeslice_word(&mut world, 2000);
+    assert_eq!(refused, (0x56, DEFAULT, Vec::new()));
+    world.engine.unconfirmed_runlist = None;
+    world.engine.present = false;
+    let refused = set_timeslice_word(&mut world, 2000);
+    assert_eq!(refused, (0x40, DEFAULT, Vec::new()));
+    world.engine.present = true;
+
+    // An enable that fails after the write is reported and owed.
+    world.engine.fail = Some(("enable", NvStatus(0x40)));
+    let (status, word, _) = set_timeslice_word(&mut world, 2000);
+    assert_eq!((status, word), (0x40, 0x1000_30fa));
+    assert!(record(&world, CH0).enable_owed && record(&world, CH1).enable_owed);
+    // The next stop of the group tries them again, like any other stop.
+    world.engine.fail = None;
+    assert_eq!(set_timeslice_word(&mut world, 60).0, 0);
+    assert!(!record(&world, CH0).enable_owed && !record(&world, CH1).enable_owed);
+
+    // A freed channel whose stop was not confirmed has no handle any more.
+    let mut world = running_pair();
+    let instance = record(&world, CH0).instance.address;
+    world.engine.fail = Some(("runlist-begin", NvStatus(0x65)));
+    assert_eq!(world.free(CH0), 0);
+    let mut channels = world.node.classes.channels.channels.iter().flatten();
+    assert!(channels.any(|channel| channel.retire_pending));
+    let mut params = [0u8; 16];
+    put(&mut params, 0, CH0);
+    put(&mut params, 8, 2000);
+    let status = world.control(DEVICE, SET_CHANNEL_PROPERTIES, &params).0;
+    assert_eq!(
+        (status, world.engine.word(instance, 0xf8)),
+        (0x21, Some(DEFAULT))
+    );
 }
 
 /// EVICT_CTX for the group of `CH0`. Only a kernel client may send this control and the next.

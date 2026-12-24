@@ -397,6 +397,14 @@ impl XidQueue {
         LogPush::Queued
     }
 
+    /// The fast-path record (`ROBUST_CHANNEL_FAST_PATH_ERROR`), which 580.178.04's `_kgspRpcRCTriggered` only
+    /// acknowledges (kernel_gsp.c:602-611): GSP-RM sends it once the RC records before it were processed, so an error
+    /// log whose RC has not come by then gets none, and the next RC of its (Xid, ChID) is a new error with its own
+    /// line. [`Self::push_rc_triggered`] does the same with the record when it is given one.
+    pub fn fast_path_rc(&mut self) {
+        self.texted = false;
+    }
+
     /// Queues a report built from an RC, unless the error log already carried this (Xid, ChID) or the RC is the
     /// fast-path ack. A queued error log of the same (Xid, ChID) with empty text takes the RC's details instead (it
     /// keeps its `preemptiveRemovalPreviousXid`). `false` when nothing was queued.

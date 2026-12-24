@@ -1420,6 +1420,7 @@ pub fn video(
         None,
         false,
         PageGeometry::V2_DEFAULT,
+        0,
     );
     if result.is_ok() {
         params.write(block);
@@ -1470,6 +1471,7 @@ pub fn video_sorted_for_geom(
         None,
         turing_plus,
         geom,
+        0,
     );
     if result.is_ok() {
         params.write(block);
@@ -1507,11 +1509,88 @@ pub fn gtt_request(
         return Err(status::NO_MEMORY);
     }
     let grant =
-        video_request::<DefaultAlloc>(&mut params, region, None, None, None, turing_plus, geom)?;
+        video_request::<DefaultAlloc>(&mut params, region, None, None, None, turing_plus, geom, 0)?;
     // The spilled pages are mapped GPU-uncached: GPU_CACHEABLE (attr2 3:2) answers NO.
     params.attr2 = params.attr2 & !(3 << 2) | 2 << 2;
     params.write(block);
     Ok(grant)
+}
+
+/// Largest user VRAM allocation that is kept inside the static BAR1 identity window when one
+/// is smaller than the heap (see [`Table::set_bar1_mappable_end`]): CUDA context buffers, channel
+/// USERDs and other RAM objects it CPU-maps through `RM_MAP_MEMORY` are a few MiB; larger
+/// buffers are placed above the window first so they do not consume its limited VA.
+pub const BAR1_MAPPABLE_SMALL_MAX: u64 = 16 << 20;
+
+/// First/last fit of `bytes` (aligned to `align`) inside the inclusive `[first, last]`.
+fn place_contig(
+    first: u64,
+    last: u64,
+    bytes: u64,
+    align: u64,
+    reverse: bool,
+    sorted_used: Option<&[Extent]>,
+    used: Option<&dyn Fn(usize) -> Option<Extent>>,
+) -> Option<u64> {
+    if first > last {
+        return None;
+    }
+    if let Some(sorted) = sorted_used {
+        free_blocks_sorted(first, last, sorted, reverse, |low, high| {
+            if reverse {
+                let start = (high - low).checked_sub(bytes - 1)?.checked_add(low)? / align * align;
+                (start >= low).then_some(start)
+            } else {
+                let start = low.checked_add(align - 1)? / align * align;
+                let end = start.checked_add(bytes - 1)?;
+                (end <= high).then_some(start)
+            }
+        })
+    } else if let Some(used_fn) = used {
+        if reverse {
+            last_fit(first, last, bytes, align, used_fn)
+        } else {
+            first_fit(first, last, bytes, align, used_fn)
+        }
+    } else {
+        None
+    }
+}
+
+/// A single contiguous span for a NONCONTIGUOUS(1) request inside the inclusive `[first, last]`.
+fn place_single_span(
+    first: u64,
+    last: u64,
+    bytes: u64,
+    frame_page: u64,
+    reverse: bool,
+    sorted_used: Option<&[Extent]>,
+    used: Option<&dyn Fn(usize) -> Option<Extent>>,
+) -> Option<u64> {
+    if first > last {
+        return None;
+    }
+    if let Some(sorted) = sorted_used {
+        free_blocks_sorted(first, last, sorted, reverse, |low, high| {
+            let (start_min, span) = aligned_free_span(low, high, frame_page)?;
+            if span < bytes {
+                return None;
+            }
+            Some(if reverse {
+                start_min + (span - bytes)
+            } else {
+                start_min
+            })
+        })
+    } else if let Some(used_fn) = used {
+        if reverse {
+            last_fit(first, last, bytes, frame_page, used_fn)
+        } else {
+            first_fit(first, last, bytes, frame_page, used_fn)
+        }
+    } else {
+        None
+    }
 }
 
 fn video_request<A: RmAlloc>(
@@ -1522,6 +1601,7 @@ fn video_request<A: RmAlloc>(
     mut scatters: Option<&mut Slab<ScatterSegment, 0, A>>,
     turing_plus: bool,
     geom: PageGeometry,
+    mappable_end: u64,
 ) -> Result<Video, NvStatus> {
     validate(params)?;
     if params.location() != 0 || params.flags & FLAG_VIRTUAL != 0 {
@@ -1615,27 +1695,29 @@ fn video_request<A: RmAlloc>(
     let (first, last) = (first.max(region.base), last.min(region.last));
     let reverse = params.flags & FLAG_REVERSE != 0;
     let want_contig = req_physicality != 1;
+    // A static BAR1 identity window smaller than the heap splits the range: allocate small
+    // (CPU-mappable) objects in the low window first, and large ones above it first.
+    let split_window = mappable_end != 0
+        && !fixed
+        && params.flags & FLAG_USE_BEGIN_END == 0
+        && !reverse
+        && first < mappable_end
+        && mappable_end <= last;
+    let (win_last, upper_first) = if split_window {
+        (mappable_end - 1, mappable_end)
+    } else {
+        (last, first)
+    };
     let placed = if !want_contig || first > last {
         None
-    } else if let Some(sorted) = sorted_used {
-        free_blocks_sorted(first, last, sorted, reverse, |low, high| {
-            if reverse {
-                let start = (high - low).checked_sub(bytes - 1)?.checked_add(low)? / align * align;
-                (start >= low).then_some(start)
-            } else {
-                let start = low.checked_add(align - 1)? / align * align;
-                let end = start.checked_add(bytes - 1)?;
-                (end <= high).then_some(start)
-            }
-        })
-    } else if let Some(used_fn) = used {
-        if reverse {
-            last_fit(first, last, bytes, align, used_fn)
-        } else {
-            first_fit(first, last, bytes, align, used_fn)
-        }
+    } else if !split_window {
+        place_contig(first, last, bytes, align, reverse, sorted_used, used)
+    } else if bytes <= BAR1_MAPPABLE_SMALL_MAX {
+        place_contig(first, win_last, bytes, align, reverse, sorted_used, used)
+            .or_else(|| place_contig(first, last, bytes, align, reverse, sorted_used, used))
     } else {
-        None
+        place_contig(upper_first, last, bytes, align, reverse, sorted_used, used)
+            .or_else(|| place_contig(first, last, bytes, align, reverse, sorted_used, used))
     };
 
     let spill = sorted_used.is_none() && used.is_none();
@@ -1659,26 +1741,15 @@ fn video_request<A: RmAlloc>(
         // PMA's contiguous fast-path and allowing 1:1 BAR1 `RM_MAP_MEMORY` without dynamic
         // scatter remapping). Fall back to multi-segment scatter only if fragmented.
         let single_span = if !want_contig && first <= last {
-            if let Some(sorted) = sorted_used {
-                free_blocks_sorted(first, last, sorted, reverse, |low, high| {
-                    let (start_min, span) = aligned_free_span(low, high, frame_page)?;
-                    if span < bytes {
-                        return None;
-                    }
-                    Some(if reverse {
-                        start_min + (span - bytes)
-                    } else {
-                        start_min
-                    })
-                })
-            } else if let Some(used_fn) = used {
-                if reverse {
-                    last_fit(first, last, bytes, frame_page, used_fn)
-                } else {
-                    first_fit(first, last, bytes, frame_page, used_fn)
-                }
+            let place = |lo: u64, hi: u64| {
+                place_single_span(lo, hi, bytes, frame_page, reverse, sorted_used, used)
+            };
+            if !split_window {
+                place(first, last)
+            } else if bytes <= BAR1_MAPPABLE_SMALL_MAX {
+                place(first, win_last).or_else(|| place(first, last))
             } else {
-                None
+                place(upper_first, last).or_else(|| place(first, last))
             }
         } else {
             None
@@ -1715,7 +1786,7 @@ fn video_request<A: RmAlloc>(
             let mut tail_idx: Option<usize> = None;
             let mut next_slot_hint = 0usize;
             let mut alloc_err: Option<NvStatus> = None;
-            free_blocks_sorted(first, last, sorted, reverse, |low, high| -> Option<()> {
+            let mut take_free = |low: u64, high: u64| -> Option<()> {
                 let (start_min, span) = aligned_free_span(low, high, frame_page)?;
                 let take = span.min(remaining);
                 let seg_base = if reverse {
@@ -1760,7 +1831,19 @@ fn video_request<A: RmAlloc>(
                 logical_off += take;
                 remaining -= take;
                 (remaining == 0).then_some(())
-            });
+            };
+            // A large request takes the free space above the static BAR1 window before any
+            // inside it. The split is rounded up to the page, so the two walks together hold
+            // the same whole pages as one walk of the range.
+            let split = if split_window && bytes > BAR1_MAPPABLE_SMALL_MAX {
+                upper_first.next_multiple_of(frame_page)
+            } else {
+                first
+            };
+            let done = free_blocks_sorted(split, last, sorted, reverse, &mut take_free);
+            if done.is_none() && split > first {
+                free_blocks_sorted(first, split - 1, sorted, reverse, &mut take_free);
+            }
             if let Some(err) = alloc_err {
                 free_scatter_chain(scatters_ref, head_id);
                 return Err(err);
@@ -3346,6 +3429,9 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// every placement on that gpu, Clean or Fallback, until the next load replaces them.
     bar1_pins: DynVec<Extent, A>,
     bar1_pins_gpu: u32,
+    /// Per-GPU exclusive end of the static 1:1 BAR1 identity window when it is smaller than
+    /// the client video heap (0: no restriction). See [`Table::set_bar1_mappable_end`].
+    bar1_mappable: DynVec<(u32, u64), A>,
     /// nvidia_rs: the last handle [`Table::pin_object`] gave (low 28 bits).
     next_pin: u32,
     #[cfg(test)]
@@ -3497,6 +3583,7 @@ impl<A: RmAlloc> Table<A> {
             scrub_hide: None,
             bar1_pins: DynVec::new(),
             bar1_pins_gpu: 0,
+            bar1_mappable: DynVec::new(),
             next_pin: 0,
             #[cfg(test)]
             pin_export_calls: 0,
@@ -4028,6 +4115,11 @@ impl<A: RmAlloc> Table<A> {
         Ok(())
     }
 
+    /// The retired pages of all GPUs as `(gpu, byte address)`.
+    pub fn retired_pages(&self) -> &[(u32, u64)] {
+        self.retired_pages.as_slice()
+    }
+
     /// Collects all occupied video extents on `gpu` into `self.scratch`, walking each distinct
     /// `scatter_id` chain at most once across both `self.objects` and `self.export_pins`.
     /// Returns `Ok(true)` if any `scatter_id` was referenced more than once (aliased scatter).
@@ -4184,6 +4276,33 @@ impl<A: RmAlloc> Table<A> {
     ) -> Result<Video, NvStatus> {
         self.video_alloc_for_arch(gpu, block, region, false)
     }
+    /// Records the exclusive end of `gpu`'s static 1:1 BAR1 identity window when it is
+    /// smaller than the client video heap (`end == 0`: no restriction, the whole heap is
+    /// mappable or the GPU uses its own dynamic BAR1). While set, video placement keeps
+    /// allocations up to [`BAR1_MAPPABLE_SMALL_MAX`] inside `[region.base, end)` first so
+    /// they stay CPU-mappable through BAR1, and places larger ones above `end` first so they
+    /// do not consume that window.
+    pub fn set_bar1_mappable_end(&mut self, gpu: u32, end: u64) {
+        for entry in self.bar1_mappable.iter_mut() {
+            if entry.0 == gpu {
+                entry.1 = end;
+                return;
+            }
+        }
+        if end != 0 {
+            // Allocation failure only drops the placement preference; placement still works.
+            let _ = self.bar1_mappable.try_push((gpu, end));
+        }
+    }
+
+    #[inline]
+    fn bar1_mappable_end(&self, gpu: u32) -> u64 {
+        self.bar1_mappable
+            .iter()
+            .find(|entry| entry.0 == gpu)
+            .map_or(0, |entry| entry.1)
+    }
+
     /// Allocates a video-memory extent or scatter chain using the architecture's PTE kinds.
     pub fn video_alloc_for_arch(
         &mut self,
@@ -4209,6 +4328,7 @@ impl<A: RmAlloc> Table<A> {
         self.ensure_video_cache(gpu)?;
         let merged = self.rebuild_scrub_occupied(gpu)?;
         let mut params = Params::read(block);
+        let mappable_end = self.bar1_mappable_end(gpu);
         let result = if merged {
             video_request(
                 &mut params,
@@ -4218,6 +4338,7 @@ impl<A: RmAlloc> Table<A> {
                 Some(&mut self.scatter_segments),
                 turing_plus,
                 geom,
+                mappable_end,
             )
         } else {
             video_request(
@@ -4228,6 +4349,7 @@ impl<A: RmAlloc> Table<A> {
                 Some(&mut self.scatter_segments),
                 turing_plus,
                 geom,
+                mappable_end,
             )
         };
         if result.is_ok() {
@@ -8344,6 +8466,196 @@ mod tests {
             table.video_heap_stats(7, region),
             Ok((0x2400_0000, 0x0c00_0000))
         );
+    }
+
+    #[test]
+    fn bar1_mappable_window_keeps_small_allocations_below_and_large_above() {
+        let region = VideoRegion {
+            base: 0x8f4_0000,
+            last: 0x5ec3_ffff,
+        };
+        let request = |size: u64| {
+            let mut block = [0u8; PARAMS];
+            put(&mut block, 0, 0xc1d0_0001);
+            put(&mut block, 8, 0x1_c101);
+            put(&mut block, 24, 0x1800_0000);
+            put_quad(&mut block, 64, size);
+            put_quad(&mut block, 72, 0x20_0000);
+            block
+        };
+        let mut handle = 0x100u32;
+        let mut insert = |table: &mut Table, granted: &Video| {
+            handle += 1;
+            table
+                .insert(Object {
+                    client: 0xc1d0_0001,
+                    handle,
+                    gpu: 5,
+                    size: granted.size,
+                    backing: Backing::Video {
+                        offset: granted.offset,
+                        bytes: granted.size,
+                        page: granted.page,
+                        pte_kind: 0,
+                        scatter_id: 0,
+                    },
+                    p2p: 0,
+                    device_read_only: false,
+                    duped: false,
+                })
+                .unwrap();
+        };
+
+        // Without a BAR1 window limit the first 64 MiB request takes the bottom of the heap.
+        let mut plain: Table = Table::new();
+        let mut block = request(0x400_0000);
+        let g = plain
+            .video_alloc_for_arch(5, &mut block, &region, true)
+            .unwrap();
+        assert_eq!((g.offset, g.size), (0x900_0000, 0x400_0000));
+
+        // With the 256 MiB static BAR1 identity window active: a large request goes above it,
+        // small (CPU-mappable) requests stay inside it.
+        let mut table: Table = Table::new();
+        table.set_bar1_mappable_end(5, 0x1000_0000);
+        let mut block = request(0x400_0000);
+        let g = table
+            .video_alloc_for_arch(5, &mut block, &region, true)
+            .unwrap();
+        assert_eq!((g.offset, g.size), (0x1000_0000, 0x400_0000));
+        insert(&mut table, &g);
+        let mut block = request(0x20_0000);
+        let g = table
+            .video_alloc_for_arch(5, &mut block, &region, true)
+            .unwrap();
+        assert_eq!((g.offset, g.size), (0x900_0000, 0x20_0000));
+        insert(&mut table, &g);
+
+        // Fill the remaining low window with 2 MiB requests; once it is full, small requests
+        // fall back above the window instead of failing.
+        let low_slots = (0x1000_0000u64 - 0x920_0000) / 0x20_0000;
+        for _ in 0..low_slots {
+            let mut block = request(0x20_0000);
+            let g = table
+                .video_alloc_for_arch(5, &mut block, &region, true)
+                .unwrap();
+            assert!(g.offset >= 0x920_0000 && g.offset + g.size <= 0x1000_0000);
+            insert(&mut table, &g);
+        }
+        let mut block = request(0x20_0000);
+        let g = table
+            .video_alloc_for_arch(5, &mut block, &region, true)
+            .unwrap();
+        assert_eq!(g.offset, 0x1400_0000);
+
+        // Clearing the limit restores plain first-fit placement: on an empty heap a large
+        // request takes the bottom again (with the window still set it would go above it).
+        let mut cleared: Table = Table::new();
+        cleared.set_bar1_mappable_end(5, 0x1000_0000);
+        cleared.set_bar1_mappable_end(5, 0);
+        let mut block = request(0x400_0000);
+        let g = cleared
+            .video_alloc_for_arch(5, &mut block, &region, true)
+            .unwrap();
+        assert_eq!((g.offset, g.size), (0x900_0000, 0x400_0000));
+    }
+
+    #[test]
+    fn bar1_mappable_window_scatter_takes_free_space_above_the_window_first() {
+        let region = VideoRegion {
+            base: 0x8f4_0000,
+            last: 0x5ec3_ffff,
+        };
+        // A heap whose only free space is `holes` (ascending `[base, end)`).
+        let heap = |window_end: u64, holes: &[(u64, u64)]| {
+            let mut table: Table = Table::new();
+            table.set_bar1_mappable_end(5, window_end);
+            let mut cursor = region.base;
+            let end = region.last + 1;
+            for (handle, &(base, limit)) in (0x100u32..).zip(holes.iter().chain(&[(end, end)])) {
+                table
+                    .insert(Object {
+                        client: 0xc1d0_0001,
+                        handle,
+                        gpu: 5,
+                        size: base - cursor,
+                        backing: Backing::Video {
+                            offset: cursor,
+                            bytes: base - cursor,
+                            page: PAGE_4K,
+                            pte_kind: 0,
+                            scatter_id: 0,
+                        },
+                        p2p: 0,
+                        device_read_only: false,
+                        duped: false,
+                    })
+                    .unwrap();
+                cursor = limit;
+            }
+            table
+        };
+        let alloc = |table: &mut Table, size: u64| {
+            let mut block = make_video_block(size, 3, 0, 0);
+            table
+                .video_alloc_for_arch(5, &mut block, &region, true)
+                .unwrap()
+        };
+        let phys = |table: &Table, granted: &Video, off: u64| {
+            let object = Object {
+                client: 0xc1d0_0001,
+                handle: 1,
+                gpu: 5,
+                size: granted.size,
+                backing: Backing::Video {
+                    offset: granted.offset,
+                    bytes: granted.size,
+                    page: granted.page,
+                    pte_kind: 0,
+                    scatter_id: granted.scatter_id,
+                },
+                p2p: 0,
+                device_read_only: false,
+                duped: false,
+            };
+            table.video_phys_at(&object, off)
+        };
+
+        // 32 MiB free inside the window and two 32 MiB holes above it: 64 MiB fits no single
+        // hole and takes both upper ones, leaving the window free.
+        let holes = [
+            (0x0900_0000, 0x0b00_0000),
+            (0x1000_0000, 0x1200_0000),
+            (0x1400_0000, 0x1600_0000),
+        ];
+        let mut table = heap(0x1000_0000, &holes);
+        let g = alloc(&mut table, 0x400_0000);
+        assert_eq!(phys(&table, &g, 0), Some((0x1000_0000, 0x200_0000)));
+        assert_eq!(
+            phys(&table, &g, 0x200_0000),
+            Some((0x1400_0000, 0x200_0000))
+        );
+
+        // What the upper holes cannot hold still comes from inside the window.
+        let mut table = heap(0x1000_0000, &holes);
+        let g = alloc(&mut table, 0x600_0000);
+        assert_eq!(phys(&table, &g, 0), Some((0x1000_0000, 0x200_0000)));
+        assert_eq!(
+            phys(&table, &g, 0x200_0000),
+            Some((0x1400_0000, 0x200_0000))
+        );
+        assert_eq!(
+            phys(&table, &g, 0x400_0000),
+            Some((0x0900_0000, 0x200_0000))
+        );
+
+        // A window end inside a 2 MiB page must not lose the free page that holds it: the
+        // request needs every free page.
+        let holes = [(0x0f00_0000, 0x1100_0000), (0x1400_0000, 0x1600_0000)];
+        let mut table = heap(0x1000_1000, &holes);
+        let g = alloc(&mut table, 0x400_0000);
+        assert_eq!(g.size, 0x400_0000);
+        assert_eq!(table.scatter_segment_count(), 3);
     }
 
     #[test]

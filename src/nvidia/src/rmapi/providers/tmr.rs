@@ -1,7 +1,7 @@
 //! PTIMER as RM controls report it.
 
 use crate::gpu::stage::GPU_IS_LOST;
-use crate::rmapi::status;
+use crate::rmapi::{channel::Engine, status};
 use nv_rs_abi::NvStatus;
 
 /// `NV_PTIMER_TIME_0` / `NV_PTIMER_TIME_1` (`dev_timer.h`): nanoseconds, low and high word.
@@ -44,6 +44,56 @@ pub fn time_ns(mut read: impl FnMut(u32) -> Option<u32>) -> Result<u64, NvStatus
         high = again;
     }
     Err(status::INVALID_STATE)
+}
+
+/// 0x20800406 `NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO` (`_nv058659rm`, 264 bytes):
+/// the CPU clock at +0, the number of samples at +1, then 16 samples of a CPU and a GPU time from +8.
+///
+/// Clocks 1 and 2 fill as many samples as asked, clock 3 fills the first one whatever the number is.
+/// The others keep the bytes of the caller. Stock adds an offset to the GPU time, which is 0 on
+/// GM107 to GV100 (`_nv059593rm`). A sample that cannot be read is 0 with OK, also for a lost GPU
+/// (stock divergence SD-71): on an error here some NVML calls leave out the GPUs after this one.
+pub fn time_correlation(engine: &mut dyn Engine, gpu: u32, params: &mut [u8]) -> NvStatus {
+    if params.len() < 264 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let (clock, count) = (params[0], usize::from(params[1]));
+    if count > 16 || clock >> 4 > 1 {
+        return status::INVALID_ARGUMENT;
+    }
+    let samples = match clock {
+        1 | 2 => count,
+        3 => 1,
+        _ => return status::NOT_SUPPORTED,
+    };
+    for at in (0..samples).map(|index| 8 + 16 * index) {
+        let (cpu, time) = time_sample(engine, gpu, clock).unwrap_or((0, 0));
+        crate::le::idx::put_u64(params, at, cpu);
+        crate::le::idx::put_u64(params, at + 8, time);
+    }
+    status::OK
+}
+
+/// One pair of CPU and GPU time. OS time is read once, before the GPU time. For the finer clocks
+/// the GPU time is read three times between four CPU times: the shortest gap counts, the first of
+/// equal ones, and its middle is the CPU time (`_nv059580rm` does the same for the TSC).
+fn time_sample(engine: &mut dyn Engine, gpu: u32, clock: u8) -> Option<(u64, u64)> {
+    let mut before = engine.cpu_clock(clock)?;
+    if clock == 1 {
+        return Some((before, engine.read_ptimer_checked(gpu).ok()?));
+    }
+    let (mut shortest, mut best) = (None, (0, 0));
+    for _ in 0..3 {
+        let time = engine.read_ptimer_checked(gpu).ok()?;
+        let after = engine.cpu_clock(clock)?;
+        let gap = after.wrapping_sub(before);
+        if shortest.is_none_or(|shortest| gap < shortest) {
+            shortest = Some(gap);
+            best = (before.wrapping_add(gap >> 1), time);
+        }
+        before = after;
+    }
+    Some(best)
 }
 
 #[cfg(test)]

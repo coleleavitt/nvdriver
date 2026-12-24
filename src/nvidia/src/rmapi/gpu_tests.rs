@@ -1957,10 +1957,24 @@ fn rm_control_watchdog_perf_util_and_gpu_cache_info() {
     );
     assert_eq!(word(&cmode, 0), 1);
 
-    // 8. CMD_RC_GET_WATCHDOG_TIMEOUT (0x20802205, _nv058613rm): RC recovery enabled (1).
-    let mut rc_to = std::vec![0u8; 4];
-    assert_eq!(ctrl(&mut node, CMD_RC_GET_WATCHDOG_TIMEOUT, &mut rc_to), 0);
-    assert_eq!(word(&rc_to, 0), 1);
+    // 8. The RC error list (0x20802205 count, 0x20802213 one record). 580.178.04 run offline on GM107, GP102 and
+    //    GV100: OK and 0; OK with outputRecordSize 0 for buffer 0 and for buffer 1. Its reader (_nv042157rm) does
+    //    not look at the index when the list is empty, so the last index gets the same.
+    let mut count = std::vec![0xaau8; 4];
+    assert_eq!(ctrl(&mut node, 0x2080_2205, &mut count), 0);
+    assert_eq!(count, [0; 4]);
+    for buffer in [0u32, 1, u32::MAX] {
+        let mut record = std::vec![0xaau8; 0x2008];
+        record[..4].copy_from_slice(&buffer.to_le_bytes());
+        assert_eq!(ctrl(&mut node, 0x2080_2213, &mut record), 0);
+        assert_eq!((word(&record, 0), word(&record, 4)), (buffer, 0));
+        assert!(record[8..].iter().all(|b| *b == 0xaa));
+    }
+    for cmd in [0x2080_2205, 0x2080_2213] {
+        let mut short = std::vec![0xaau8; 3];
+        assert_eq!(ctrl(&mut node, cmd, &mut short), status::INVALID_ARGUMENT.0);
+        assert_eq!(short, [0xaa; 3]);
+    }
 
     // 9. CMD_RC_DISABLE_WATCHDOG (0x2080220a) / CMD_RC_ENABLE_WATCHDOG (0x2080220b) /
     //    CMD_RC_RESET_COUNTER (0x20802207).
@@ -4379,6 +4393,213 @@ fn nvml_client_escapes_and_rm_controls() {
         ctrl(&mut node, CMD_FB_INFO_V2, &mut fb_swizzle),
         status::NOT_SUPPORTED.0
     );
+}
+
+/// Samples, order of the clock reads and statuses of stock 580.178.04 `_nv058659rm`, executed
+/// offline for GM107 with the same clock values.
+#[test]
+fn time_correlation_pairs_the_cpu_and_gpu_time_like_stock() {
+    use super::channel_tests::RecordingEngine;
+    use crate::gpu::stage::GPU_IS_LOST;
+
+    const KEPT: u64 = 0xa5a5_a5a5_a5a5_a5a5;
+    let ask = |sub: &mut Gp100Subdevice, engine: &mut RecordingEngine, clock: u8, count: u8| {
+        let mut params = [0xa5u8; 264];
+        (params[0], params[1]) = (clock, count);
+        let call = Call {
+            caller: sub.who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let handles = [sub.client, sub.subdevice];
+        let cmd = CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO;
+        let result = capability_control(
+            &mut sub.node,
+            engine,
+            &call,
+            handles,
+            cmd,
+            &mut params,
+            &mut [],
+        );
+        assert_eq!(
+            params[..8],
+            [clock, count, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5]
+        );
+        let mut pairs: Vec<_> = params[8..]
+            .chunks(16)
+            .map(|pair| (crate::le::idx::u64(pair, 0), crate::le::idx::u64(pair, 8)))
+            .collect();
+        while pairs.last() == Some(&(KEPT, KEPT)) {
+            pairs.pop();
+        }
+        (result, pairs)
+    };
+    // CPU time, then three times the GPU time and the CPU time after this gap.
+    let reads = |clock: u8, start: u64, gaps: [u64; 3]| {
+        let mut cpu = start;
+        let mut reads = std::vec![(clock, cpu)];
+        for (gap, gpu) in gaps.into_iter().zip([G1, G2, G3]) {
+            cpu += gap;
+            reads.extend([(0, gpu), (clock, cpu)]);
+        }
+        reads
+    };
+    const G1: u64 = 0x1234_5678_0000_1000;
+    const G2: u64 = 0x1234_5678_0000_2000;
+    const G3: u64 = 0x1234_5678_0000_3000;
+    const NS: u64 = 5_000_000_001;
+    const TSC: u64 = 0x0123_4567_89ab;
+    let wall = [
+        (1, 1_766_580_000_123_456),
+        (0, G1),
+        (1, 1_766_580_000_123_999),
+        (0, G2),
+    ];
+    let two = [reads(2, 100, [9, 4, 7]), reads(2, 1000, [3, 4, 7])].concat();
+    let cases = [
+        (
+            1,
+            2,
+            wall.to_vec(),
+            std::vec![(0x6_46b1_f55f_ea40, G1), (0x6_46b1_f55f_ec5f, G2)],
+        ),
+        (
+            3,
+            1,
+            reads(3, NS, [900, 401, 700]),
+            std::vec![(0x1_2a05_f64d, G2)],
+        ),
+        (
+            3,
+            1,
+            reads(3, NS, [300, 401, 700]),
+            std::vec![(0x1_2a05_f297, G1)],
+        ),
+        (
+            3,
+            1,
+            reads(3, NS, [900, 700, 401]),
+            std::vec![(0x1_2a05_f909, G3)],
+        ),
+        (
+            3,
+            1,
+            reads(3, NS, [500, 500, 500]),
+            std::vec![(0x1_2a05_f2fb, G1)],
+        ),
+        (
+            3,
+            1,
+            reads(3, NS, [900, 500, 500]),
+            std::vec![(0x1_2a05_f67f, G2)],
+        ),
+        (
+            2,
+            1,
+            reads(2, TSC, [900, 401, 700]),
+            std::vec![(0x123_4567_8df7, G2)],
+        ),
+        // Clock 3 fills one sample, whatever the number is.
+        (3, 0, reads(3, 100, [9, 4, 7]), std::vec![(0x6f, G2)]),
+        (3, 5, reads(3, 100, [9, 4, 7]), std::vec![(0x6f, G2)]),
+        (2, 2, two, std::vec![(0x6f, G2), (0x3e9, G1)]),
+        (1, 0, std::vec![], std::vec![]),
+        (2, 0, std::vec![], std::vec![]),
+    ];
+    for (boot0, pci) in [
+        (0x1170_00a2, 0x1380_10de),
+        (0x1320_00a1, 0x1b38_10de),
+        (0x1400_00a1, 0x1db4_10de),
+    ] {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        let mut engine = RecordingEngine::default();
+        for (clock, count, clocks, pairs) in &cases {
+            engine.clocks = clocks.iter().copied().collect();
+            let got = ask(&mut sub, &mut engine, *clock, *count);
+            assert_eq!(got, (0, pairs.clone()), "{boot0:#x} {clock} {count}");
+            assert!(engine.clocks.is_empty());
+        }
+        for (clock, count, result) in [
+            (1, 17, 0x1f),
+            (3, 255, 0x1f),
+            (0x20, 1, 0x1f),
+            (0xf3, 1, 0x1f),
+            (0x13, 17, 0x1f),
+            (0, 1, 0x56),
+            (4, 1, 0x56),
+            (15, 1, 0x56),
+            (0x10, 1, 0x56),
+            (0x13, 1, 0x56),
+        ] {
+            let got = ask(&mut sub, &mut engine, clock, count);
+            assert_eq!(got, (result, std::vec![]), "{clock:#x} {count}");
+        }
+        // No such CPU clock. Then no engine, no clean GPU time and a lost GPU (SD-71).
+        let zero = (0, std::vec![(0, 0)]);
+        assert_eq!(ask(&mut sub, &mut engine, 2, 1), zero);
+        for failure in [status::NOT_SUPPORTED, status::INVALID_STATE, GPU_IS_LOST] {
+            engine.ptimer_error = Some(failure);
+            for clock in 1..=3 {
+                engine.clocks = [(clock, 1)].into();
+                assert_eq!(ask(&mut sub, &mut engine, clock, 1), zero);
+            }
+        }
+    }
+}
+
+/// NVML asks each GPU in turn for five samples of clock 1. `nvmlInit` and `nvmlDeviceGetCount` of
+/// 580.178.04 stop at the first GPU that gives an error, so a lost GPU answers OK with 0 (SD-71).
+#[test]
+fn a_lost_gpu_does_not_stop_the_time_correlation_of_the_next_gpu() {
+    use super::channel_tests::RecordingEngine;
+
+    for lost in 0..2 {
+        let mut node = shared_dir_node(2, false);
+        let who = caller(21, true, 3);
+        let client = root(&mut node, &who);
+        let mut engine = RecordingEngine::default();
+        engine.lost_gpu = Some(0xb300 + 0x100 * lost);
+        for gpu in 0..2 {
+            let mut block = device_block(client);
+            block[0] = gpu as u8;
+            let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &block);
+            assert_eq!(st, 0);
+            let (st, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+            assert_eq!(st, 0);
+            let read = |i: u64| (1_766_580_000_000_000 + i, 0x1234_0000 + 0x20 * i);
+            engine.clocks = (0..5)
+                .flat_map(|i| [(1, read(i).0), (0, read(i).1)])
+                .filter(|&(clock, _)| gpu != lost || clock == 1)
+                .collect();
+            let mut params = [0; 264];
+            (params[0], params[1]) = (1, 5);
+            let call = Call {
+                caller: who,
+                escape: escape::RM_CONTROL,
+                control_node: true,
+            };
+            let result = capability_control(
+                &mut node,
+                &mut engine,
+                &call,
+                [client, subdevice],
+                CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO,
+                &mut params,
+                &mut [],
+            );
+            assert_eq!(result, 0, "GPU {gpu}, lost {lost}");
+            assert!(engine.clocks.is_empty());
+            for i in 0..5 {
+                let at = 8 + 16 * i as usize;
+                let pair = (
+                    crate::le::idx::u64(&params, at),
+                    crate::le::idx::u64(&params, at + 8),
+                );
+                assert_eq!(pair, if gpu == lost { (0, 0) } else { read(i) });
+            }
+        }
+    }
 }
 
 /// `0x20800403` (`_nv058661rm`, NV2080_CTRL_CMD_TIMER_GET_TIME) answers the live PTIMER time
@@ -13046,11 +13267,14 @@ fn deprecated_v1_nvdec_get_caps_and_perf_get_level_info_match_580_178_04() {
     ctrl_top[24..28].copy_from_slice(&24u32.to_le_bytes());
     let nested = Node::nested_plan(&ctrl_top, &nvdec_p);
     assert_eq!(nested.map(|n| n.len), Some(8));
+    // the reads of a Tesla V100
+    let mut nvdec = super::channel_tests::RecordingEngine::default();
+    nvdec.bar0 = [(0x2_1500, 0), (0x2_1644, 1), (0x8_5304, 0x16)].into();
     let mut caps_buf = [0xffu8; 8];
     let mut writes = UserWrites::new();
     let rc = node.execute_full(
         &mut NoOs,
-        &mut NoEngine,
+        &mut nvdec,
         &Call {
             caller: c1,
             escape: escape::RM_CONTROL,
@@ -14696,10 +14920,10 @@ fn fb_geometry_decodes_pascal_p40_and_1080ti_half_fbpa() {
         0,
         0,
         12,
-        4 << 28,
-        (4 << 16) | 64,
-        (4 << 16) | 64,
-        4, // DDR_MODE = 4 (GDDR5 -> NV2080 RAM_TYPE 0x08)
+        0x221b_0118, // 0x17e480, 2 slices per LTC (stock register trace)
+        0x0002_0080, // 0x14058c, 2 slices per LTC, 128 KiB each
+        0x0002_0080,
+        0x0300_0204, // DDR_MODE = 4 (GDDR5 -> NV2080 RAM_TYPE 0x08)
         0xbadf_0000,
     ];
     let p40 = FbGeometry::from_registers(0x1320_00a1, &p40_words).unwrap();
@@ -14708,7 +14932,7 @@ fn fb_geometry_decodes_pascal_p40_and_1080ti_half_fbpa() {
     assert_eq!(p40.fbp_count, 6);
     assert_eq!(p40.fbp_mask, 0x3f);
     assert_eq!(p40.ltc_count, 12);
-    assert_eq!(p40.lts_count, 48);
+    assert_eq!(p40.lts_count, 24);
     assert_eq!(p40.l2_cache_bytes, 3_145_728);
 
     // GTX 1080 Ti (GP102, 0x132, 1 half-FBPA fused -> 11 subpartitions = 352-bit GDDR5X, 11 LTCs, 2.75 MiB L2).
@@ -15753,6 +15977,276 @@ impl Gp100Subdevice {
         let (rc, reply) = escape_call(&mut self.node, &call, &request, params);
         assert_eq!(rc, 0);
         word(&reply, 28)
+    }
+}
+
+/// Expected replies: stock 580.178.04 `_nv057669rm` executed offline for GM107, GP102 and GV100.
+/// Register words: stock register traces of a Tesla P40 and a Tesla V100. The P40 trace has no
+/// fuse words; 0 (nothing disabled) agrees with its 12 active LTCs (`0x12006c`).
+#[test]
+fn ltc_info_for_fbp_matches_stock_on_maxwell_pascal_and_volta() {
+    use crate::rmapi::{ctrl_ext6::CMD_FB_1328, l2_layout::L2Layout};
+    let ask = |sub: &mut Gp100Subdevice, fbp: u8| {
+        let mut params = std::vec![0u8; 20];
+        params[0] = fbp;
+        let rc = sub.control(CMD_FB_1328, &mut params);
+        (rc, [4, 8, 12, 16].map(|offset| word(&params, offset)))
+    };
+
+    let mut gm107 = Gp100Subdevice::with_chip(0x1170_00a2, 0x1380_10de);
+    for fbp in 0..8 {
+        assert_eq!(ask(&mut gm107, fbp), (0, [1, 1, 0, 0]), "GM107 {fbp}");
+    }
+
+    for (boot0, pci, fbps, cbc_param, present) in [
+        (0x1320_00a1, 0x1b38_10de, 6, 0x221b_0118, [3, 2, 0xf, 4]),
+        (0x1400_00a1, 0x1db4_10de, 8, 0x401c_0062, [3, 2, 0xff, 8]),
+    ] {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        let not_read = (status::NOT_SUPPORTED.0, [0; 4]);
+        assert_eq!(ask(&mut sub, 0), not_read, "{boot0:#x}");
+        let architecture = sub.facts().arch()[0];
+        let read = |fuse_fbp: u32, fuse_ltc_fbp1: u32| {
+            L2Layout::read(architecture, |offset| {
+                Some(match offset {
+                    0x2_2438 => fbps,
+                    0x2_2450 => 2,
+                    0x2_1d38 => fuse_fbp,
+                    0x2_1d74 => fuse_ltc_fbp1,
+                    0x2_1c14 | 0x2_243c | 0x2_2458 => u32::MAX, // FBPAs: no part of this reply
+                    0x2_1d70..=0x2_1d8c => 0,
+                    0x17_e480 => cbc_param,
+                    _ => panic!("{offset:#x}"),
+                })
+            })
+        };
+        sub.facts().l2_layout = read(0, 0);
+        for fbp in 0..=u8::MAX {
+            let want = if u32::from(fbp) < fbps {
+                present
+            } else {
+                [0; 4]
+            };
+            assert_eq!(ask(&mut sub, fbp), (0, want), "{boot0:#x} {fbp}");
+        }
+        // Fuses set by hand: a disabled LTC keeps the slices, a disabled partition has none.
+        sub.facts().l2_layout = read(0x20, 1);
+        let [_, _, slices, count] = present;
+        assert_eq!(ask(&mut sub, 0), (0, present));
+        assert_eq!(ask(&mut sub, 1), (0, [2, 1, slices, count]));
+        assert_eq!(ask(&mut sub, 5), (0, [3, 2, 0, 0]));
+        assert_eq!(read(0, 0xbadf_1100), None);
+        assert_eq!(read(u32::MAX, 0), None);
+    }
+
+    // GTX 970 (GM204): count and fuse words read on the board, the ones in `mmu::vram`. LTC 0 of
+    // partition 0 is disabled. 0x17e480 was not read there: 2 slices per LTC are set by hand.
+    // The expected masks follow the stock code, which was not executed for this chip.
+    let mut gm204 = Gp100Subdevice::with_chip(0x1240_20a1, 0x13c2_10de);
+    gm204.facts().l2_layout = L2Layout::read(0x120, |offset| {
+        Some(match offset {
+            0x2_2438 => 4,
+            0x2_2450 => 2,
+            0x2_1d70 => 1,
+            0x2_1d38 | 0x2_1d74..=0x2_1d7c => 0,
+            0x2_1c14 | 0x2_243c | 0x2_2458 => u32::MAX, // FBPAs: no part of this reply
+            0x17_e480 => 2 << 28,
+            _ => panic!("{offset:#x}"),
+        })
+    });
+    assert_eq!(ask(&mut gm204, 0), (0, [2, 1, 0xf, 4]));
+    for fbp in 1..4 {
+        assert_eq!(ask(&mut gm204, fbp), (0, [3, 2, 0xf, 4]), "GM204 {fbp}");
+    }
+    assert_eq!(ask(&mut gm204, 4), (0, [0; 4]));
+}
+
+/// A PCI read that fails must not count as a fuse word of 0, which means that nothing is disabled.
+#[test]
+fn l2_layout_needs_every_read() {
+    use crate::rmapi::l2_layout::L2Layout;
+    for (architecture, fbps, cbc_param, slices) in [
+        (0x120, 4, 2 << 28, 0xf),
+        (0x130, 6, 0x221b_0118, 0xf),
+        (0x140, 8, 0x401c_0062, 0xff),
+    ] {
+        let read = |failed: Option<u64>| {
+            L2Layout::read(architecture, |offset| {
+                (Some(offset) != failed).then_some(match offset {
+                    0x2_2438 => fbps,
+                    0x2_2450 => 2,
+                    0x17_e480 => cbc_param,
+                    _ => 0,
+                })
+            })
+        };
+        // All fuse words are 0: every partition is complete.
+        let layout = read(None).unwrap();
+        for fbp in 0..fbps as u8 {
+            assert_eq!(
+                layout.partition(fbp),
+                [3, slices],
+                "{architecture:#x} {fbp}"
+            );
+        }
+        let fuses = (0..u64::from(fbps)).map(|fbp| 0x2_1d70 + 4 * fbp);
+        for offset in [0x2_2438, 0x2_2450, 0x17_e480, 0x2_1d38]
+            .into_iter()
+            .chain(fuses)
+        {
+            assert_eq!(read(Some(offset)), None, "{architecture:#x} {offset:#x}");
+        }
+    }
+}
+
+/// Expected replies: stock 580.178.04 `_nv057664rm` executed offline for GM107, GP102 and GV100,
+/// types 1 to 5 as one batch. The count registers are those of the P40 and V100 traces. The V100
+/// fuse words are 0 in its trace too. The P40 trace has no fuse read (`0x21c14`, `0x21d38`,
+/// `0x21d70`): its words, and those of the disabled parts on both chips, are set by hand.
+#[test]
+fn fs_info_matches_stock_on_maxwell_pascal_and_volta() {
+    use crate::rmapi::{ctrl_ext6::CMD_FB_1346, l2_layout::L2Layout};
+    const UNSUPPORTED: u32 = 0x56;
+    // Sends queries of (type, partition); each reply is the status, the u32 mask and the u64 mask.
+    let ask = |sub: &mut Gp100Subdevice, queries: &[(u16, u32)]| {
+        let mut params = std::vec![0xa5u8; 3848];
+        params[..2].copy_from_slice(&(queries.len() as u16).to_le_bytes());
+        // The block holds 120 queries; a larger count is refused before a query is read.
+        let held = queries.len().min(0x78);
+        for (i, (kind, fbp)) in queries[..held].iter().enumerate() {
+            let at = 8 + 0x20 * i;
+            params[at..at + 2].copy_from_slice(&kind.to_le_bytes());
+            params[at + 8..at + 12].copy_from_slice(&fbp.to_le_bytes());
+        }
+        let rc = sub.control(CMD_FB_1346, &mut params);
+        let reply = |i| [4, 0xc, 0x10].map(|field| word(&params, 8 + 0x20 * i + field));
+        (rc, (0..held).map(reply).collect::<Vec<_>>())
+    };
+    const KEPT: u32 = 0xa5a5_a5a5;
+    let batch = |fbp| [1, 2, 3, 4, 5].map(|kind| (kind, fbp));
+    let masks = |fbps, [ltcs, slices, fbpas]: [u32; 3]| {
+        let mask = |mask| [0, mask, KEPT];
+        [
+            [0, KEPT, fbps],
+            mask(ltcs),
+            mask(slices),
+            mask(fbpas),
+            mask(ltcs),
+        ]
+    };
+
+    let mut gm107 = Gp100Subdevice::with_chip(0x1170_00a2, 0x1380_10de);
+    for fbp in [0, 1, 5, 7] {
+        let want = masks(0, [1, 0, 0]);
+        assert_eq!(ask(&mut gm107, &batch(fbp)), (0, want.to_vec()), "{fbp}");
+    }
+
+    for (boot0, pci, fbps, fbpas, cbc_param, all, present) in [
+        (
+            0x1320_00a1,
+            0x1b38_10de,
+            6,
+            1,
+            0x221b_0118,
+            0x3f,
+            [3, 0xf, 1],
+        ),
+        (
+            0x1400_00a1,
+            0x1db4_10de,
+            8,
+            2,
+            0x401c_0062,
+            0xff,
+            [3, 0xff, 3],
+        ),
+    ] {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        assert_eq!(ask(&mut sub, &batch(0)).0, UNSUPPORTED, "not read yet");
+        assert_eq!(ask(&mut sub, &[]).0, 0x10006);
+        assert_eq!(ask(&mut sub, &[(1, 0); 0x79]).0, status::INVALID_ARGUMENT.0);
+        let architecture = sub.facts().arch()[0];
+        let read = |fuse_fbp: u32, fuse_ltc_fbp0: u32| {
+            L2Layout::read(architecture, |offset| {
+                Some(match offset {
+                    0x2_2438 => fbps,
+                    0x2_243c => fbps * fbpas,
+                    0x2_2458 => fbpas,
+                    0x2_2450 => 2,
+                    0x2_1d38 => fuse_fbp,
+                    0x2_1d70 => fuse_ltc_fbp0,
+                    0x2_1c14 | 0x2_1d74..=0x2_1d8c => 0,
+                    0x17_e480 => cbc_param,
+                    _ => panic!("{offset:#x}"),
+                })
+            })
+        };
+        let [ltcs, slices, fbpa_mask] = present;
+        for (fuse_fbp, fuse_ltc, fbp, fbp_mask, want) in [
+            (0, 0, 0, all, present),
+            (0, 0, 5, all, present),
+            (0x20, 0, 5, all & !0x20, [ltcs, 0, fbpa_mask]),
+            (0x20, 0, 0, all & !0x20, present),
+            (0, 2, 0, all, [1, slices, fbpa_mask]),
+            (0, 2, 1, all, present),
+            // Stock uses only the low byte of the partition.
+            (0, 2, 0x100, all, [1, slices, fbpa_mask]),
+        ] {
+            sub.facts().l2_layout = read(fuse_fbp, fuse_ltc);
+            assert_eq!(
+                ask(&mut sub, &batch(fbp)),
+                (0, masks(fbp_mask, want).to_vec()),
+                "{boot0:#x} {fuse_fbp:#x} {fuse_ltc:#x} {fbp}"
+            );
+        }
+        // A batch of the largest size, and the two counts that stock refuses.
+        let (rc, replies) = ask(&mut sub, &[(1, 0); 0x78]);
+        assert_eq!((rc, replies[0x77]), (0, [0, KEPT, all]));
+        assert_eq!(ask(&mut sub, &[]).0, 0x10006);
+        assert_eq!(ask(&mut sub, &[(1, 0); 0x79]).0, status::INVALID_ARGUMENT.0);
+    }
+
+    // The other types, executed on GM107 and GP102. A type that fails does not stop the batch,
+    // but 0xf does.
+    let mut gp102 = Gp100Subdevice::with_chip(0x1320_00a1, 0x1b38_10de);
+    let read = |failed: u64| {
+        L2Layout::read(0x130, |offset| {
+            (offset != failed).then_some(match offset {
+                0x2_2438 | 0x2_243c => 6,
+                0x2_2450 => 2,
+                0x2_2458 => 1,
+                0x17_e480 => 0x221b_0118,
+                _ => 0,
+            })
+        })
+    };
+    gp102.facts().l2_layout = read(0);
+    for sub in [&mut gm107, &mut gp102] {
+        let refused = [0, 7, 0x13, 6, 8, 9, 0x10, 0xa, 0xc, 0x12].map(|kind| (kind, 0));
+        let (rc, replies) = ask(sub, &refused);
+        assert_eq!((rc, replies[9]), (0, [0, KEPT, 1]));
+        for (i, want) in [KEPT, KEPT, KEPT, 0, 0, 0, 0].into_iter().enumerate() {
+            assert_eq!(replies[i], [UNSUPPORTED, KEPT, want], "{:?}", refused[i]);
+        }
+        assert_eq!([replies[7][0], replies[8][0]], [0x40; 2]);
+        assert_eq!(ask(sub, &[(1, 0), (0xf, 0), (1, 0)]).0, UNSUPPORTED);
+    }
+    // Partition 7 does not exist: stock gives 0 here too (executed), from its chip maximum of 6.
+    assert_eq!(
+        ask(&mut gp102, &batch(7)),
+        (0, masks(0x3f, [0; 3]).to_vec())
+    );
+
+    // A failed read of an FBPA register refuses type 4 only.
+    for offset in [0x2_243c, 0x2_2458, 0x2_1c14] {
+        gp102.facts().l2_layout = read(offset);
+        let mut want = masks(0x3f, [3, 0xf, KEPT]);
+        want[3][0] = UNSUPPORTED;
+        assert_eq!(
+            ask(&mut gp102, &batch(0)),
+            (0, want.to_vec()),
+            "{offset:#x}"
+        );
     }
 }
 
@@ -26849,6 +27343,15 @@ mod pr10_tests {
             0
         );
         assert!(node.classes.client_has_smc_monitor(cl_user));
+        // with MIG on, the monitor capability lets a user read the RC error list
+        assert!(!node.refuses_rc_error_info(false, cl_user, 0x2080_2205, || true));
+        assert!(node.refuses_rc_error_info(false, cl_user, 0x2080_2205, || false));
+        assert!(node.refuses_rc_error_info(false, cl_user ^ 1, 0x2080_2205, || true));
+        // the legacy GSP-RM route does not know the MIG state
+        let mut top = [0u8; 32];
+        top[0..4].copy_from_slice(&cl_user.to_le_bytes());
+        top[8..12].copy_from_slice(&0x2080_2205u32.to_le_bytes());
+        assert!(!node.gsp_forward_allowed(&user, 0x2a, &top));
         assert!(!node.classes.client_has_smc_config(cl_user));
         assert_eq!(os.acquired_caps.len(), 1);
         assert_eq!(os.acquired_caps[0].0, memory::CAP_MINOR_MIG_MONITOR);
@@ -29034,6 +29537,119 @@ fn pre_gsp_caps_node(boot0: u32, pci_id: u32) -> (Box<Node>, Call, u32, u32, u32
         control_node: true,
     };
     (node, call, owner, device, subdevice)
+}
+
+/// `NVDEC_GET_CAPS_V2` (0x801c02) and the old 0x801c01 on GPUs without GSP-RM. The tables of GP102, GM107 and GV100
+/// come from 580.178.04 run offline through the control entry with these register values; the GP104 and GP106 ones
+/// from the disassembly of `_nv018405rm`.
+#[test]
+fn nvdec_caps_come_from_the_decoder_of_the_gpu() {
+    use super::channel::NoEngine;
+    use super::channel_tests::RecordingEngine;
+
+    const GP102: (u32, u32) = (0x1320_00a1, 0x1b38_10de); // Tesla P40
+    const GM107: (u32, u32) = (0x1170_00a2, 0x1391_10de);
+    const GP104: (u32, u32) = (0x1340_00a1, 0x1bb3_10de); // Tesla P4
+    const GP106: (u32, u32) = (0x1360_00a1, 0x1c03_10de); // GTX 1060 6GB
+    const GP106_LAPTOP: (u32, u32) = (0x1360_00a1, 0x1c61_10de);
+    const GM108: (u32, u32) = (0x1180_00a2, 0x1340_10de);
+    let ask = |(boot0, pci): (u32, u32), bar0: &[(u32, u32)], instance: u32| {
+        let (mut node, call, owner, device, _) = pre_gsp_caps_node(boot0, pci);
+        let mut engine = RecordingEngine::default();
+        engine.bar0 = bar0.iter().copied().collect();
+        let mut v2 = [0xaau8; 12];
+        v2[8..12].copy_from_slice(&instance.to_le_bytes());
+        let sent = v2;
+        let handles = [owner, device];
+        let st = capability_control(
+            &mut node,
+            &mut engine,
+            &call,
+            handles,
+            0x80_1c02,
+            &mut v2,
+            &mut [],
+        );
+        // the old control gives the same table through its pointer
+        let mut v1 = [0u8; 24];
+        v1[0..4].copy_from_slice(&8u32.to_le_bytes());
+        v1[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
+        v1[16..20].copy_from_slice(&instance.to_le_bytes());
+        let mut nested = [0xaau8; 8];
+        let old = capability_control(
+            &mut node,
+            &mut engine,
+            &call,
+            handles,
+            0x80_1c01,
+            &mut v1,
+            &mut nested,
+        );
+        assert_eq!(old, st);
+        if st != 0 {
+            assert_eq!((v2, nested), (sent, [0xaa; 8]), "a refusal writes nothing");
+            return Err(st);
+        }
+        assert_eq!(v2[..8], nested);
+        assert_eq!(v2[8..], [0; 4], "the answer names decoder 0");
+        Ok((v2[0], word(&v2, 4)))
+    };
+    let pascal = |caps: u32| [(0x2_1500, 0), (0x2_1644, 0), (0x8_5304, caps)];
+    assert_eq!(ask(GP102, &pascal(0x2), 0), Ok((0x41, 0x12)));
+    assert_eq!(ask(GP102, &pascal(0x0), 0), Ok((0x41, 0x10)));
+    assert_eq!(ask(GP102, &pascal(0x16), 0), Ok((0x41, 0x16)));
+    let fuses = |a: u32, b: u32| [(0x2_1500, a), (0x2_1644, b), (0x8_5304, 2)];
+    assert_eq!(ask(GP102, &fuses(0, 1), 0), Ok((0x01, 0x12)));
+    assert_eq!(ask(GP102, &fuses(1, 0), 0), Ok((0x40, 0x12)));
+    let gm107 = |a: u32, b: u32| [(0x2_1500, a), (0x2_1218, b), (0x8_4644, 2)];
+    assert_eq!(ask(GM107, &gm107(0, 0), 0), Ok((0x00, 0x2)));
+    assert_eq!(ask(GM107, &gm107(1, 0), 0), Ok((0x01, 0x2)));
+    assert_eq!(ask(GM107, &gm107(0, 1), 0), Ok((0x40, 0x2)));
+    let gv100 = [(0x2_1500, 0), (0x2_1644, 1), (0x8_5304, 0x16)];
+    assert_eq!(ask((0x1400_00a1, 0x1db5_10de), &gv100, 0), Ok((0x01, 0x16)));
+
+    let fused = |a: u32, b: u32| {
+        [
+            (0x2_1500, 0),
+            (0x2_1644, 0),
+            (0x8_5304, 0x16),
+            (0x2_1ea8, a),
+            (0x2_1eac, b),
+        ]
+    };
+    for chip in [GP104, GP106] {
+        assert_eq!(ask(chip, &fused(0, 0), 0), Ok((0x41, 0x16)));
+        assert_eq!(ask(chip, &fused(1, 0), 0), Ok((0x41, 0x02)));
+        assert_eq!(ask(chip, &fused(0, 1), 0), Ok((0x41, 0x02)));
+    }
+    assert_eq!(ask(GP106_LAPTOP, &fused(1, 1), 0), Ok((0x41, 0x16)));
+
+    let refused = Err(status::NOT_SUPPORTED.0);
+    // one decoder; stock takes an index above 7 as 0
+    assert_eq!(ask(GP102, &pascal(2), 1), refused);
+    assert_eq!(ask(GP102, &pascal(2), 7), refused);
+    assert_eq!(ask(GP102, &pascal(2), 8), Ok((0x41, 0x12)));
+    assert_eq!(ask(GM108, &gm107(0, 0), 0), refused);
+    // a decoder held in reset, a dead GPU and a fuse that does not answer are no capabilities
+    assert_eq!(ask(GP102, &pascal(0xbadf_1201), 0), refused);
+    assert_eq!(ask(GP102, &pascal(u32::MAX), 0), refused);
+    assert_eq!(ask(GP102, &fuses(0xbadf_1100, 0), 0), refused);
+    // no running engine
+    let (mut node, call, owner, device, _) = pre_gsp_caps_node(GP102.0, GP102.1);
+    let mut v2 = [0u8; 12];
+    let handles = [owner, device];
+    let st = capability_control(
+        &mut node,
+        &mut NoEngine,
+        &call,
+        handles,
+        0x80_1c02,
+        &mut v2,
+        &mut [],
+    );
+    assert_eq!((Err(st), v2), (refused, [0; 12]));
+    // a GPU of GSP-RM keeps its answer, and nothing is read for it
+    assert_eq!(ask((0x1720_00a1, 0x2204_10de), &[], 0), Ok((0x01, 0x16)));
 }
 
 #[test]

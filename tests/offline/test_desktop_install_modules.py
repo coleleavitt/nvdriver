@@ -9,6 +9,10 @@ from test_desktop_boot_grub import DESKTOP_MODULES
 from test_uninstall_unbind_order import sandbox_works
 
 ROOT = Path(__file__).resolve().parents[2]
+PAIR = (
+    "python3() { case \"$*\" in *check_module_pair.py*) return 0 ;; esac; command python3 \"$@\"; }\n"
+    "command -v readelf >/dev/null 2>&1 || readelf() { :; }\n"
+)
 
 
 @unittest.skipUnless(sandbox_works(), "requires bubblewrap and a usable namespace")
@@ -35,6 +39,7 @@ class DesktopInstallModules(unittest.TestCase):
             (work / "fixture.der").touch()
             (work / "hooks.sh").write_text(
                 "uname() { echo test-kernel; }\ndepmod() { return 85; }\n"
+                + PAIR +
                 "mokutil() { :; }\nupdate-grub() { :; }\n"
                 "modinfo() { case \"$*\" in\n"
                 f"    *'-F version '*nvidia_rs_modeset_bridge.ko) echo '{bridge_release}' ;;\n"
@@ -85,14 +90,17 @@ class DesktopInstallModules(unittest.TestCase):
         self.assertEqual(contents, {r: "previous " + r for r in DESKTOP_MODULES})
         self.assertIsNone(signed)
 
-    def test_bridge_of_another_form_stops_before_anything_is_signed_or_replaced(self):
+    def test_bridge_of_another_form_publishes_stage2_alone(self):
         # A bridge built for a driver profile (615.71.09) shares the output path; the 580 Stage 1 entry would refuse
-        # it at boot, so the 580 install refuses it first, with the earlier modules and entries left as they were.
+        # it at boot, but Stage 2 does not load it: the 580 install signs and installs the rest without it (the
+        # earlier bridge goes only after the menu no longer offers Stage 1, past the depmod stub here).
+        bridge = "modeset_bridge/nvidia_rs_modeset_bridge.ko"
         result, contents, signed = self.exercise(bridge_release="615.71.09")
-        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.returncode, 85, result.stderr)  # stopped at the depmod stub
         self.assertIn("built for 615.71.09, not a 580 release", result.stderr)
-        self.assertEqual(contents, {r: "previous " + r for r in DESKTOP_MODULES})
-        self.assertIsNone(signed)
+        self.assertIn("only the Stage 2 entry is published", result.stderr)
+        self.assertEqual(contents, {r: ("previous " if r == bridge else "updated ") + r for r in DESKTOP_MODULES})
+        self.assertCountEqual([Path(p).name for p in signed], [Path(r).name for r in DESKTOP_MODULES if r != bridge])
 
     def test_complete_build_signs_and_installs_the_same_modules(self):
         result, contents, signed = self.exercise()

@@ -509,7 +509,7 @@
   {
    "section": "functions",
    "id": "function:rpcRmApiControl_GSP",
-   "text": "`rpcRmApiControl_GSP` body changed (src/nvidia/src/kernel/vgpu/rpc.c); cited in src/nvidia/src/gpu/gsp_pointer_controls.rs, src/nvidia/src/vgpu_mediator.rs",
+   "text": "`rpcRmApiControl_GSP` body changed (src/nvidia/src/kernel/vgpu/rpc.c); cited in src/nvidia/kernel/gsp_bringup.rs, src/nvidia/src/gpu/gsp_pointer_controls.rs, src/nvidia/src/vgpu_mediator.rs",
    "blocking": true,
    "detail": "",
    "evidence": "0573e784e00b6d0f"

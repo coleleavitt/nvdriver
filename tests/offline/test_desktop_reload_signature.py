@@ -31,8 +31,9 @@ modinfo() {
 }
 '''
 # The bridge/core pair check reads real modules (tests/offline/test_check_module_pair.py, test_desktop_reload_pair.py);
-# the empty files here pass it.
-PAIR_PASSES = "python3() { return 0; }\n"
+# the empty files here pass it. Only that check is stubbed: the release check still reads the profile registry
+# (driver_profile.py, tools/desktop_release.sh), and a stub that answered it too would leave no release supported.
+PAIR_PASSES = 'python3() { case "$*" in *check_module_pair.py*) return 0 ;; esac; command python3 "$@"; }\n'
 
 
 def stage1(arguments):
