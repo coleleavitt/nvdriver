@@ -106,7 +106,10 @@ int nv_rs_sleep_buffer_alloc(struct nv_rs_pci *pci, u64 bytes, void **out)
 		c->dma = dma_map_page(b->dev, c->page, 0, PAGE_SIZE << order, DMA_BIDIRECTIONAL);
 		if (dma_mapping_error(b->dev, c->dma)) {
 			__free_pages(c->page, order);
-			goto fail;
+			if (!order)
+				goto fail;
+			--order; /* a bounce buffer takes less than 2 MiB */
+			continue;
 		}
 		++b->count;
 		left -= PAGE_SIZE << order;

@@ -4557,7 +4557,7 @@ impl Ga10xGpu {
     fn sleep_register(&mut self, ids: [u32; 3], gcoff: bool, heap_end: u64, object: u32) -> Result<(), i32> {
         use nv_rs_core::gpu::gsp_sleep;
         let [client, device, subdevice] = ids;
-        // NV0080_CTRL_CMD_FB_GET_COMPBIT_STORE_INFO, `Size` first; stock saves the store when GCOFF is supported
+        // NV0080_CTRL_CMD_FB_GET_COMPBIT_STORE_INFO, `Size` first; stock saves the store when RTD3 GCOFF is supported
         let mut store = [0u8; 80];
         if gcoff && self.rm_control_with_copyback(client, device, 0x0080_1306, &mut store)? != (0, true) {
             return Err(EIO);
@@ -4579,7 +4579,7 @@ impl Ga10xGpu {
         let released = self.rm_free(client, subdevice, object);
         let code = |r: Result<u32, i32>| r.map_or_else(|e| e as u64, u64::from);
         ga10x_gsp::note(self.pci, b"sleep: FBSR_INIT, free (status or errno)\0", code(init), code(released), 0, 0);
-        if init? == 0 { Ok(()) } else { Err(EIO) }
+        if init? == 0 && released? == 0 { Ok(()) } else { Err(EIO) }
     }
 
     /// [`Self::sleep_register`] once the GPU is up.

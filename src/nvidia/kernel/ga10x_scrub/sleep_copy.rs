@@ -115,8 +115,8 @@ struct Asleep(core::cell::UnsafeCell<Option<(u32, Saved)>>);
 unsafe impl Sync for Asleep {}
 static ASLEEP: Asleep = Asleep(core::cell::UnsafeCell::new(None));
 
-/// Pauses the programs, saves all video memory and lets GSP-RM save itself. On an error the programs go on, except when
-/// GSP-RM did not stop properly: then the GPU has to be torn down.
+/// Pauses the programs, saves all video memory and lets GSP-RM save itself. After an error the GPU has to be torn down,
+/// which ends the programs.
 #[inline(never)]
 fn save(g: &mut Ga10xGpu) -> Result<Saved, i32> {
     let (base, last, floor) = (g.mem.client_base, g.mem.client_last, g.mem.int_floor);

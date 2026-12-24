@@ -108,12 +108,19 @@ int main(void) {
     /* not without a program, and not when the save fails */
     TORN_DOWN((sleep_save_vram = true, ac = false, in_use = false));
     TORN_DOWN((sleep_save_vram = true, ac = false, save_result = -EIO));
-    /* the GPU does not power on, or its state does not return: it starts anew */
+    /* its state does not return: it starts anew */
+    reset(); sleep_save_vram = true; ac = false;
+    assert(nv_rs_pmops_suspend(&pdev.dev) == 0 && asleep);
+    restore_error = -EIO;
+    assert(nv_rs_pmops_resume(&pdev.dev) == 0 && !asleep && teardowns == 1 && resumes == 1);
+    /* the GPU does not power on: its state stays for a second try, and only then it starts anew */
     for (int i = 0; i < 2; ++i) {
         reset(); sleep_save_vram = true; ac = false;
         assert(nv_rs_pmops_suspend(&pdev.dev) == 0 && asleep);
-        if (i) power_error = -EIO; else restore_error = -EIO;
-        assert(nv_rs_pmops_resume(&pdev.dev) == 0 && !asleep && teardowns == 1 && resumes == 1);
+        power_error = -EIO;
+        assert(nv_rs_pmops_resume(&pdev.dev) == -EIO && asleep && teardowns == 0);
+        if (i) power_error = 0;
+        assert(nv_rs_pm_quiesce(&pdev.dev, NULL) == 0 && !asleep && !mappings_away && teardowns == !i && resumes == !i);
     }
     /* before the freeze: only for a GPU that will be saved; after the suspend the programs have it back */
     reset(); quiesces = 0; gets_idle = true;
@@ -121,6 +128,9 @@ int main(void) {
     sleep_save_vram = true;
     assert(nv_rs_pm_quiesce(&pdev.dev, &pdev) == 0 && quiesces == 1 && mappings_away);
     assert(nv_rs_pm_quiesce(&pdev.dev, NULL) == 0 && quiesces == 1 && !mappings_away);
+    /* a GPU that does not get idle keeps its programs running and does not stop the suspend */
+    gets_idle = false;
+    assert(nv_rs_pm_quiesce(&pdev.dev, &pdev) == 0 && quiesces == 2 && !mappings_away);
     /* neither the saved state nor a teardown: no success */
     reset(); sleep_save_vram = true; ac = false;
     assert(nv_rs_pmops_suspend(&pdev.dev) == 0 && asleep);
@@ -140,7 +150,7 @@ class S2idleKeepGpu(unittest.TestCase):
         source = (ROOT / "kernel-open/nvidia/pci_driver.c").read_text()
         functions = [
             re.search(rf"^static \w+ {name}\(.*?^}}\n", source, re.S | re.M).group(0)
-            for name in ("nv_rs_pm_session_alive", "nv_rs_pm_stays_on", "nv_rs_pm_can_save", "nv_rs_pm_quiesce", "nv_rs_pm_saved", "nv_rs_pm_wake_saved", "nv_rs_pmops_suspend", "nv_rs_pmops_resume")
+            for name in ("nv_rs_pm_session_alive", "nv_rs_pm_stays_on", "nv_rs_pm_can_save", "nv_rs_pm_saved", "nv_rs_pm_wake_saved", "nv_rs_pm_quiesce", "nv_rs_pmops_suspend", "nv_rs_pmops_resume")
         ]
         with tempfile.TemporaryDirectory() as directory:
             program = Path(directory, "test")

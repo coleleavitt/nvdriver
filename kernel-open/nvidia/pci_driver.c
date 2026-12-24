@@ -955,19 +955,60 @@ static bool nv_rs_pm_can_save(struct pci_dev *pdev, struct nv_rs_gpu_owner *owne
            nv_rs_pm_session_alive(pdev, owner);
 }
 
+/* Saves the video memory and the GSP-RM state of a GPU that a program uses (sleep_save_vram). When this fails the GPU is
+ * torn down as in every other suspend. */
+static bool nv_rs_pm_saved(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner)
+{
+    u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
+    int error;
+
+    if (!nv_rs_pm_can_save(pdev, owner))
+        return false;
+    nv_rs_modeset_notify_suspend(gpu_id);
+    error = nv_rs_ga10x_sleep_save(gpu_id);
+    if (error)
+        dev_warn(&pdev->dev, "video memory not saved (%d): the sleep ends the programs that use the GPU\n", error);
+    return error == 0;
+}
+
+/* The counterpart: what was saved returns, or the GPU starts anew without its programs. A GPU that does not power on is
+ * left asleep the first time, and nv_rs_pm_quiesce() tries again when the whole system is up. */
+static int nv_rs_pm_wake_saved(struct device *dev, struct pci_dev *pdev, struct nv_rs_gpu_owner *owner, bool last)
+{
+    u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
+    int error = nv_rs_pm_power_on_and_verify(dev, pdev, owner, nv_rs_gpu_owner_state(owner), gpu_id,
+                                             NV_RS_PM_QUARANTINE_NONE, NULL);
+
+    if (error && !last)
+        return error;
+    if (nv_rs_ga10x_sleep_restore(gpu_id, error == 0) == 0) {
+        nv_rs_modeset_notify_resume(gpu_id);
+        return 0;
+    }
+    dev_err(dev, "the saved GPU state did not return: restarting the GPU without its programs\n");
+    if (nv_rs_pm_do_suspend(dev, NV_RS_PM_ACTION_STANDBY))
+        return -EIO;
+    return nv_rs_pm_do_resume(dev) ? -EIO : 0;
+}
+
 /* Around a suspend, while the programs are not frozen: before it, lets their GPU work end; after it, gives them the GPU
- * back in case the suspend stopped before the GPU's turn. */
+ * back in case the suspend stopped before the GPU's turn. The kernel does not tell yet which suspend it will be, so this
+ * also runs before one that leaves the GPU powered (s2idle_keep_gpu). */
 static int nv_rs_pm_quiesce(struct device *dev, void *prepare)
 {
     struct pci_dev *pdev = to_pci_dev(dev);
+    u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
     struct nv_rs_gpu_owner *owner;
 
     device_lock(dev);
     owner = pci_get_drvdata(pdev);
-    if (owner && !prepare)
-        nv_rs_rmapi_pause_user_mappings(nv_rs_pdev_gpu_id(pdev), false);
-    else if (owner && nv_rs_pm_can_save(pdev, owner) && !nv_rs_ga10x_sleep_quiesce(nv_rs_pdev_gpu_id(pdev)))
+    if (owner && !prepare) {
+        if (nv_rs_ga10x_asleep(gpu_id))
+            (void)nv_rs_pm_wake_saved(dev, pdev, owner, true);
+        nv_rs_rmapi_pause_user_mappings(gpu_id, false);
+    } else if (owner && nv_rs_pm_can_save(pdev, owner) && !nv_rs_ga10x_sleep_quiesce(gpu_id)) {
         dev_warn(dev, "the GPU did not get idle: a program that uses it may hang after the sleep\n");
+    }
     device_unlock(dev);
     return 0;
 }
@@ -985,39 +1026,6 @@ static int nv_rs_pm_notify(struct notifier_block *block, unsigned long event, vo
 
 static struct notifier_block nv_rs_pm_notifier = { .notifier_call = nv_rs_pm_notify };
 
-/* Saves the video memory and the GSP-RM state of a GPU that a program uses (sleep_save_vram). When this fails the GPU is
- * torn down as in every other suspend. */
-static bool nv_rs_pm_saved(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner)
-{
-    u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
-    int error;
-
-    if (!nv_rs_pm_can_save(pdev, owner))
-        return false;
-    nv_rs_modeset_notify_suspend(gpu_id);
-    error = nv_rs_ga10x_sleep_save(gpu_id);
-    if (error)
-        dev_warn(&pdev->dev, "video memory not saved (%d): the sleep ends the programs that use the GPU\n", error);
-    return error == 0;
-}
-
-/* The counterpart: what was saved returns, or the GPU starts anew without its programs. */
-static int nv_rs_pm_wake_saved(struct device *dev, struct pci_dev *pdev, struct nv_rs_gpu_owner *owner)
-{
-    u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
-    int error = nv_rs_pm_power_on_and_verify(dev, pdev, owner, nv_rs_gpu_owner_state(owner), gpu_id,
-                                             NV_RS_PM_QUARANTINE_NONE, NULL);
-
-    if (nv_rs_ga10x_sleep_restore(gpu_id, error == 0) == 0) {
-        nv_rs_modeset_notify_resume(gpu_id);
-        return 0;
-    }
-    dev_err(dev, "the saved GPU state did not return: restarting the GPU without its programs\n");
-    if (nv_rs_pm_do_suspend(dev, NV_RS_PM_ACTION_STANDBY))
-        return -EIO;
-    return nv_rs_pm_do_resume(dev) ? -EIO : 0;
-}
-
 static int nv_rs_pmops_suspend(struct device *dev)
 {
     struct pci_dev *pdev = to_pci_dev(dev);
@@ -1032,7 +1040,7 @@ static int nv_rs_pmops_suspend(struct device *dev)
         int error = nv_rs_pm_enter_d3hot(pdev, false);
 
         if (error)
-            (void)nv_rs_pm_wake_saved(dev, pdev, owner);
+            (void)nv_rs_pm_wake_saved(dev, pdev, owner, false);
         return error;
     }
     return nv_rs_pm_do_suspend(dev, NV_RS_PM_ACTION_STANDBY);
@@ -1044,7 +1052,7 @@ static int nv_rs_pmops_resume(struct device *dev)
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
 
     if (owner && nv_rs_ga10x_asleep(nv_rs_pdev_gpu_id(pdev)))
-        return nv_rs_pm_wake_saved(dev, pdev, owner);
+        return nv_rs_pm_wake_saved(dev, pdev, owner, false);
     /* A GPU that stayed on needs no resume, unless it was lost meanwhile: then it ends as in a suspend. */
     if (owner && !nv_rs_gpu_pm_is_suspended(nv_rs_gpu_owner_state(owner)) &&
         nv_rs_gpu_owner_runtime_active(owner) && !nv_rs_pm_session_alive(pdev, owner)) {
