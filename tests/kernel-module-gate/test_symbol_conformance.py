@@ -191,6 +191,14 @@ class TestSymbolConformance(unittest.TestCase):
         self.assertFalse(result["checks"]["r620_access_bits_handlers_wired"])
         self.assertEqual(set(result["missing_access_bits_handlers"]), set(uvm_check.R620_ACCESS_BITS_HANDLERS))
 
+    def test_r620_bridge_must_not_export_the_r580_only_symbols(self) -> None:
+        data = self._uvm_base_inputs()
+        data["expected_symbol_count"] = 79
+        check = "r580_only_symbols_not_exported"
+        self.assertTrue(uvm_check.evaluate_conformance(**data)["checks"][check])
+        data["bridge_symvers"]["nvUvmInterfaceRegisterUvmCallbacks"] = "0x00000000"
+        self.assertFalse(uvm_check.evaluate_conformance(**data)["checks"][check])
+
     def test_stock_imports_require_access_bits_even_when_exact_checks_are_skipped(self) -> None:
         inputs = self._uvm_base_inputs(modversions=False)
         inputs["stock_uvm_und"].update(uvm_check.R620_ACCESS_BITS_SYMBOLS)

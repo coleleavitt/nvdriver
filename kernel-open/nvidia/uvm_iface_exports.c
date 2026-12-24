@@ -11,6 +11,7 @@
 #include <linux/types.h>
 
 extern u32 nv_rs_uvm_iface_register_uvm_callbacks(size_t ops_cookie);
+extern u32 nv_rs_uvm_iface_abi_word(void);
 extern void nv_rs_uvm_iface_deregister_uvm_ops(void);
 extern u32 nv_rs_uvm_iface_register_gpu(const u8 *uuid, void *out_info);
 extern void nv_rs_uvm_iface_unregister_gpu(const u8 *uuid);
@@ -59,7 +60,7 @@ extern u32 nv_rs_uvm_iface_dup_memory(u64 device, u32 user_client, u32 user_memo
 extern u32 nv_rs_uvm_iface_free_duped_handle(u64 device, u32 duped_handle);
 extern u32 nv_rs_uvm_iface_memory_cpu_map(u64 va_space, u64 gpu_va, u64 length, u64 *cpu_ptr_out);
 extern u32 nv_rs_uvm_iface_memory_cpu_unmap(u64 va_space, u64 cpu_ptr);
-extern u32 nv_rs_uvm_iface_retain_channel(u64 va_space, u32 user_client, u32 user_channel, u64 *retained_out, u64 *inst_base_out, u32 *runlist_out, u32 *chid_out, u32 *tsg_id_out, u32 *engine_type_out, u64 *ctx_vram_out, u64 *ctx_size_out, u8 *uuid_out);
+extern u32 nv_rs_uvm_iface_retain_channel_instance(u64 va_space, u32 user_client, u32 user_channel, u64 *retained_out, u64 *inst_base_out, u32 *runlist_out, u32 *chid_out, u32 *tsg_id_out, u32 *engine_type_out, u64 *ctx_vram_out, u64 *ctx_size_out, u8 *uuid_out, u64 *bar0_out, volatile u32 **work_token_out, u32 *doorbell_offset_out, u32 *sysmem_out, u32 *in_subctx_out, u32 *subctx_id_out, u32 *tsg_max_subctx_out);
 extern u32 nv_rs_uvm_iface_bind_channel_resources(u64 retained_channel, const u32 *resource_ids, const u64 *resource_vas, u32 count);
 extern u32 nv_rs_uvm_iface_stop_channel(u64 retained_channel, bool immediate);
 extern u32 nv_rs_uvm_iface_release_channel(u64 retained_channel);
@@ -156,7 +157,7 @@ EXPORT_SYMBOL(nv_rs_uvm_iface_dup_memory);
 EXPORT_SYMBOL(nv_rs_uvm_iface_free_duped_handle);
 EXPORT_SYMBOL(nv_rs_uvm_iface_memory_cpu_map);
 EXPORT_SYMBOL(nv_rs_uvm_iface_memory_cpu_unmap);
-EXPORT_SYMBOL(nv_rs_uvm_iface_retain_channel);
+EXPORT_SYMBOL(nv_rs_uvm_iface_retain_channel_instance);
 EXPORT_SYMBOL(nv_rs_uvm_iface_bind_channel_resources);
 EXPORT_SYMBOL(nv_rs_uvm_iface_stop_channel);
 EXPORT_SYMBOL(nv_rs_uvm_iface_release_channel);
@@ -193,3 +194,4 @@ EXPORT_SYMBOL(nv_rs_uvm_iface_access_bits_buf_dump);
 EXPORT_SYMBOL(nv_rs_uvm_iface_access_bits_buf_push_hw_word);
 EXPORT_SYMBOL(nv_rs_uvm_iface_register_uvm_events);
 EXPORT_SYMBOL(nv_rs_uvm_iface_deregister_uvm_events);
+EXPORT_SYMBOL(nv_rs_uvm_iface_abi_word);

@@ -359,6 +359,13 @@ struct Post {
     command: [u8; 4],
 }
 
+#[derive(Clone, Copy, Debug)]
+enum SetFault {
+    Reject,
+    Short,
+    Irregular,
+}
+
 struct PmuIo<'a, 'b> {
     state: &'a State,
     parts: Parts,
@@ -384,6 +391,9 @@ struct PmuIo<'a, 'b> {
     pwm_on_message: Option<(u32, u32)>,
     auto_replied: usize,
     set_rpcs: Vec<u32>,
+    set_fault: Option<(u32, SetFault)>,
+    voltage_gets: usize,
+    irregular_voltage_get: bool,
     fail_on_func: Option<u8>,
     fw_on_func: Option<(u8, u8)>,
     number: u16,
@@ -476,6 +486,9 @@ impl<'a, 'b> PmuIo<'a, 'b> {
             pwm_on_message: None,
             auto_replied: 0,
             set_rpcs: Vec::new(),
+            set_fault: None,
+            voltage_gets: 0,
+            irregular_voltage_get: false,
             fail_on_func: None,
             fw_on_func: None,
             number: 1,
@@ -578,9 +591,13 @@ impl<'a, 'b> PmuIo<'a, 'b> {
     }
 
     fn reply_frame(&mut self, seq: u8) -> [u8; MESSAGE_ELEMENT as usize] {
+        self.reply_frame_with_flags(seq, 0)
+    }
+
+    fn reply_frame_with_flags(&mut self, seq: u8, flags: u8) -> [u8; MESSAGE_ELEMENT as usize] {
         let num = self.number;
         self.number += 1;
-        custom_msg(0x0f, 24, 20, 0x0f, 4, seq, 0, num)
+        custom_msg(0x0f, 24, 20, 0x0f, 4, seq, flags, num)
     }
 
     fn enqueue_reply(&mut self, seq: u8) {
@@ -605,6 +622,17 @@ impl<'a, 'b> PmuIo<'a, 'b> {
                 self.rail_set_posts.len() == *ordinal && self.rail_set_posts.last() == self.posts.last().map(|post| &post.seq)
             })
             .map_or(self.mode, |(_, mode)| mode)
+    }
+
+    fn fault_for_set(&self, target: Option<u32>) -> Option<SetFault> {
+        self.set_fault
+            .filter(|&(fault_uv, _)| Some(fault_uv) == target)
+            .map(|(_, fault)| fault)
+    }
+
+    fn is_voltage_get(&self, req: usize) -> bool {
+        self.surface[req + 1] == pmu_volt::UNIT_VOLT
+            && self.surface[req + 2] == pmu_volt::FUNC_VOLT_RAIL_GET_VOLTAGE
     }
 
     fn volt_set_target(&self, req: usize) -> Option<u32> {
@@ -635,7 +663,12 @@ impl Io for PmuIo<'_, '_> {
             let start = queue_off + prev * COMMAND_ELEMENT;
             let req = (start + REQUEST_OFFSET) as usize;
             let func = self.surface[req + 2];
-            if self.mode == Mode::Reject || self.fail_on_func == Some(func) {
+            let set_target = self.volt_set_target(req);
+            let set_fault = self.fault_for_set(set_target);
+            if self.mode == Mode::Reject
+                || self.fail_on_func == Some(func)
+                || matches!(set_fault, Some(SetFault::Reject))
+            {
                 return Err(pmu_fbq::INVALID_STATE);
             }
             let seq = self.surface[start as usize + 0xb];
@@ -648,13 +681,16 @@ impl Io for PmuIo<'_, '_> {
                     self.surface[req + 0x11],
                 ],
             });
+            if self.is_voltage_get(req) {
+                self.voltage_gets += 1;
+            }
             if self.is_rail_group(req) && self.surface[req + 0x11] == 0 {
                 self.rail_set_posts.push(seq);
             }
             if matches!(self.posted_reply_mode(), Mode::Silent | Mode::Before) {
                 self.auto_replied = self.posts.len();
             }
-            if let Some(target) = self.volt_set_target(req) {
+            if let Some(target) = set_target {
                 self.set_rpcs.push(target);
             }
         }
@@ -715,7 +751,6 @@ impl Io for PmuIo<'_, '_> {
         self.auto_replied = self.posts.len();
         let idx = (self.regs[&LPQ_HEAD] + ELEMENTS - 1) % ELEMENTS;
         let at = (LPQ_OFFSET + idx * COMMAND_ELEMENT + REQUEST_OFFSET) as usize;
-        let unit = self.surface[at + 1];
         let func = self.surface[at + 2];
         let copy_out = self.surface[at + 0x11];
         self.surface[at + 5] = if let Some((target_func, fw)) = self.fw_on_func {
@@ -725,9 +760,11 @@ impl Io for PmuIo<'_, '_> {
         } else {
             0
         };
-        if unit == pmu_volt::UNIT_VOLT && func == pmu_volt::FUNC_VOLT_RAIL_GET_VOLTAGE {
+        let is_voltage_get = self.is_voltage_get(at);
+        let set_target = self.volt_set_target(at);
+        if is_voltage_get {
             self.surface[at + 16..at + 20].copy_from_slice(&self.live_uv.to_le_bytes());
-        } else if let Some(target) = self.volt_set_target(at) {
+        } else if let Some(target) = set_target {
             self.live_uv = target;
         } else if self.is_rail_group(at) && copy_out == 1 {
             let entry = BASE as usize + HDR;
@@ -747,7 +784,13 @@ impl Io for PmuIo<'_, '_> {
             self.number += 1;
             self.enqueue_raw(&frame);
         } else {
-            self.enqueue_reply(seq);
+            let fault = self.fault_for_set(set_target);
+            let short = matches!(fault, Some(SetFault::Short));
+            let irregular = matches!(fault, Some(SetFault::Irregular))
+                || (is_voltage_get && self.irregular_voltage_get);
+            let mut frame = self.reply_frame_with_flags(seq, if short { 2 } else { 0 });
+            frame[0xe] ^= u8::from(irregular);
+            self.enqueue_raw(&frame);
         }
         match self.claim_loss_on_reply {
             Some(ClaimLoss::Revoked) => self.space.revoke_surface_claims(),
@@ -1827,5 +1870,50 @@ fn voltage_load_validates_pwm_before_service_and_after_retirement() {
                 }
             });
         }
+    }
+}
+
+#[test]
+fn strict_get_rejects_irregular_full_copy() {
+    let state = State::default();
+    let rpc = RefCell::new([0; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
+    let mut io = PmuIo::started(&state, &rpc);
+
+    assert_eq!(
+        runtime_pmu_volt_get_live_uv_status(&mut io, 0),
+        (0, Some(800_000))
+    );
+    io.irregular_voltage_get = true;
+    assert_eq!(
+        runtime_pmu_volt_get_live_uv_status(&mut io, 0),
+        (pmu_fbq::INVALID_STATE.0, None)
+    );
+    assert_eq!(io.voltage_gets, 2);
+}
+
+#[test]
+fn startup_requires_clean_set_replies_and_retains_only_published_debt() {
+    for (fault, expected_upper, expected_verified, expected_posts) in [
+        (SetFault::Reject, 825_000, Some(825_000), &[825_000][..]),
+        (SetFault::Short, 850_000, None, &[825_000, 850_000][..]),
+        (SetFault::Irregular, 850_000, None, &[825_000, 850_000][..]),
+    ] {
+        reset_logs();
+        let state = State::default();
+        let rpc = RefCell::new([0; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
+        let mut io = PmuIo::started(&state, &rpc);
+        io.set_fault = Some((850_000, fault));
+
+        // A mistaken success would post a third SET even though the fixture's PWM stays flat.
+        let startup = runtime_pmu_volt_init_and_scale(&mut io, 875_000);
+        assert_eq!(scale_logs().last().unwrap().2, 0x40, "{fault:?}");
+        assert!(startup.loaded, "{fault:?}");
+        assert!(!startup.raised, "{fault:?}");
+        assert!(startup.volt_ambig_or_changed, "{fault:?}");
+        assert_eq!(startup.orig_uv, 800_000, "{fault:?}");
+        assert_eq!(startup.rollback_uv, expected_upper, "{fault:?}");
+        assert_eq!(startup.verified_uv, expected_verified, "{fault:?}");
+        assert_eq!(io.set_rpcs, expected_posts, "{fault:?}");
+        assert_eq!(io.voltage_gets, 1, "{fault:?}");
     }
 }

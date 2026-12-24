@@ -31591,6 +31591,17 @@ fn gp100_offers_no_core_voltage_before_a_reading() {
     }
 }
 
+#[test]
+fn only_gv100_reads_an_unconfirmed_voltage_from_its_rail_pwm() {
+    let pwm = |off| if off == 0x2_0340 { 0xa0 } else { 0x43 };
+    let facts = |boot0| GpuFacts::new(boot0, 0x1db1_10de, 0, 0xa1);
+    assert_eq!(facts(0x1400_00a1).gv100_rail_pwm_uv(pwm), Some(718_750));
+    assert_eq!(facts(0x1400_00a1).gv100_rail_pwm_uv(|_| u32::MAX), Some(0));
+    let unsettled = |off| if off == 0x2_0340 { 0xa0 } else { 0x8000_0043 };
+    assert_eq!(facts(0x1400_00a1).gv100_rail_pwm_uv(unsettled), Some(0));
+    assert_eq!(facts(0x1300_00a1).gv100_rail_pwm_uv(pwm), None);
+}
+
 /// Stock 580.178.04 `0x20803001` reply (48 bytes, zeroed request) on a Quadro RTX 6000 (TU102,
 /// 10de:1e30) with no NVLink bridge [O].
 const TU102_STOCK_NVLINK_CAPS: &str = "\

@@ -1013,7 +1013,7 @@ class TestNodeLockOrder(unittest.TestCase):
     def test_a_guard_before_rm_read(self):
         checked, offenders = check_read_order(self.source)
         required = set(SETUP) | {
-            "dup_memory", "retain_channel", "get_external_alloc_ptes",
+            "dup_memory", "retain_channel_instance", "get_external_alloc_ptes",
             "get_external_alloc_phys_addrs",
         }
         self.assertFalse(required - checked, f"Missing RM reads in {sorted(required - checked)}")

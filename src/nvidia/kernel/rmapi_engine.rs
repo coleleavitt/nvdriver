@@ -22235,7 +22235,9 @@ mod tests {
             objects: &[(u32, u32, u32)],
         ) -> nv_rs_core::uvm::interface_dispatch::BridgeOwner {
             use nv_rs_core::rmapi::server::{Alloc, Caller, NoObjects};
-            let caller = Caller { owner: 1, pid: 0, admin: true, gpu_access: 1, pinned: false };
+            // The process the kernel-unit `nv_rs_os_tgid` names, so a bridge call made here may use the client.
+            let pid = std::process::id();
+            let caller = Caller { owner: 1, pid, admin: true, gpu_access: 1, pinned: false };
             let mut root = Alloc { root: client, parent: 0, new: client, class: 0x41, flags: 0 };
             assert_eq!(node.server.alloc(&caller, &mut root, false, &mut [], &mut NoObjects), status::OK);
             for &(parent, handle, class) in objects {
@@ -22243,9 +22245,9 @@ mod tests {
                 node.server.alloc_internal_resource(client, parent, &mut handle, class).unwrap();
             }
             nv_rs_core::uvm::interface_dispatch::BridgeOwner {
-                pid: 0,
+                pid,
                 admin: true,
-                client_pid: 0,
+                client_pid: pid,
                 object_id: 0,
             }
         }
@@ -23933,7 +23935,11 @@ mod tests {
     #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
     #[test]
     fn uvm_bind_channel_resources_ffi_rejects_system_root_before_context_binding() {
-        use crate::uvm_interface_ffi::{nv_rs_uvm_iface_bind_channel_resources, test_iface_registry};
+        use crate::uvm_interface_ffi::{
+            nv_rs_uvm_iface_bind_channel_resources, nv_rs_uvm_iface_retain_channel_instance,
+            test_iface_registry,
+        };
+        use core::ptr::null_mut;
         use nv_rs_core::uvm::interface_dispatch::NV_ERR_NOT_SUPPORTED;
 
         use nv_rs_core::rmapi::{
@@ -23970,10 +23976,23 @@ mod tests {
             unsafe { nv_rs_uvm_iface_bind_channel_resources(channel, &1, &0x4000, 1) },
             NV_ERR_NOT_SUPPORTED.0
         );
+        // Neither channel table holds this handle, so there is nothing to submit through. Only the
+        // 620 layouts tell stock UVM otherwise; there the retain fails and leaves no handle.
+        let (mut retained, mut token) = (0, null_mut());
+        let st = unsafe {
+            nv_rs_uvm_iface_retain_channel_instance(
+                vas, client, dev, &mut retained, null_mut(), null_mut(), null_mut(), null_mut(), null_mut(), null_mut(), null_mut(),
+                null_mut(), null_mut(), &mut token, null_mut(), null_mut(), null_mut(), null_mut(), null_mut(),
+            )
+        };
+        let refused = cfg!(nv_rs_uvm_abi_620);
+        assert_eq!(st, if refused { status::INVALID_CHANNEL.0 } else { status::OK.0 });
+        assert_eq!(retained == 0, refused);
+        assert!(token.is_null());
         // A handle stored by a caller the server does not let share the object is refused first.
         let stranger = unsafe {
             test_iface_registry()
-                .retain_channel(vas, client, dev, nv_rs_core::uvm::interface_dispatch::BridgeOwner::default())
+                .retain_channel(vas, client, dev, nv_rs_core::uvm::interface_dispatch::BridgeOwner { pid: 0, admin: false, ..owner })
                 .unwrap()
         };
         assert_eq!(

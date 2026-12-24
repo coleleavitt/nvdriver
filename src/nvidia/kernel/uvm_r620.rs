@@ -608,7 +608,13 @@ pub(crate) fn channel_retained(g: &mut Ga10xGpu, client: u32, object: u32, va_sp
     // SAFETY: a non-null `svc` is this GPU's live `Service`, a heap allocation of its own (not borrowed through `g`);
     // UVM's registration runs under the RM API node lock, which the poll worker and teardown also hold, so this
     // borrow is unique.
-    let entered = unsafe { &mut (*svc).table }.insert(token, entry, gr);
+    let table = unsafe { &mut (*svc).table };
+    let replaced_gr = table.replaces_gr(token, &entry);
+    let entered = table.insert(token, entry, gr);
+    if replaced_gr {
+        // the replaced channel's release finds no entry, and its instance block may then be another channel's
+        flush_buffer(g, svc);
+    }
     if !entered {
         ga10x_gsp::error(
             g.pci,
@@ -645,16 +651,23 @@ pub(crate) fn channel_released(gpu_id: u32, va_space: u64, token: u64) {
     }
 }
 
-/// RM freed the channel `token`: its entry leaves `g`'s instance table before its instance block can be another
-/// channel's, whichever GPU VA space registered it; for a GR channel the replayable buffer is flushed then, as at
-/// UVM's release ([`channel_released`]).
+/// RM freed one channel whose `(client, handle)` a newer channel may since have reused (its deferred
+/// release completing after the reuse): only this channel's own registration — the entry for its instance
+/// block — leaves, so the newer channel's instance-table entry under the same token stays findable.
 #[inline(never)]
-pub(crate) fn channel_gone(g: &mut Ga10xGpu, token: u64) {
+pub(crate) fn channel_gone_registration(
+    g: &mut Ga10xGpu,
+    token: u64,
+    aperture: nv_rs_core::uvm::r620_faults::Aperture,
+    inst_ptr: u64,
+) {
     let svc = g.uvm_r620.svc;
     if svc.is_null() {
         return;
     }
-    if let Some((_, true)) = unsafe { &mut (*svc).table }.remove(token) {
+    if let Some((_, true)) =
+        unsafe { &mut (*svc).table }.remove_registration_inst(token, aperture, inst_ptr)
+    {
         flush_buffer(g, svc);
     }
 }
@@ -755,5 +768,34 @@ pub(crate) fn abandon(g: &mut Ga10xGpu) {
     if r.poll_on {
         r.poll_on = false;
         crate::uvm_node::fault_poll_r620_abandon();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A channel that reuses the handles of a GR channel UVM still retains replaces its entry: the flush that the old
+    /// channel's release can no longer trigger is owed at once.
+    #[test]
+    fn a_reused_gr_token_owes_the_old_channels_flush() {
+        crate::ga10x_objects::tests::with_ram_backed_test_gpu(0x0007_0093, 0x8a0_0000, 64, false, |g| {
+            // SAFETY: ServiceState, Work and InstanceTable are valid all-zero (as in `link`).
+            let svc = Heap::into_raw(unsafe { Heap::<Service>::zeroed() }.unwrap());
+            g.uvm_r620.svc = svc;
+            crate::ga10x_objects::seed_test_group_channel(g, 1, 2, 0x10_0000);
+            assert!(channel_retained(g, 1, 2, 0xa000));
+            // SAFETY: `svc` stays allocated until the end of this test, which holds the only access to it.
+            assert!(unsafe { !(*svc).st.flush_owed }, "first registration");
+            crate::ga10x_objects::seed_test_group_channel(g, 1, 2, 0x11_0000);
+            assert!(channel_retained(g, 1, 2, 0xa000));
+            // SAFETY: as above; `svc` came from `Heap::into_raw` and is not used after the drop.
+            unsafe {
+                assert!((*svc).st.flush_owed);
+                assert_eq!((*svc).table.entries().len(), 1);
+                g.uvm_r620.svc = ptr::null_mut();
+                drop(Heap::from_raw(svc));
+            }
+        });
     }
 }

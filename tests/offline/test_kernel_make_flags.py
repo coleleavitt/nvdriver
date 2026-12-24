@@ -37,7 +37,8 @@ class KernelMakeFlagsTests(unittest.TestCase):
         self.env = dict(os.environ, LC_ALL="C", RUSTC=str(self.compiler),
                         COMPILER_LOG=str(self.log), NV_RS_ARCH="x86_64",
                         KERNEL_OUTPUT=str(root / "headers"))
-        for name in ("MAKEFLAGS", "MFLAGS", "MAKEOVERRIDES"):
+        for name in ("MAKEFLAGS", "MFLAGS", "MAKEOVERRIDES", "TARGET_STOCK_ABI",
+                     "NV_RS_TARGET_STOCK_ABI"):
             self.env.pop(name, None)
 
     def make(self, *args, check=True):
@@ -55,6 +56,30 @@ class KernelMakeFlagsTests(unittest.TestCase):
         before = self.compile_count()
         self.make(self.library, "NV_RS_KERNEL_IBT=1")
         self.assertEqual(self.compile_count(), before)
+
+    def test_target_stock_abi_selects_the_uvm_layouts(self):
+        shutil.copyfile(ROOT / "tools/stock_abi.py", self.root / "tools/stock_abi.py")
+        shutil.copytree(ROOT / "src/nvidia/src/profile", self.root / "src/nvidia/src/profile")
+        probe = self.root / "probe.mk"
+        probe.write_text(f"ROOT := {self.root}\ninclude $(ROOT)/utils.mk\n"
+                         "word:;@echo $(NV_RS_UVM_ABI_620)\n")
+
+        def word(target, name="TARGET_STOCK_ABI"):
+            return subprocess.run(["make", "-s", "-f", str(probe), "word"], cwd=self.root,
+                                  env=dict(self.env, **{name: target}), capture_output=True, text=True)
+
+        # 615 and 621 are driver profiles only the modeset bridge serves: no UVM layouts, no parse error.
+        for target, expected in (("", "0"), ("580", "0"), ("620", "1"), ("620.73.04", "1"),
+                                 ("615", "none"), ("615.71.09", "none"), ("621.73.03", "none")):
+            for name in ("TARGET_STOCK_ABI", "NV_RS_TARGET_STOCK_ABI"):
+                with self.subTest(target=target, name=name):
+                    proc = word(target, name)
+                    self.assertEqual((proc.returncode, proc.stdout.strip()), (0, expected), proc.stderr)
+        for target in ("570", "620.x", "6200"):
+            with self.subTest(target=target):
+                proc = word(target)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("unsupported target stock ABI", proc.stderr)
 
     def test_executable_path_with_spaces(self):
         self.make(self.library, f"RUSTC={self.compiler}")

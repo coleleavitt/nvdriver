@@ -12,6 +12,9 @@ version = "0.1.0"
 [workspace.lints.clippy]
 collapsible_if = "allow"
 
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(nv_rs_uvm_abi_620)"] }
+
 [profile.release]
 panic = "abort"
 codegen-units = 1

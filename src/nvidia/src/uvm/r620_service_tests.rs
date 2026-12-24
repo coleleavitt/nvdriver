@@ -364,6 +364,29 @@ fn the_instance_table_keys_by_token_and_instance() {
     assert!(t.entries().is_empty());
 }
 
+/// A GR entry that a registration replaces (same token or same instance block) owes the buffer flush its own release
+/// can no longer trigger.
+#[test]
+fn a_replaced_gr_entry_owes_the_flush() {
+    let mut t = Box::<InstanceTable>::default();
+    assert!(t.insert(1, entry(0x10_0000, 0xa000), true));
+    assert!(t.insert(2, entry(0x11_0000, 0xa000), false));
+    assert!(t.replaces_gr(1, &entry(0x12_0000, 0xb000)), "same token");
+    assert!(t.replaces_gr(3, &entry(0x10_0000, 0xb000)), "same instance");
+    assert!(!t.replaces_gr(2, &entry(0x12_0000, 0xb000)), "not GR");
+    assert!(
+        !t.replaces_gr(3, &entry(0x12_0000, 0xb000)),
+        "nothing replaced"
+    );
+    // the replaced registration's own release finds nothing
+    assert!(t.insert(1, entry(0x12_0000, 0xb000), true));
+    assert_eq!(
+        t.remove_registration_inst(1, Aperture::Vid, 0x10_0000),
+        None
+    );
+    assert!(t.entry_of(1).is_some());
+}
+
 /// A UVM detach removes its own registration's entry only: after RM freed the channel and a registration in
 /// another GPU VA space entered the reused token (replacing the old entry), the old registration's removal leaves
 /// the newer entry, and the newer registration's own removal takes it.

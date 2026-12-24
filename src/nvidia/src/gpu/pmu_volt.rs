@@ -529,7 +529,8 @@ pub struct PmuVoltInitResult {
     pub volt_ambig_or_changed: bool,
     /// Last voltage confirmed by the PMU (`measured_boot_uv`, updated only after a
     /// `VOLT_SET_VOLTAGE` RPC returns `NvStatus::OK`), or `None` if no live PMU
-    /// reading was obtained. Safe to publish to live hwmon telemetry.
+    /// reading was obtained or a later SET was published without being confirmed: the
+    /// rail may then have moved. Safe to publish to live hwmon telemetry.
     pub verified_uv: Option<u32>,
     /// Upper-bound rail voltage estimate for rollback/recovery (`cur_uv.max(last_submitted_uv)`
     /// when any `VOLT_SET_VOLTAGE` RPC was published to the FBQ, else `boot_uv`).
@@ -561,7 +562,8 @@ pub const fn build_pmu_volt_init_result(
     let raised = volt_loaded && has_boot && set_st == 0 && pwm_increased;
     let volt_ambig_or_changed =
         volt_loaded && has_boot && (set_submitted || cur_uv > boot_uv || pwm_increased);
-    let verified_uv = if volt_loaded && has_boot {
+    let unconfirmed_set = set_submitted && last_submitted_uv > cur_uv;
+    let verified_uv = if volt_loaded && has_boot && !unconfirmed_set {
         Some(cur_uv)
     } else {
         None
@@ -587,8 +589,8 @@ pub const fn build_pmu_volt_init_result(
 
 /// Chooses the voltage (in µV) safe to publish to live hwmon telemetry at startup:
 /// always prefer a live PMU-verified reading; otherwise publish nominal `BOOT_VOLT_UV`
-/// only when no pending rollback estimate is active (leaving hwmon untouched if a
-/// pending recovery record exists so an unverified rollback estimate is never reported).
+/// only when no pending rollback estimate is active (`None` if a pending recovery record
+/// exists: telemetry then reads the rail PWM, never the unverified rollback estimate).
 #[inline]
 pub const fn startup_hwmon_volt_uv(
     verified_uv: Option<u32>,
@@ -2526,29 +2528,29 @@ mod tests {
         );
         assert!(!outcome.raised);
         assert!(outcome.volt_ambig_or_changed);
-        assert_eq!(outcome.verified_uv, Some(830_000));
+        assert_eq!(outcome.verified_uv, None);
         assert_eq!(outcome.rollback_uv, 855_000);
         assert_eq!(outcome.orig_uv, 830_000);
         assert!(outcome.loaded);
         assert_eq!(
             startup_hwmon_volt_uv(outcome.verified_uv, outcome.volt_ambig_or_changed),
-            Some(830_000)
+            None
         );
     }
 
     #[test]
-    fn later_set_timeout_publishes_last_verified_step_and_retains_submitted_for_recovery() {
+    fn later_set_timeout_publishes_no_voltage_and_retains_submitted_for_recovery() {
         // Step 1 (855 mV) returned OK -> `cur_uv = 855_000`; Step 2 (880 mV) timed out
         // after publication -> `last_submitted_uv = 880_000`.
         let outcome =
             build_pmu_volt_init_result(true, Some(830_000), 855_000, 880_000, true, 0x29, true);
         assert!(!outcome.raised);
         assert!(outcome.volt_ambig_or_changed);
-        assert_eq!(outcome.verified_uv, Some(855_000));
+        assert_eq!(outcome.verified_uv, None);
         assert_eq!(outcome.rollback_uv, 880_000);
         assert_eq!(
             startup_hwmon_volt_uv(outcome.verified_uv, outcome.volt_ambig_or_changed),
-            Some(855_000)
+            None
         );
     }
 

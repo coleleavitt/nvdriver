@@ -27,8 +27,11 @@ pub const PAGE_SIZE: u64 = 0x1000;
 pub const PAGE_SIZE_4K: u64 = 0x1000;
 /// Registered GPUs of one VA space (`UVM_PARENT_ID_MAX_GPUS`; no SMC partitions here).
 pub const MAX_GPUS: usize = 32;
-/// `UVM_GPU_CHANNEL_MAX_RESOURCES`.
+/// `UVM_GPU_CHANNEL_MAX_RESOURCES` (13 on 580, 14 on 620).
+#[cfg(not(nv_rs_uvm_abi_620))]
 pub const MAX_CHANNEL_RESOURCES: usize = 13;
+#[cfg(nv_rs_uvm_abi_620)]
+pub const MAX_CHANNEL_RESOURCES: usize = 14;
 /// Capacity `R` of the kernel's UVM file (`kernel/uvm_node.rs` `UvmFile`): ranges, external
 /// mappings and range groups each. The adapter `kvzalloc`s one file per open and refuses a
 /// file over 4 MiB (`uvm_node.c` `nv_rs_uvm_open`).
@@ -3475,6 +3478,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
 
     /// `create_va_range`: the range of a group's buffer is shared by its channels;
     /// otherwise the first hole of the caller's window that fits (`find_va_in_range`).
+    /// Out of line: inlined, it takes `register_channel` past the 1,024-byte frame limit with the 620 layouts.
+    #[inline(never)]
     fn channel_range(
         &mut self,
         backend: &mut impl Backend,

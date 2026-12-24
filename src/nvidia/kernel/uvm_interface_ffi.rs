@@ -1011,6 +1011,20 @@ fn dma_addressable_limit_for_bits(bits: u32) -> Option<u64> {
     Some(u64::MAX >> (64 - bits))
 }
 
+/// ABI word shared with the kernel bridge: 1 when this core was built with
+/// the 620.73.04 UVM layouts (cfg `nv_rs_uvm_abi_620`), else 0. The bridge
+/// refuses to load on a mismatch, so a core rebuilt at one ABI can never be
+/// paired with a bridge built at the other.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn nv_rs_uvm_iface_abi_word() -> u32 {
+    if cfg!(nv_rs_uvm_abi_620) {
+        1
+    } else {
+        0
+    }
+}
+
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_register_uvm_callbacks(ops_cookie: usize) -> u32 {
@@ -2663,7 +2677,7 @@ fn duped_handle_checked(
 
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
+pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel_instance(
     va_space: u64,
     user_client: u32,
     user_channel: u32,
@@ -2676,6 +2690,13 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
     ctx_vram_out: *mut u64,
     ctx_size_out: *mut u64,
     uuid_out: *mut u8,
+    bar0_out: *mut u64,
+    work_token_out: *mut *mut u32,
+    doorbell_offset_out: *mut u32,
+    sysmem_out: *mut u32,
+    in_subctx_out: *mut u32,
+    subctx_id_out: *mut u32,
+    tsg_max_subctx_out: *mut u32,
 ) -> u32 {
     unsafe {
         if retained_out.is_null() {
@@ -2725,9 +2746,66 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
                 }
                 #[cfg(nv_rs_edu_guest)]
                 let ch_lookup: Option<(u32, u32, u32, u64, u64, u64)> = None;
+                let has_lookup = ch_lookup.is_some();
+                // A GSP-hosted channel has no RMAPI table record; fall back
+                // to its GSP object-table submission values instead of
+                // publishing zeroed 620 fields for a channel that retained
+                // fine.
+                #[cfg(not(nv_rs_edu_guest))]
+                let gsp_submission = if has_lookup {
+                    None
+                } else {
+                    let gpu_id = iface.vas_hw_info(va_space).map_or(0, |(id, _, _, _)| id);
+                    crate::rmapi_node::gsp_channel_submission(gpu_id, h, user_client, user_channel)
+                };
+                #[cfg(nv_rs_edu_guest)]
+                let gsp_submission: Option<(
+                    u32,
+                    nv_rs_core::uvm::r620_faults::InstanceEntry,
+                    bool,
+                )> = None;
+                // The 620 layouts carry the submission values, so a channel without them would
+                // look usable to stock UVM and could never submit. The 580 layouts have no such field.
+                #[cfg(not(nv_rs_edu_guest))]
+                if cfg!(nv_rs_uvm_abi_620) && !has_lookup && gsp_submission.is_none() {
+                    let _ = iface.release_channel(h);
+                    crate::rmapi_node::uvm_unpin_channel(h);
+                    *retained_out = 0;
+                    return nv_rs_core::rmapi::status::INVALID_CHANNEL.0;
+                }
+                let gsp_token = gsp_submission.map(|(token, _, _)| token);
+                // The GSP fallback pins the channel (see
+                // `gsp_channel_submission`), so its instance stays valid
+                // and uniquely matchable by fault lookups until the
+                // matching unpin on release.
                 let (runlist_id, group_id, chid, inst_addr, ctx_vram, ctx_size) =
-                    ch_lookup.unwrap_or((0, 0, 0, 0, 0, 0));
-                let engine_type = if runlist_id == 0 { 1u32 } else { 2u32 };
+                    if let Some(v) = ch_lookup {
+                        v
+                    } else if let Some((_, e, _)) = gsp_submission {
+                        (e.runlist, e.tsg_id, e.chid, e.inst_ptr, 0, 0)
+                    } else {
+                        (0, 0, 0, 0, 0, 0)
+                    };
+                let gr = gsp_submission.map_or(runlist_id == 0, |(_, _, gr)| gr);
+                let engine_type = if gr { 1u32 } else { 2u32 };
+                // The rest of a GSP-hosted channel's identity. An RMAPI channel leaves these outputs
+                // untouched, so the caller's defaults stand.
+                if let Some((_, e, _)) = gsp_submission {
+                    if !sysmem_out.is_null() {
+                        *sysmem_out = u32::from(
+                            e.aperture == nv_rs_core::uvm::r620_faults::Aperture::Sys,
+                        );
+                    }
+                    if !in_subctx_out.is_null() {
+                        *in_subctx_out = u32::from(e.in_subctx);
+                    }
+                    if !subctx_id_out.is_null() {
+                        *subctx_id_out = e.subctx_id;
+                    }
+                    if !tsg_max_subctx_out.is_null() && e.tsg_max_subctx != 0 {
+                        *tsg_max_subctx_out = e.tsg_max_subctx;
+                    }
+                }
                 if !inst_base_out.is_null() {
                     *inst_base_out = inst_addr;
                 }
@@ -2748,6 +2826,70 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
                 }
                 if !ctx_size_out.is_null() {
                     *ctx_size_out = if runlist_id == 0 { ctx_size } else { 0 };
+                }
+                // Publish the submission fields only on a successful RMAPI
+                // lookup or a GSP-hosted fallback. A 580 retain that found
+                // neither leaves the outputs untouched; a 620 one failed
+                // above. The EDU guest cfg skips the lookup by design and
+                // still publishes.
+                let publish_submission =
+                    cfg!(nv_rs_edu_guest) || has_lookup || gsp_submission.is_some();
+                // Seed the cell with the token RM returns for the channel,
+                // not the raw chid. GSP-hosted channels take their token and
+                // the GSP-RM doorbell offset (`0xbb0090`) from the GSP object
+                // table. The EDU guest cfg has no RM lookup and keeps the
+                // previous (zeroed) values.
+                let (submission_token, doorbell_offset) = if let Some(token) = gsp_token {
+                    (token, 0xbb0090)
+                } else {
+                    #[cfg(not(nv_rs_edu_guest))]
+                    let token =
+                        crate::rmapi_node::channel_work_submit_token(user_client, user_channel)
+                            .unwrap_or(chid);
+                    #[cfg(nv_rs_edu_guest)]
+                    let token = chid;
+                    #[cfg(not(nv_rs_edu_guest))]
+                    let offset =
+                        crate::rmapi_node::channel_doorbell_offset(user_client, user_channel)
+                            .unwrap_or(0);
+                    #[cfg(nv_rs_edu_guest)]
+                    let offset = 0;
+                    (token, offset)
+                };
+                if publish_submission && (!bar0_out.is_null() || !work_token_out.is_null()) {
+                    let (bar0, token) = iface
+                        .retained_channel_submission(h, submission_token)
+                        .unwrap_or((0, core::ptr::null_mut()));
+                    // No BAR0 mapping means there is no doorbell register to publish. Fail closed (releasing
+                    // the just-retained channel) instead of handing the bridge a host token cell to pose as
+                    // the doorbell; the EDU guest cfg has no BAR0 by design and keeps cell-only publication.
+                    // Only the 620 layouts carry a doorbell: a 580 consumer never sees one, so its retain
+                    // does not depend on BAR0.
+                    if cfg!(nv_rs_uvm_abi_620)
+                        && bar0 == 0
+                        && !token.is_null()
+                        && !cfg!(nv_rs_edu_guest)
+                    {
+                        let _ = iface.release_channel(h);
+                        // The channel was pinned above; releasing only the
+                        // registry slot would leak that pin, which stock UVM
+                        // can no longer release once retained_out is cleared.
+                        // The node guard is already held on this path, so
+                        // unpin directly instead of the deferred-release helper.
+                        #[cfg(not(nv_rs_edu_guest))]
+                        crate::rmapi_node::uvm_unpin_channel(h);
+                        *retained_out = 0;
+                        return NvStatus(0x40).0;
+                    }
+                    if !bar0_out.is_null() {
+                        *bar0_out = bar0;
+                    }
+                    if !work_token_out.is_null() {
+                        *work_token_out = token;
+                    }
+                    if !doorbell_offset_out.is_null() {
+                        *doorbell_offset_out = doorbell_offset;
+                    }
                 }
                 if !uuid_out.is_null() {
                     let uuid = iface

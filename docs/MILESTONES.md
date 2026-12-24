@@ -5,6 +5,15 @@ contribution fits. This page defines that. It does not replace [docs/PARITY_AND_
 (per-device verification status) or [docs/PARITY_LEDGER.md](PARITY_LEDGER.md) (operation-level parity inventory);
 each milestone names the evidence document that decides when it is met.
 
+```mermaid
+flowchart LR
+    M1["M1 Pre-GSP parity<br/>Maxwell, Pascal, Volta"] --> M5
+    M2["M2 Turing/Ampere<br/>GSP parity"] --> M5
+    M3["M3 Ada parity"] --> M5
+    M4["M4 Blackwell 2<br/>bring-up"] --> M5
+    M5["M5 Desktop<br/>daily driver"] --> M6["M6 Validation and<br/>release hygiene"]
+```
+
 ## How a milestone is defined
 
 - One milestone per **target**, not per subsystem. A subsystem PR belongs to the milestone of the architecture it

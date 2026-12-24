@@ -147,6 +147,21 @@ ifeq ($(strip $(RUST_BUILD_PRODUCT_FLAGS)),)
 $(error Cannot resolve Rust build-product configuration)
 endif
 RUST_KERNEL_FLAGS += $(RUST_BUILD_PRODUCT_FLAGS)
+# Single 620 derivation for every consumer (bridge C define, kernel Rust cfg,
+# cargo env), validated by the same parser the conformance checks use. A release
+# only the modeset bridge supports (a driver profile's, e.g. 615.71.09) has no UVM
+# layouts: the word is then `none`, which kernel-open/uvm_bridge/Kbuild refuses.
+NV_RS_ABI_WORD := $(or $(TARGET_STOCK_ABI),$(NV_RS_TARGET_STOCK_ABI))
+NV_RS_UVM_ABI_620 := $(shell python3 -c 'import sys; sys.path.insert(0, "$(ROOT)/tools"); import pathlib, stock_abi; t = stock_abi.target_abi(sys.argv[1], stock_abi.modeset_majors(pathlib.Path("$(ROOT)/src/nvidia/src/profile"))); m = (t or "580").split(".")[0]; print("none" if m not in stock_abi.UVM_SYMBOL_COUNT else int(m == "620"))' '$(NV_RS_ABI_WORD)' 2>/dev/null)
+ifneq ($(NV_RS_ABI_WORD),)
+ifeq ($(NV_RS_UVM_ABI_620),)
+$(error unsupported target stock ABI '$(NV_RS_ABI_WORD)' (see tools/stock_abi.py))
+endif
+endif
+export NV_RS_UVM_ABI_620
+ifeq ($(NV_RS_UVM_ABI_620),1)
+RUST_KERNEL_FLAGS += --cfg nv_rs_uvm_abi_620
+endif
 RUST_CALL_PADDING_RECEIPT ?= $(RUST_RECEIPT_DIR)/call-padding.txt
 RUST_CALL_PADDING_STATE := $(if $(filter 1,$(NV_RS_KERNEL_CALL_PADDING)),1:$(NV_RS_KERNEL_CALL_PADDING_BYTES),0)
 ifneq ($(strip $(shell cat $(call nv_rs_shell_quote,$(RUST_CALL_PADDING_RECEIPT)) 2>/dev/null)),$(strip $(RUST_CALL_PADDING_STATE)))

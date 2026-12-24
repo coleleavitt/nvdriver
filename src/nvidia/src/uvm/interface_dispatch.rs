@@ -1020,6 +1020,7 @@ struct RetainedChannelSlot {
     owner: BridgeOwner,
     stopped: bool,
     bound_resources: u32,
+    work_submit_token: u32,
 }
 
 #[allow(dead_code)]
@@ -1211,7 +1212,15 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             handle,
             UvmPlatformInfo {
                 ats_supported: u8::from(self.ats_supported),
+                #[cfg(nv_rs_uvm_abi_620)]
+                non_ats_device_present: u8::from(
+                    !self.ats_supported && self.gpus.iter().any(Option::is_some),
+                ),
                 conf_computing_enabled: u8::from(self.conf_computing_enabled),
+                #[cfg(nv_rs_uvm_abi_620)]
+                tdisp_enabled: 0,
+                #[cfg(nv_rs_uvm_abi_620)]
+                cdmm_enabled: 0,
             },
         ))
     }
@@ -1426,6 +1435,8 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             gpu_conf_compute_caps: UvmGpuConfComputeCaps {
                 b_conf_computing_enabled: u8::from(self.conf_computing_enabled),
                 b_key_rotation_enabled: 0,
+                #[cfg(nv_rs_uvm_abi_620)]
+                bmsai_enabled: 0,
             },
             sysmem_link: UvmLinkType::Pcie as u32,
             sysmem_link_rate_mbps: 16_000,
@@ -1442,6 +1453,10 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             cdmm_enabled: 0,
             nvl_direct_connect: 0,
             nvl_direct_connect_memory_window_start: 0,
+            #[cfg(nv_rs_uvm_abi_620)]
+            gpu_arch_is_zero_fb: u8::from(g.is_zero_fb()),
+            #[cfg(nv_rs_uvm_abi_620)]
+            fla_window_for_cpu_mem_node: Default::default(),
         })
     }
 
@@ -2909,6 +2924,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
                     owner,
                     stopped: false,
                     bound_resources: 0,
+                    work_submit_token: 0,
                 });
                 return Ok(handle);
             }
@@ -2943,6 +2959,35 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         free_first(&mut self.retained_channels, |c| {
             c.handle == retained_channel
         })
+    }
+
+    /// Work-submission metadata for a retained channel: the BAR0 base of the
+    /// channel's VA space and a pointer to the token cell owned by the
+    /// retained-channel slot, seeded with the work-submit token RM returns
+    /// for the channel (published by the caller).
+    /// The cell stays valid until `release_channel` clears the slot.
+    pub fn retained_channel_submission(
+        &mut self,
+        retained_channel: u64,
+        token: u32,
+    ) -> Option<(u64, *mut u32)> {
+        let va_space = self
+            .retained_channels
+            .iter()
+            .flatten()
+            .find(|c| c.handle == retained_channel)
+            .map(|c| c.va_space_handle)?;
+        let bar0 = self
+            .vas_hw_info(va_space)
+            .map(|(_, bar0, _, _)| bar0 as u64)
+            .unwrap_or(0);
+        for slot in self.retained_channels.iter_mut().flatten() {
+            if slot.handle == retained_channel {
+                slot.work_submit_token = token;
+                return Some((bar0, &mut slot.work_submit_token as *mut u32));
+            }
+        }
+        None
     }
 
     /// `nvUvmInterfacePagingChannelsMap` (`nv_uvm_interface.c:1529-1550`).
@@ -4268,6 +4313,39 @@ mod tests {
     use crate::gpu::multi_gpu::{arch_nvlink_uvm_type, nvlink_line_rate_mbps};
 
     #[test]
+    fn retained_channel_submission_exposes_seeded_token_cell() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0x43; 16];
+        reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100_32gb(uuid))
+            .unwrap();
+        let (session, _) = reg.session_create().unwrap();
+        let device = reg.device_create(session, &uuid).unwrap();
+        let (vas, _) = reg.address_space_create(device, 0, 1 << 49, false).unwrap();
+        let rch = reg
+            .retain_channel(vas, 0xc1d0_0001, 0xaaaa_0001, BridgeOwner::default())
+            .unwrap();
+        let expect_bar0 = reg
+            .vas_hw_info(vas)
+            .map(|(_, bar0, _, _)| bar0 as u64)
+            .unwrap_or(0);
+        let cell = |reg: &UvmInterfaceRegistry| {
+            reg.retained_channels
+                .iter()
+                .flatten()
+                .find(|c| c.handle == rch)
+                .map(|c| c.work_submit_token)
+        };
+        let (bar0, token) = reg.retained_channel_submission(rch, 0x4000_0007).unwrap();
+        assert_eq!(bar0, expect_bar0);
+        assert_eq!(cell(&reg), Some(0x4000_0007));
+        // A later submission re-seeds the same cell.
+        let (_, token2) = reg.retained_channel_submission(rch, 0x4000_0009).unwrap();
+        assert_eq!(token2, token);
+        assert_eq!(cell(&reg), Some(0x4000_0009));
+        assert!(reg.retained_channel_submission(0x9999, 1).is_none());
+    }
+
+    #[test]
     fn duped_memory_rechecks_user_handles_and_returns_its_pin() {
         let mut reg = UvmInterfaceRegistry::new(false, false);
         let uuid = [0x31; 16];
@@ -4737,6 +4815,8 @@ mod tests {
         let (sess, pinfo) = reg.session_create().unwrap();
         assert_eq!(pinfo.ats_supported, 0);
         assert_eq!(pinfo.conf_computing_enabled, 0);
+        #[cfg(nv_rs_uvm_abi_620)]
+        assert_eq!(pinfo.non_ats_device_present, 1);
         let d0 = reg.device_create(sess, &uuid0).unwrap();
         let d1 = reg.device_create(sess, &uuid1).unwrap();
 
@@ -5722,6 +5802,8 @@ mod tests {
             (0xc36f, 0xc3b5, 0xc3c0)
         );
         assert_eq!((info.gpc_count, info.tpc_count), (1, 4));
+        #[cfg(nv_rs_uvm_abi_620)]
+        assert_eq!(info.gpu_arch_is_zero_fb, 1);
 
         // Zero FB: queryFbInfo leaves every field zeroed, never "size - 1" wrapping.
         let fb = reg.get_fb_info(dev).unwrap();

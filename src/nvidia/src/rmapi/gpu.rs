@@ -3410,6 +3410,13 @@ impl GpuFacts {
         )?;
         (!profile.id.is_kepler()).then_some(profile)
     }
+    /// The voltage a GV100's settled rail PWM is set to, 0 (hwmon shows none) without one.
+    pub fn gv100_rail_pwm_uv(&self, rd: impl Fn(u64) -> u32) -> Option<u32> {
+        let scale = crate::gpu::pmu_volt::PwmVoltScale::STANDARD;
+        let settled = || scale.decode_sample(rd(0x2_0340), rd(0x2_0344)).settled();
+        self.is_gv100()
+            .then(|| settled().map_or(0, |pwm| pwm.rail_uv))
+    }
     /// The chip the commands of this module were established for (`GV100`, `0x140:0`).
     pub fn is_gv100(&self) -> bool {
         let [architecture, implementation, _] = self.arch();
