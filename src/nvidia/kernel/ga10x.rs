@@ -4636,7 +4636,7 @@ impl Ga10xGpu {
             0,
             0,
         );
-        if same { Ok(()) } else { Err(EIO) }
+        if same && freed == Ok(0) { Ok(()) } else { Err(EIO) }
     }
 
     #[inline(never)]

@@ -1584,6 +1584,20 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         self.gpus[usize::from(gpu)].and_then(|gpu| gpu.va_space)
     }
 
+    /// Whether `command`, one that otherwise needs no RM API node lock, still has to allocate a table of this VA space
+    /// ([`Table`]). It does so under that lock: the allocation can enter direct reclaim, and with it the CPU
+    /// invalidation of a page mapped on a GPU that is ending, which waits for that end. The end takes the UVM lock,
+    /// which this thread holds, but not before it has the RM API node lock.
+    fn allocates_table(&self, command: u32) -> bool {
+        match command {
+            ioctl::UVM_CREATE_RANGE_GROUP => {
+                self.range_groups.is_empty() || self.range_group_prevent_migration.is_empty()
+            }
+            ioctl::UVM_CREATE_EXTERNAL_RANGE => self.ranges.is_empty(),
+            _ => false,
+        }
+    }
+
     /// `uvm_api_create_range_group`.
     fn create_range_group(&mut self, backend: &mut impl Backend, block: &mut [u8]) -> NvStatus {
         // The id is taken before the insertion can fail.
@@ -1650,6 +1664,81 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         status::OK
     }
 
+    /// Validates `UVM_SET_RANGE_GROUP` inputs and range-group constraints before any
+    /// split, migration, or membership mutation.
+    fn validate_set_range_group(&self, block: &[u8]) -> Result<(u64, u64, u64, bool), NvStatus> {
+        let group_id = get64(block, 0);
+        let base = get64(block, 8);
+        let length = get64(block, 16);
+        if range_invalid(base, length, 0x1000) {
+            return Err(status::INVALID_ADDRESS);
+        }
+        let migratable = if group_id == 0 {
+            true
+        } else {
+            let Some(idx) = self.range_groups.iter().position(|id| *id == group_id) else {
+                return Err(status::OBJECT_NOT_FOUND);
+            };
+            !self.range_group_prevent_migration[idx]
+        };
+        // Only contiguous managed VA ranges can be placed in a range group; external/semaphore/
+        // sked ranges fail with NV_ERR_INVALID_ADDRESS (uvm_range_group.c:343).
+        if !self.is_managed_range(base, length) {
+            return Err(status::INVALID_ADDRESS);
+        }
+        let end = base + length - 1;
+        // If the desired range group is not migratable, every overlapping managed range must
+        // already have a preferred location (uvm_range_group.c:330-340).
+        if !migratable {
+            for range in self.ranges[..self.range_count].iter().flatten() {
+                if range.overlaps(base, end) {
+                    let RangeKind::Managed { policy, .. } = &range.kind else {
+                        return Err(status::INVALID_ADDRESS);
+                    };
+                    if policy.preferred_location.is_none() {
+                        return Err(status::INVALID_ADDRESS);
+                    }
+                }
+            }
+        }
+        Ok((group_id, base, end, migratable))
+    }
+
+    fn commit_range_group(&mut self, base: u64, end: u64, group_id: u64) {
+        for range in self.ranges[..self.range_count].iter_mut().flatten() {
+            if range.start >= base && range.end <= end {
+                if let RangeKind::Managed { policy, .. } = &mut range.kind {
+                    policy.range_group_id = group_id;
+                }
+            }
+        }
+    }
+
+    /// Shared migratable range-group update used by both the RM-lock-free fast path
+    /// (`try_set_range_group_without_rm`) and the locked path (`set_range_group`) so split
+    /// and error semantics cannot diverge.
+    fn apply_migratable_range_group(&mut self, base: u64, end: u64, group_id: u64) -> NvStatus {
+        if let Err(st) = self.split_managed_span(base, end, |p| p.range_group_id != group_id) {
+            return st;
+        }
+        self.commit_range_group(base, end, group_id);
+        status::OK
+    }
+
+    /// Fast path for `UVM_SET_RANGE_GROUP` without `nv_rs_rmapi_node_lock`: completes
+    /// validation failures and migratable range-group updates directly, returning `None`
+    /// with zero state mutated when a non-migratable group requires GPU prefetch/unmap.
+    fn try_set_range_group_without_rm(&mut self, block: &[u8]) -> Option<NvStatus> {
+        let (group_id, base, end, migratable) = match self.validate_set_range_group(block) {
+            Ok(v) => v,
+            Err(st) => return Some(st),
+        };
+        if !migratable {
+            return None;
+        }
+        Some(self.apply_migratable_range_group(base, end, group_id))
+    }
+
     /// `uvm_api_set_range_group` (`uvm_range_group.c:300`).
     ///
     /// Layout (`uvm_ioctl.h`, `UVM_SET_RANGE_GROUP_PARAMS`):
@@ -1662,49 +1751,20 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         backend: &mut impl Backend,
         block: &[u8],
     ) -> Result<NvStatus, Unavailable> {
-        let group_id = get64(block, 0);
-        let base = get64(block, 8);
-        let length = get64(block, 16);
-        if range_invalid(base, length, 0x1000) {
-            return Ok(status::INVALID_ADDRESS);
-        }
-        let migratable = if group_id == 0 {
-            true
-        } else {
-            let Some(idx) = self.range_groups.iter().position(|id| *id == group_id) else {
-                return Ok(status::OBJECT_NOT_FOUND);
-            };
-            !self.range_group_prevent_migration[idx]
+        let (group_id, base, end, migratable) = match self.validate_set_range_group(block) {
+            Ok(v) => v,
+            Err(st) => return Ok(st),
         };
-        // Only contiguous managed VA ranges can be placed in a range group; external/semaphore/
-        // sked ranges fail with NV_ERR_INVALID_ADDRESS (uvm_range_group.c:343).
-        if !self.is_managed_range(base, length) {
-            return Ok(status::INVALID_ADDRESS);
+        if migratable {
+            return Ok(self.apply_migratable_range_group(base, end, group_id));
         }
-        let end = base + length - 1;
-        // If the desired range group is not migratable, every overlapping managed range must
-        // already have a preferred location (uvm_range_group.c:330-340).
-        if !migratable {
-            for range in self.ranges[..self.range_count].iter().flatten() {
-                if range.overlaps(base, end) {
-                    let RangeKind::Managed { policy, .. } = &range.kind else {
-                        return Ok(status::INVALID_ADDRESS);
-                    };
-                    if policy.preferred_location.is_none() {
-                        return Ok(status::INVALID_ADDRESS);
-                    }
-                }
-            }
-        }
-        if let Err(st) =
-            self.split_managed_span(base, end, |p| !migratable || p.range_group_id != group_id)
-        {
+        if let Err(st) = self.split_managed_span(base, end, |_| true) {
             return Ok(st);
         }
         // Non-migratable range group: migrate overlapping managed ranges to their preferred
         // location (`uvm_range_group.c:359-367`) before committing membership so a migration
         // or split-unmap failure never leaves `range_group_id` updated.
-        if !migratable {
+        {
             for i in 0..self.range_count {
                 let Some(range) = self.ranges[i] else {
                     continue;
@@ -1761,13 +1821,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 }
             }
         }
-        for range in self.ranges[..self.range_count].iter_mut().flatten() {
-            if range.start >= base && range.end <= end {
-                if let RangeKind::Managed { policy, .. } = &mut range.kind {
-                    policy.range_group_id = group_id;
-                }
-            }
-        }
+        self.commit_range_group(base, end, group_id);
         Ok(status::OK)
     }
 
@@ -2464,6 +2518,100 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         op_res
     }
 
+    /// `UVM_FREE` and `UVM_UNREGISTER_CHANNEL` come with 615's parameter blocks ([`ioctl::route_for_file`]).
+    fn has_615_blocks(&self) -> bool {
+        self.r615_uvm_free || crate::rmapi::abi::current() == crate::rmapi::abi::Abi::Gmc
+    }
+
+    /// The range 615's `uvm_free(va_space, base)` frees, as `(base, length)`: the one that starts at `base`.
+    fn resolve_free_615(&self, block: &[u8]) -> Result<(u64, u64), NvStatus> {
+        let base = get64(block, 0);
+        let Some(range) = self.find(base).and_then(|index| self.ranges[index]) else {
+            return Err(status::INVALID_ADDRESS);
+        };
+        if range.start != base {
+            return Err(status::INVALID_ADDRESS);
+        }
+        Ok((base, range.end - range.start + 1))
+    }
+
+    fn resolve_free_range(&self, base: u64, length: u64) -> Result<(usize, Range), NvStatus> {
+        if range_invalid(base, length, PAGE_SIZE_4K) {
+            return Err(status::INVALID_ADDRESS);
+        }
+        let Some(index) = self.find(base) else {
+            return Err(status::INVALID_ADDRESS);
+        };
+        let Some(range) = self.ranges[index] else {
+            return Err(status::INVALID_ADDRESS);
+        };
+        if range.start != base || range.end != base + length - 1 {
+            return Err(status::INVALID_ADDRESS);
+        }
+        Ok((index, range))
+    }
+
+    fn has_external_maps_in(&self, start: u64, end: u64) -> bool {
+        if self.map_count == 0 {
+            return false;
+        }
+        for gpu in 0..MAX_GPUS as u8 {
+            let (first, last) = self.maps_within(gpu, start, end);
+            if first < last {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether a `UVM_FREE` of `range` has work for the backend; `false` when only its record goes. `Err` is the status
+    /// that refuses the free.
+    fn free_needs_backend(&self, range: &Range) -> Result<bool, NvStatus> {
+        match range.kind {
+            RangeKind::External => Ok(self.has_external_maps_in(range.start, range.end)),
+            // The user mapping must be gone before the pool can be freed.
+            RangeKind::SemaphorePool {
+                cpu_mapped: true, ..
+            } => Err(status::INVALID_ARGUMENT),
+            RangeKind::SemaphorePool { .. } | RangeKind::RetiringSemaphorePool { .. } => Ok(true),
+            RangeKind::SkedReflected { gpu } => {
+                Ok(gpu.and_then(|g| self.gpu_va_space(g)).is_some())
+            }
+            RangeKind::Managed { .. } | RangeKind::Channel { .. } => Err(status::INVALID_ADDRESS),
+        }
+    }
+
+    /// Fast path for `UVM_FREE` without `nv_rs_rmapi_node_lock`: completes validation errors
+    /// and empty `External` ranges (the common case right after `UVM_UNMAP_EXTERNAL`) or
+    /// unmapped `SkedReflected` ranges directly, returning `None` with zero state mutated
+    /// whenever GPU page-table unmapping, TLB invalidation, or RM unpinning is needed.
+    fn try_free_bounds_without_rm(&mut self, base: u64, length: u64) -> Option<NvStatus> {
+        let (index, range) = match self.resolve_free_range(base, length) {
+            Ok(v) => v,
+            Err(st) => return Some(st),
+        };
+        match self.free_needs_backend(&range) {
+            Ok(true) => None,
+            Ok(false) => {
+                self.remove_range(index);
+                Some(status::OK)
+            }
+            Err(st) => Some(st),
+        }
+    }
+
+    fn try_free_615_without_rm(&mut self, block: &[u8]) -> Option<NvStatus> {
+        let (base, length) = match self.resolve_free_615(block) {
+            Ok(v) => v,
+            Err(st) => return Some(st),
+        };
+        self.try_free_bounds_without_rm(base, length)
+    }
+
+    fn try_free_without_rm(&mut self, block: &[u8]) -> Option<NvStatus> {
+        self.try_free_bounds_without_rm(get64(block, 0), get64(block, 8))
+    }
+
     /// `uvm_api_free` -> `uvm_free`.
     /// 615's `uvm_free(va_space, base)` (uvm_va_range.c): `UVM_FREE_PARAMS` lost `length`; no range check on the
     /// argument, the range must start at `base` (INVALID_ADDRESS otherwise) and goes whole. The types and their
@@ -2473,14 +2621,10 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         backend: &mut impl Backend,
         block: &[u8],
     ) -> Result<NvStatus, Unavailable> {
-        let base = get64(block, 0);
-        let Some(range) = self.find(base).and_then(|index| self.ranges[index]) else {
-            return Ok(status::INVALID_ADDRESS);
+        let (base, length) = match self.resolve_free_615(block) {
+            Ok(v) => v,
+            Err(st) => return Ok(st),
         };
-        if range.start != base {
-            return Ok(status::INVALID_ADDRESS);
-        }
-        let length = range.end - range.start + 1;
         let mut legacy = [0u8; 16];
         put64(&mut legacy, 0, base);
         put64(&mut legacy, 8, length);
@@ -2489,17 +2633,12 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
 
     fn free(&mut self, backend: &mut impl Backend, block: &[u8]) -> Result<NvStatus, Unavailable> {
         let (base, length) = (get64(block, 0), get64(block, 8));
-        if range_invalid(base, length, PAGE_SIZE_4K) {
-            return Ok(status::INVALID_ADDRESS);
-        }
-        let Some(index) = self.find(base) else {
-            return Ok(status::INVALID_ADDRESS);
+        let (index, range) = match self.resolve_free_range(base, length) {
+            Ok(v) => v,
+            Err(st) => return Ok(st),
         };
-        let Some(range) = self.ranges[index] else {
-            return Ok(status::INVALID_ADDRESS);
-        };
-        if range.start != base || range.end != base + length - 1 {
-            return Ok(status::INVALID_ADDRESS);
+        if let Err(st) = self.free_needs_backend(&range) {
+            return Ok(st);
         }
         match range.kind {
             RangeKind::External => {
@@ -2521,10 +2660,6 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     }
                 }
             }
-            // The user mapping must be gone before the pool can be freed.
-            RangeKind::SemaphorePool {
-                cpu_mapped: true, ..
-            } => return Ok(status::INVALID_ARGUMENT),
             RangeKind::SemaphorePool { .. } => {
                 self.ranges[index] = Some(Range {
                     kind: RangeKind::RetiringSemaphorePool {
@@ -2542,9 +2677,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     backend.unmap_sked_reflected(token, base, length)?;
                 }
             }
-            RangeKind::Managed { .. } | RangeKind::Channel { .. } => {
-                return Ok(status::INVALID_ADDRESS)
-            }
+            // refused above
+            RangeKind::Managed { .. } | RangeKind::Channel { .. } => {}
         }
         self.remove_range(index);
         Ok(status::OK)
@@ -2941,30 +3075,51 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         Ok(unconfirmed)
     }
 
+    fn validate_unmap_external(&self, block: &[u8]) -> Result<(u8, u64, u64, u64), NvStatus> {
+        let (base, length) = (get64(block, 0), get64(block, 8));
+        if range_invalid(base, length, PAGE_SIZE_4K) {
+            return Err(status::INVALID_ADDRESS);
+        }
+        let end = base + length - 1;
+        let Some(range) = self.find(base).and_then(|index| self.ranges[index]) else {
+            return Err(status::INVALID_ADDRESS);
+        };
+        if !matches!(range.kind, RangeKind::External) || end > range.end {
+            return Err(status::INVALID_ADDRESS);
+        }
+        let Some((gpu, token)) = self.gpu_with_va_space(&uuid(block, 0x10)) else {
+            return Err(status::INVALID_DEVICE);
+        };
+        Ok((gpu.id, token, base, end))
+    }
+
+    /// Fast path for `UVM_UNMAP_EXTERNAL` without `nv_rs_rmapi_node_lock`: completes
+    /// validation failures and no-op unmaps directly, returning `None` with zero state
+    /// mutated when any mapping overlaps `[base, end]` (including partial and interior
+    /// overlaps, reusing [`Self::has_map_overlap`] rather than `maps_within`, which only
+    /// counts mappings wholly contained in `[base, end]`).
+    fn try_unmap_external_without_rm(&self, block: &[u8]) -> Option<NvStatus> {
+        let (gpu_id, _, base, end) = match self.validate_unmap_external(block) {
+            Ok(v) => v,
+            Err(st) => return Some(st),
+        };
+        if self.has_map_overlap(gpu_id, base, end) {
+            return None;
+        }
+        Some(status::OK)
+    }
+
     /// `uvm_api_unmap_external` -> `uvm_unmap_external`.
     fn unmap_external(
         &mut self,
         backend: &mut impl Backend,
         block: &[u8],
     ) -> Result<NvStatus, Unavailable> {
-        let (base, length) = (get64(block, 0), get64(block, 8));
-        if range_invalid(base, length, PAGE_SIZE_4K) {
-            return Ok(status::INVALID_ADDRESS);
-        }
-        let end = base + length - 1;
-        let Some(index) = self.find(base) else {
-            return Ok(status::INVALID_ADDRESS);
+        let (gpu_id, token, base, end) = match self.validate_unmap_external(block) {
+            Ok(v) => v,
+            Err(st) => return Ok(st),
         };
-        let Some(range) = self.ranges[index] else {
-            return Ok(status::INVALID_ADDRESS);
-        };
-        if !matches!(range.kind, RangeKind::External) || end > range.end {
-            return Ok(status::INVALID_ADDRESS);
-        }
-        let Some((gpu, token)) = self.gpu_with_va_space(&uuid(block, 0x10)) else {
-            return Ok(status::INVALID_DEVICE);
-        };
-        self.unmap_external_in_range(backend, gpu.id, token, base, end, None, None)
+        self.unmap_external_in_range(backend, gpu_id, token, base, end, None, None)
     }
 
     /// `uvm_api_validate_va_range`.
@@ -3485,12 +3640,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     ) -> Result<NvStatus, Unavailable> {
         // UVM_UNREGISTER_CHANNEL_PARAMS: 580 { gpuUuid, hClient +0x10, hChannel +0x14 }, 615 { hClient, hChannel }
         // (the UUID was never read); the handler is the same in both (uvm_unregister_channel)
-        let at =
-            if crate::rmapi::abi::current() == crate::rmapi::abi::Abi::Gmc || self.r615_uvm_free {
-                0
-            } else {
-                0x10
-            };
+        let at = if self.has_615_blocks() { 0 } else { 0x10 };
         let (client, object) = (get32(block, at), get32(block, at + 4));
         let Some(index) = self.channels.iter().position(|channel| {
             channel
@@ -4628,19 +4778,12 @@ impl<const R: usize, const C: usize> File<R, C> {
         if command == ioctl::UVM_DEINITIALIZE {
             return Ok(0);
         }
-        // uvm_test_ioctl without uvm_enable_builtin_tests.
-        let Some(route) = ioctl::route_for_file(self.r615_uvm_free(), command) else {
+        let has_va_space = self.va_space().is_some();
+        let r615 = self.r615_uvm_free();
+        let Some((route, mut result)) = admit(r615, has_va_space, environment, command, block)?
+        else {
             return Ok(-errno::ENOSYS);
         };
-        if block.len() != route.size {
-            return Err(Unavailable(
-                "the adapter passed a parameter block of the wrong size",
-            ));
-        }
-        let mut result = environment.global_status;
-        if result == status::OK && route.needs_va_space && self.va_space().is_none() {
-            result = status::ILLEGAL_ACTION;
-        }
         if result == status::OK {
             result = match command {
                 ioctl::UVM_INITIALIZE => self.initialize(get64(block, 0)),
@@ -4716,6 +4859,31 @@ impl<const R: usize, const C: usize> File<R, C> {
         *self = Self::open();
         Ok(())
     }
+}
+
+/// What `UVM_ROUTE_CMD_*` (580.178.04 `uvm_api.h`) decides before a handler runs, in its order: the route,
+/// the global status, the VA space. None: no route (`uvm_test_ioctl` without `uvm_enable_builtin_tests`),
+/// the system call returns `-ENOSYS`. Otherwise the route and the status so far; the handler runs on `OK`.
+fn admit(
+    r615_uvm_free: bool,
+    has_va_space: bool,
+    environment: &Environment,
+    command: u32,
+    block: &[u8],
+) -> Result<Option<(&'static ioctl::Route, NvStatus)>, Unavailable> {
+    let Some(route) = ioctl::route_for_file(r615_uvm_free, command) else {
+        return Ok(None);
+    };
+    if block.len() != route.size {
+        return Err(Unavailable(
+            "the adapter passed a parameter block of the wrong size",
+        ));
+    }
+    let mut result = environment.global_status;
+    if result == status::OK && route.needs_va_space && !has_va_space {
+        result = status::ILLEGAL_ACTION;
+    }
+    Ok(Some((route, result)))
 }
 
 /// Kernel-safe in-place wrapper around [`VaSpace`] that never constructs a `VaSpace`
@@ -4849,6 +5017,71 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
         self.va_space.mm_shutdown(backend)
     }
 
+    #[cfg(test)]
+    pub(crate) fn managed_range_group_at(&self, address: u64) -> Option<u64> {
+        if !self.is_va_space() {
+            return None;
+        }
+        self.va_space
+            .find(address)
+            .and_then(|idx| self.va_space.ranges[idx])
+            .and_then(|r| match r.kind {
+                RangeKind::Managed { policy, .. } => Some(policy.range_group_id),
+                _ => None,
+            })
+    }
+
+    /// Two-phase fast path for UVM ioctls that only require `nv_rs_rmapi_node_lock`
+    /// conditionally (`UVM_FREE`, `UVM_UNMAP_EXTERNAL`, `UVM_SET_RANGE_GROUP`, and the commands of
+    /// [`VaSpace::allocates_table`] until their tables exist).
+    ///
+    /// Returns:
+    /// - `None`: `command` is not a two-phase command, or is one that needs no table any more.
+    /// - `Some(Ok(Some(rc)))`: completed without RM/GPU access (`rmStatus` written to `block`).
+    /// - `Some(Ok(None))`: requires `nv_rs_rmapi_node_lock`; zero state was mutated.
+    /// - `Some(Err(e))`: parameter block size mismatch.
+    #[inline(never)]
+    pub fn try_ioctl_without_rm(
+        &mut self,
+        environment: &Environment,
+        command: u32,
+        block: &mut [u8],
+    ) -> Option<Result<Option<i32>, Unavailable>> {
+        if self.va_space.allocates_table(command) {
+            return Some(Ok(None));
+        }
+        if !matches!(
+            command,
+            ioctl::UVM_FREE | ioctl::UVM_UNMAP_EXTERNAL | ioctl::UVM_SET_RANGE_GROUP
+        ) {
+            return None;
+        }
+        let r615 = self.r615_uvm_free();
+        let (route, mut result) = match admit(r615, self.is_va_space(), environment, command, block)
+        {
+            Ok(Some(admitted)) => admitted,
+            Ok(None) => return Some(Ok(Some(-errno::ENOSYS))),
+            Err(error) => return Some(Err(error)),
+        };
+        if result == status::OK {
+            let fast = match command {
+                ioctl::UVM_FREE if self.va_space.has_615_blocks() => {
+                    self.va_space.try_free_615_without_rm(block)
+                }
+                ioctl::UVM_FREE => self.va_space.try_free_without_rm(block),
+                ioctl::UVM_UNMAP_EXTERNAL => self.va_space.try_unmap_external_without_rm(block),
+                ioctl::UVM_SET_RANGE_GROUP => self.va_space.try_set_range_group_without_rm(block),
+                _ => None,
+            };
+            let Some(st) = fast else {
+                return Some(Ok(None));
+            };
+            result = st;
+        }
+        put32(block, route.status, result.0);
+        Some(Ok(Some(0)))
+    }
+
     pub fn ioctl(
         &mut self,
         environment: &Environment,
@@ -4863,16 +5096,12 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
         if command == ioctl::UVM_DEINITIALIZE {
             return Ok(0);
         }
-        let Some(route) = ioctl::route_for_file(self.r615_uvm_free(), command) else {
+        let r615 = self.r615_uvm_free();
+        let Some((route, mut result)) =
+            admit(r615, self.is_va_space(), environment, command, block)?
+        else {
             return Ok(-errno::ENOSYS);
         };
-        if block.len() != route.size {
-            return Err(Unavailable("wrong parameter block size"));
-        }
-        let mut result = environment.global_status;
-        if result == status::OK && route.needs_va_space && self.kind != 1 {
-            result = status::ILLEGAL_ACTION;
-        }
         if result == status::OK {
             result = match command {
                 ioctl::UVM_INITIALIZE => {
@@ -5044,7 +5273,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             // 615.71.09: the session/counter/event-queue commands (new layouts) and the residency and dma-buf
             // commands are not ported; their blocks are routed at the 615 sizes and answered NOT_SUPPORTED
             0x0a | 0x0c..=0x11 | 0x51..=0x55 if r615 => status::NOT_SUPPORTED,
-            ioctl::UVM_FREE if r615 || self.r615_uvm_free => self.free_615(backend, block)?,
+            ioctl::UVM_FREE if self.has_615_blocks() => self.free_615(backend, block)?,
             ioctl::UVM_PAGEABLE_MEM_ACCESS => {
                 // uvm_va_space_pageable_mem_access_supported (620.73.04 uvm.c:1007: pageable.access_enabled).
                 block[0] = u8::from(self.pageable_access(environment));

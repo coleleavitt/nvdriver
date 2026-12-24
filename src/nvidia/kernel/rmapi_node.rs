@@ -5746,27 +5746,31 @@ pub(crate) unsafe fn update_live_telemetry(
         });
         let bar0_ok = temp_reading.is_some();
         f.temp_celsius = temp_reading.unwrap_or(0);
-        // Gate on VBIOS Fan Cooler Table active entries (`_nv037435rm` / `_nv013029rm`):
-        // passive cards such as Tesla P4 keep `PWM0_SHARED` active bit set with 0% duty
-        // even though no active fan cooler exists in VBIOS (`bFan2xEnabled == 0`).
-        let mut pwm0 = 0u32;
-        let mut pwm1 = 0u32;
-        f.live_fan_pwm_fxp16 = if f.vbios_fan_cooler_built != Some(false)
-            && nv_rs_pci_read32(
-                pci,
-                u64::from(nv_rs_core::gpu::fan_cooler::NV_THERM_PWM0_SHARED),
-                &mut pwm0,
-            ) == 0
-            && nv_rs_pci_read32(
-                pci,
-                u64::from(nv_rs_core::gpu::fan_cooler::NV_THERM_PWM1_SHARED),
-                &mut pwm1,
-            ) == 0
-        {
-            nv_rs_core::gpu::fan_cooler::read_live_pwm_fxp16(pwm0, pwm1)
-        } else {
-            None
-        };
+        // A GV100's fan is not on this pair: it stays at "active, 0 %" on boards whose fan turns.
+        // Its speed can only come from the runtime worker (stock divergence SD-145).
+        if !f.is_gv100() {
+            // Gate on VBIOS Fan Cooler Table active entries (`_nv037435rm` / `_nv013029rm`):
+            // passive cards such as Tesla P4 keep `PWM0_SHARED` active bit set with 0% duty
+            // even though no active fan cooler exists in VBIOS (`bFan2xEnabled == 0`).
+            let mut pwm0 = 0u32;
+            let mut pwm1 = 0u32;
+            f.live_fan_pwm_fxp16 = if f.vbios_fan_cooler_built != Some(false)
+                && nv_rs_pci_read32(
+                    pci,
+                    u64::from(nv_rs_core::gpu::fan_cooler::NV_THERM_PWM0_SHARED),
+                    &mut pwm0,
+                ) == 0
+                && nv_rs_pci_read32(
+                    pci,
+                    u64::from(nv_rs_core::gpu::fan_cooler::NV_THERM_PWM1_SHARED),
+                    &mut pwm1,
+                ) == 0
+            {
+                nv_rs_core::gpu::fan_cooler::read_live_pwm_fxp16(pwm0, pwm1)
+            } else {
+                None
+            };
+        }
         let mut cur_gpc_khz = None;
         if matches!(f.arch()[0], 0x110 | 0x120) {
             let clocks = nv_rs_core::gpu::maxwell_clock::live_core_clocks_khz(|off| {
@@ -5951,6 +5955,103 @@ pub(crate) unsafe fn update_live_telemetry(
             }
             nv_rs_hwmon_update_sample(gpu_id, &sample);
         }
+    }
+}
+
+/// The live telemetry takes the shared thermal PWM pair as the fan speed, but not on a GV100, whose fan is not on
+/// that pair. The GV100 words were read under stock: a Quadro with a turning fan and a passive Tesla. Both show a
+/// valid "0 %".
+#[cfg(test)]
+#[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn the_shared_pwm_pair_is_a_fan_speed_on_every_chip_but_gv100() {
+    use nv_rs_core::rmapi::{
+        nvml_ctrl::{fan_cooler_get_info_with_pmu, fan_cooler_get_status_with_pmu},
+        r620_translate::{SIZE_580_FAN_COOLER_INFO, SIZE_580_FAN_COOLER_STATUS},
+    };
+    unsafe extern "C" {
+        fn fixture_pci_create() -> *mut core::ffi::c_void;
+        fn fixture_pci_close(pci: *mut core::ffi::c_void) -> i32;
+        fn fixture_mmio_enable();
+        fn fixture_mmio_disable();
+        fn fixture_mmio_set(offset: u64, value: u32);
+        fn fixture_mmio_get(offset: u64) -> u32;
+        fn fixture_mmio_after_reads(offset: u64, reads: u32, value: u32);
+        fn fixture_mmio_after_reads_second(offset: u64, reads: u32, value: u32);
+        fn nv_rs_test_link_caps_arm(armed: bool);
+    }
+    const GV100: u32 = 0x1400_00a1;
+    /// Stands in both registers of the pair until they are read.
+    const UNREAD: u32 = 0xffff_ffff;
+    /// An empty cooler mask and NOT_SUPPORTED, as stock answers for a board without a fan.
+    const NO_FAN: (u32, u32) = (0, 0x56);
+    let test_node = test_rmapi_node();
+    let node = test_node.node;
+    // The cooler mask of GET_INFO and the status of GET_STATUS for cooler 0.
+    let controls = |facts: &nv_rs_core::rmapi::gpu::GpuFacts| {
+        let pwm = facts.live_fan_pwm_fxp16;
+        let (identity, pmu) = (facts.live_fan_cooler_identity, facts.live_fan_pmu_status);
+        let mut info = [0u8; SIZE_580_FAN_COOLER_INFO];
+        assert_eq!(fan_cooler_get_info_with_pmu(pwm, identity, pmu, &mut info).0, 0);
+        let mut row = [0u8; SIZE_580_FAN_COOLER_STATUS];
+        row[4] = 1;
+        let status = fan_cooler_get_status_with_pmu(pwm, identity, pmu, &mut row).0;
+        (nv_rs_core::le::idx::u32(&info, 8), status)
+    };
+    // Device, PMC_BOOT_0 and the words at 0x118f10 and 0x118f14.
+    let boards = [
+        (0x1dba, GV100, 0x1900_03e8, 0x2c6),
+        (0x1db4, GV100, 0x0100_00d8, 0),
+        (0x17c8, 0x1200_00a1, 0, 0),
+        (0x15f8, 0x1300_00a1, 0, 0),
+        (0x1b06, 0x1320_00a1, 0, 0),
+    ];
+    // SAFETY: the serial kernel-unit test owns the node, the fixture and its PCI handle; no reference into the node
+    // is held across a call that borrows it.
+    unsafe {
+        let pci = fixture_pci_create();
+        nv_rs_test_link_caps_arm(true);
+        for (bus, (device, boot0, sci_period, sci_duty)) in (4..).zip(boards) {
+            let gpu_id = add_test_gpu(node, bus, device, boot0);
+            nv_rs_test_pci_gpu_id_set(gpu_id);
+            let facts = || (*node).gpus.facts_mut(gpu_id).unwrap();
+            activate_live_fan_slot_locked(facts(), gpu_id);
+            assert_eq!(controls(facts()), NO_FAN, "{device:#x} before the first tick");
+            // What the ROM says about a cooler, or `None` if it could not be read.
+            for built in [Some(true), None, Some(false)] {
+                for (duty, level) in [(0, 0), (0x6c, 0x8000)] {
+                    facts().vbios_fan_cooler_built = built;
+                    fixture_mmio_enable();
+                    fixture_mmio_set(0x11_8f10, sci_period);
+                    fixture_mmio_set(0x11_8f14, sci_duty);
+                    fixture_mmio_set(0x2_00d8, UNREAD);
+                    fixture_mmio_set(0x2_00dc, UNREAD);
+                    fixture_mmio_after_reads(0x2_00d8, 1, 0x0100_00d8);
+                    fixture_mmio_after_reads_second(0x2_00dc, 1, duty);
+                    update_live_telemetry(pci, 0, None, None, None, true);
+                    let polled = boot0 != GV100 && built != Some(false);
+                    let case = std::format!("{device:#x} {built:?} {duty:#x}");
+                    assert_eq!(facts().live_fan_pwm_fxp16, polled.then_some(level), "{case}");
+                    let pair = (fixture_mmio_get(0x2_00d8), fixture_mmio_get(0x2_00dc));
+                    let expected = if polled { (0x0100_00d8, duty) } else { (UNREAD, UNREAD) };
+                    assert_eq!(pair, expected, "{case}");
+                    assert_eq!(controls(facts()), if polled { (1, 0) } else { NO_FAN }, "{case}");
+                }
+            }
+            if boot0 == GV100 {
+                // A speed that the runtime worker published outlives the tick.
+                let generation = facts().live_fan_gen;
+                assert!(live_fan::publish_live_fan_status(gpu_id, generation, Some(0x4000), None));
+                sync_live_fan_state(&mut *test_node.node);
+                update_live_telemetry(pci, 0, None, None, None, true);
+                assert_eq!(facts().live_fan_pwm_fxp16, Some(0x4000));
+            }
+            clear_live_fan_slot(Some(facts()), gpu_id);
+        }
+        nv_rs_test_link_caps_arm(false);
+        nv_rs_test_pci_gpu_id_set(u32::MAX);
+        fixture_mmio_disable();
+        fixture_pci_close(pci);
     }
 }
 
@@ -6367,6 +6468,32 @@ pub(crate) unsafe fn flush_gpu_tlb_checked(
             .ok_or(status::INVALID_STATE)?
             .flush_tlb_checked(pdb_phys),
     }
+}
+
+/// Evicts GPU L2 system-memory lines for a pre-GSP GPU (`gpu_id`) before mapping GPU-cacheable
+/// external system memory (`nvUvmInterfaceGetExternalAllocPtes` -> `_nv046777rm` -> `_nv041642rm`
+/// -> `kmemsysCacheOp(FB_CACHE_SYSTEM_MEMORY, FB_CACHE_EVICT)` on Maxwell–Volta). Returns `Ok(())`
+/// for GSP-RM GPUs (tracked separately in `#1941`/`#1010`) and fails closed with
+/// `status::INVALID_STATE` when a pre-GSP engine is absent. Caller must hold `nv_rs_rmapi_lock`
+/// with no active borrow of `LIVE_ENGINES`.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn evict_sysmem_from_l2(gpu_id: u32) -> Result<(), nv_rs_abi::NvStatus> {
+    use nv_rs_core::rmapi::status;
+
+    if crate::gsp_route::ga10x_gpu(gpu_id) {
+        return Ok(());
+    }
+    // SAFETY: caller holds `nv_rs_rmapi_lock` with no active borrow of `LIVE_ENGINES`.
+    unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) }
+        .by_gpu_mut(gpu_id)
+        .ok_or(status::INVALID_STATE)?
+        .evict_sysmem_from_l2(gpu_id)
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn evict_sysmem_from_l2(_gpu_id: u32) -> Result<(), nv_rs_abi::NvStatus> {
+    Ok(())
 }
 
 /// [`flush_gpu_tlb`] for a caller that must know the invalidate completed: `true` when it issued at least one
@@ -10739,7 +10866,9 @@ fn contiguous_vram_params(
 }
 
 /// Owner of the client-heap chunks lent to a GA10x kernel-side area for context buffers (#2489).
+#[cfg(not(nv_rs_edu_guest))]
 const SPILL_CLIENT: u32 = nv_rs_core::gpu::kchan::kernel_client::KERNEL_SPILL;
+#[cfg(not(nv_rs_edu_guest))]
 static SPILL_NEXT_HANDLE: AtomicU32 = AtomicU32::new(1);
 /// Every chunk lent and not yet returned, as (GPU, handle); under the RM API node's lock. The session that holds
 /// them can end without the node (suspend, a runtime park), so `on_ga10x_dma_quiesced` finds them here.
@@ -10747,6 +10876,7 @@ static SPILL_NEXT_HANDLE: AtomicU32 = AtomicU32::new(1);
 static mut SPILL_LENT: [(u32, u32); 8 * crate::ga10x_mem::SPILL_SLOTS] =
     [(0, 0); 8 * crate::ga10x_mem::SPILL_SLOTS];
 /// The NV_MEMORY_ALLOCATION_PARAMS of [`spill_lend`], under the RM API node's lock.
+#[cfg(not(nv_rs_edu_guest))]
 static mut SPILL_BLOCK: [u8; nv_rs_core::rmapi::memory::PARAMS] =
     [0; nv_rs_core::rmapi::memory::PARAMS];
 

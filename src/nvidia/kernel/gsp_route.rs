@@ -4672,10 +4672,10 @@ pub(crate) fn pre_for_file(
         && m.class == 0x2080
         && !g.gmc()
         && (g.is_gb20x() || g.mem.turing_580_total)
-        && g.mem.vram_limit_bytes == 0
     {
         // A decoded region table (615/R580 GB20x), or the 580 Turing static-info heap, which has no decoded
         // `pma`: the stock CPU-RM carves its reserved memory and reserved heap off the top of the single region.
+        // A VRAM limit (`vram_limit_mb`) caps the carve as it caps `HEAP_SIZE`, so both answer the same total.
         let pma = if g.mem.turing_580_total {
             nv_rs_core::gpu::fb_heap_gmc::PmaRegions::single_region(
                 g.mem.info.heap_base,
@@ -4685,7 +4685,11 @@ pub(crate) fn pre_for_file(
             Some(g.mem.info.pma)
         };
         if let Some(pma) = pma {
-            pma.patch_single_region_reply(params, g.mem.pma_total(), g.mem.client_last);
+            let pma_total = match g.mem.vram_limit_bytes {
+                0 => g.mem.pma_total(),
+                limit => g.mem.pma_total().min(limit),
+            };
+            pma.patch_single_region_reply(params, pma_total, g.mem.client_last);
         }
     } else if cmd == 0x0080_1307 && params.len() >= 3 {
         patch_fb_caps_gsp(params);

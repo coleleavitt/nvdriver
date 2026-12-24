@@ -2854,8 +2854,9 @@ pub struct GpuFacts {
     pub vbios_fan_cooler_built: Option<bool>,
     /// Primary active cooler PWM polarity from VBIOS DCB 4.1 GPIO (`true` = active-low).
     pub vbios_fan_pwm_inverted: bool,
-    /// Live fan PWM duty (`NV_PGC6_SCI_FAN` / PMU `FAN_COOLER` / `NV_THERM_PWM0`/`PWM1`)
-    /// encoded as `UFXP16_16` in `0..=0x10000`, or `None` when inactive/headless.
+    /// Live fan PWM duty, encoded as `UFXP16_16` in `0..=0x10000`, or `None` when inactive/headless.
+    /// Polled from the `NV_THERM_PWM0`/`PWM1` pair, but not on GV100: there only the runtime worker may
+    /// publish it (`NV_PGC6_SCI_FAN` / PMU `FAN_COOLER`).
     pub live_fan_pwm_fxp16: Option<u32>,
     /// Active GV100 cooler slot and host type, retained across transient PMU `GET_STATUS`
     /// fallbacks (`None` on legacy Maxwell/Pascal BAR0 path).
