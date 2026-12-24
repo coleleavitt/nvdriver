@@ -6811,6 +6811,18 @@ fn start_client_heap_scrub(gpu_id: u32, g: &mut Ga10xGpu, base: u64, last: u64) 
         unsafe { crate::rmapi_node::ga10x_disarm_scrub(gpu_id) };
         return;
     }
+    // Before the zero of the heap, which overwrites what the test leaves there.
+    // SAFETY: reads a module parameter.
+    if unsafe { nv_rs_gsp_sleep_selftest() } {
+        const BYTES: u64 = 256 << 20;
+        let at = (base + (last - base) / 2) & !0x1f_ffff;
+        if last - at >= BYTES && !crate::ga10x_scrub::sleep_copy::selftest(g, at, BYTES) {
+            crate::ga10x_scrub::fail(g);
+            hold_if_unclean(gpu_id, g);
+            unsafe { crate::rmapi_node::ga10x_disarm_scrub(gpu_id) };
+            return;
+        }
+    }
     if !unsafe { crate::rmapi_node::ga10x_arm_scrub(gpu_id) }
         || !boot_zero_heap(gpu_id, g, base, last)
     {

@@ -24,6 +24,8 @@ pub const METHOD_SET_SRC_PHYS_MODE: u32 = 0x0260;
 pub const METHOD_SET_DST_PHYS_MODE: u32 = 0x0264;
 /// `NVC3B5_SET_*_PHYS_MODE_TARGET_LOCAL_FB` (`0x0`).
 pub const PHYS_MODE_LOCAL_FB: u32 = 0x0;
+/// `NVC3B5_SET_*_PHYS_MODE_TARGET_COHERENT_SYSMEM` (`0x1`).
+pub const PHYS_MODE_COHERENT_SYSMEM: u32 = 0x1;
 /// `NVC3B5_LAUNCH_DMA` (`clc3b5.h:68`).
 pub const METHOD_LAUNCH_DMA: u32 = 0x0300;
 /// `NVC3B5_OFFSET_IN_UPPER/LOWER` & `OFFSET_OUT_UPPER/LOWER` (`clc3b5.h:135-142`).
@@ -569,6 +571,48 @@ pub fn encode_memcopy_push(
     seq: u32,
     out: &mut [u32],
 ) -> Option<(usize, u64)> {
+    let modes = (PHYS_MODE_LOCAL_FB, PHYS_MODE_LOCAL_FB);
+    encode_memcopy_push_inner(dst_phys, src_phys, modes, bytes, sem_va, seq, out)
+}
+
+/// The same between video memory and one contiguous range of system memory (`sysmem` is its bus address), as a system
+/// sleep saves (`to_sysmem`) and restores video memory.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_vram_sysmem_copy_push(
+    vram: u64,
+    sysmem: u64,
+    to_sysmem: bool,
+    bytes: u64,
+    sem_va: u64,
+    seq: u32,
+    out: &mut [u32],
+) -> Option<(usize, u64)> {
+    let (dst, src, modes) = if to_sysmem {
+        (
+            sysmem,
+            vram,
+            (PHYS_MODE_LOCAL_FB, PHYS_MODE_COHERENT_SYSMEM),
+        )
+    } else {
+        (
+            vram,
+            sysmem,
+            (PHYS_MODE_COHERENT_SYSMEM, PHYS_MODE_LOCAL_FB),
+        )
+    };
+    encode_memcopy_push_inner(dst, src, modes, bytes, sem_va, seq, out)
+}
+
+/// `modes` are those of the source and of the destination.
+fn encode_memcopy_push_inner(
+    dst_phys: u64,
+    src_phys: u64,
+    modes: (u32, u32),
+    bytes: u64,
+    sem_va: u64,
+    seq: u32,
+    out: &mut [u32],
+) -> Option<(usize, u64)> {
     if bytes == 0 {
         return Some((0, 0));
     }
@@ -578,8 +622,8 @@ pub fn encode_memcopy_push(
         out,
         &mut len,
         method_inc(SUBCH_CE, METHOD_SET_SRC_PHYS_MODE, 2),
-    ) || !push_word(out, &mut len, PHYS_MODE_LOCAL_FB)
-        || !push_word(out, &mut len, PHYS_MODE_LOCAL_FB)
+    ) || !push_word(out, &mut len, modes.0)
+        || !push_word(out, &mut len, modes.1)
     {
         return None;
     }
@@ -1643,6 +1687,35 @@ mod tests {
         assert_eq!(buf[11], LAUNCH_DMA_PHYS_MEMCOPY_FLUSH);
         assert_eq!(buf[15], 42);
         assert_eq!(buf[17], LAUNCH_DMA_SEMAPHORE_RELEASE_SYS);
+    }
+
+    #[test]
+    fn a_sleep_copy_differs_from_a_vram_copy_only_in_the_sysmem_target() {
+        const VRAM: u64 = 0x3_e000_0000;
+        const SYSMEM: u64 = 0x12_3460_0000;
+        const BYTES: u64 = 0x20_0000;
+        let mut vram_copy = [0u32; MAX_PUSH_DWORDS];
+        let mut sleep = [0u32; MAX_PUSH_DWORDS];
+        for (to_sysmem, dst, src) in [(true, SYSMEM, VRAM), (false, VRAM, SYSMEM)] {
+            let want = encode_memcopy_push(dst, src, BYTES, 0x1_0000_2000, 7, &mut vram_copy);
+            let got = encode_vram_sysmem_copy_push(
+                VRAM,
+                SYSMEM,
+                to_sysmem,
+                BYTES,
+                0x1_0000_2000,
+                7,
+                &mut sleep,
+            );
+            assert_eq!(got, want);
+            assert_eq!(got.unwrap().1, BYTES);
+            assert_eq!(
+                [sleep[1], sleep[2]],
+                if to_sysmem { [0, 1] } else { [1, 0] }
+            );
+            (sleep[1], sleep[2]) = (0, 0);
+            assert_eq!(sleep, vram_copy);
+        }
     }
 
     #[test]
