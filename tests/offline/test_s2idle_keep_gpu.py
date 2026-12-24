@@ -121,6 +121,12 @@ int main(void) {
     sleep_save_vram = true;
     assert(nv_rs_pm_quiesce(&pdev.dev, &pdev) == 0 && quiesces == 1 && mappings_away);
     assert(nv_rs_pm_quiesce(&pdev.dev, NULL) == 0 && quiesces == 1 && !mappings_away);
+    /* neither the saved state nor a teardown: no success */
+    reset(); sleep_save_vram = true; ac = false;
+    assert(nv_rs_pmops_suspend(&pdev.dev) == 0 && asleep);
+    restore_error = teardown_error = -EIO;
+    assert(nv_rs_pmops_resume(&pdev.dev) == -EIO);
+    teardown_error = 0;
     /* D3 refused: the programs go on */
     reset(); sleep_save_vram = true; ac = false; d3_error = -EIO;
     assert(nv_rs_pmops_suspend(&pdev.dev) == -EIO && !asleep && teardowns == 0 && displays == 0);

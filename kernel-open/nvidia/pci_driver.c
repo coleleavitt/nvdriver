@@ -1010,7 +1010,8 @@ static int nv_rs_pm_wake_saved(struct device *dev, struct pci_dev *pdev, struct 
         return 0;
     }
     dev_err(dev, "the saved GPU state did not return: restarting the GPU without its programs\n");
-    (void)nv_rs_pm_do_suspend(dev, NV_RS_PM_ACTION_STANDBY);
+    if (nv_rs_pm_do_suspend(dev, NV_RS_PM_ACTION_STANDBY))
+        return -EIO;
     return nv_rs_pm_do_resume(dev) ? -EIO : 0;
 }
 
