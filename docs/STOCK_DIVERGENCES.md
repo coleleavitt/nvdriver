@@ -832,7 +832,7 @@ a new entry starts at SD-26.
 - **Code**: `gsp_route::fail_channels`, `gsp_route::free_firmware_clients`, called by `Ga10xGpu::teardown`.
 - **Status**: Open.
 
-### SD-126: `s2idle_keep_gpu=1` leaves a GPU that a CUDA program uses powered during suspend-to-idle
+### SD-129: `s2idle_keep_gpu=1` leaves a GPU that a CUDA program uses powered during suspend-to-idle
 
 - **Stock**: with `EnableS0ixPowerManagement=1` the GPU enters GC6 in suspend-to-idle: video memory stays in self-refresh
   and the rest of the GPU is off (610.57.04 `RmGcxPowerManagement`). Otherwise the memory is copied to system memory.
@@ -840,6 +840,8 @@ a new entry starts at SD-26.
   with GSP-RM running, only if the system is on AC power when the sleep starts and a program has a GPU VA space in UVM.
   Unplugging it during the sleep changes nothing: the GPU then runs on the battery until the system wakes. Hibernation,
   S3 and a sleep started on battery tear it down as before. At resume GSP-RM must still run, or the GPU is torn down.
+  If the GPU does not answer at all then, its DMA cannot be confirmed stopped: it is quarantined, and a later resume does
+  not bring it back, even if it answers again. That takes a reboot.
 - **Why**: suspend-to-idle does not cut the GPU's power, so its programs can go on without saving anything.
 - **Stock's likely reason**: a guess: the power. An idle GPU in D0 draws several watts for the whole sleep.
 - **Suspect it when**: the system draws more power or gets warm in suspend-to-idle on AC power.
