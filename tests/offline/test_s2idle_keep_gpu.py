@@ -1,10 +1,13 @@
 """s2idle_keep_gpu (pci_driver.c): when a suspend leaves the GPU running, and what resume does then."""
-import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_drm_master_lifecycle import cc_cmd  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PRELUDE = r"""
@@ -82,7 +85,7 @@ class S2idleKeepGpu(unittest.TestCase):
             program = Path(directory, "test")
             Path(directory, "test.c").write_text(PRELUDE + "\n".join(functions) + MAIN)
             subprocess.run(
-                [os.environ.get("CC", "cc"), "-std=c2x", "-Wall", "-Wextra", "-Werror",
+                [*cc_cmd(), "-std=c2x", "-Wall", "-Wextra", "-Werror",
                  f"{directory}/test.c", "-o", program], check=True)
             subprocess.run([program], check=True)
 
