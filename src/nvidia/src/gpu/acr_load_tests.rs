@@ -32,6 +32,8 @@ pub(crate) struct Model {
     pub(crate) checks: Vec<u32>,
     pub(crate) inputs: BTreeMap<String, String>,
     pub(crate) trace: Vec<String>,
+    /// The call that would add this trace entry fails with `CUT` and adds none. Later calls work again.
+    pub(crate) cut_at: Option<usize>,
     pub(crate) allocations: Vec<Allocation>,
     pub(crate) addresses: Vec<u64>,
     fail: BTreeMap<String, (u32, u32)>,
@@ -47,7 +49,18 @@ pub(crate) struct Model {
     pub(crate) ce_status: Option<NvStatus>,
 }
 
+pub(crate) const CUT: NvStatus = NvStatus(0xffff);
+
 impl Model {
+    fn cut(&mut self) -> Result<(), NvStatus> {
+        match self.cut_at {
+            Some(at) if at == self.trace.len() => {
+                self.cut_at = None;
+                Err(CUT)
+            }
+            _ => Ok(()),
+        }
+    }
     pub(crate) fn n(&self, key: &str) -> u32 {
         u64::from_str_radix(&self.inputs[key], 16).unwrap() as u32
     }
@@ -96,6 +109,7 @@ impl Model {
 
 impl RegisterIo for Model {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        self.cut()?;
         if let Some(status) = self.read_errors.get(&offset).copied() {
             self.trace.push(format!("r:{offset:x}:err:{:x}", status.0));
             return Err(status);
@@ -113,6 +127,7 @@ impl RegisterIo for Model {
         Ok(value)
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        self.cut()?;
         self.trace.push(format!("w:{offset:x}:{value:x}"));
         Ok(())
     }
@@ -122,6 +137,7 @@ impl clock_gating::Services for Model {
     /// The SEC2 reset loads no clock-gating table; the PMU reset of the
     /// unload does, and its harness answers every feature query with zero.
     fn feature_state(&mut self, feature: u32, descriptor: u32) -> Result<u32, NvStatus> {
+        self.cut()?;
         assert!(
             self.inputs.contains_key("ps"),
             "the SEC2 reset loads no table"
@@ -135,6 +151,7 @@ impl clock_gating::Services for Model {
         descriptor: u32,
         flag: bool,
     ) -> Result<(), NvStatus> {
+        self.cut()?;
         self.trace.push(format!(
             "rf:{feature:x}:{descriptor:x}:{:x}",
             u8::from(flag)
@@ -173,6 +190,7 @@ impl clock_gating::Services for Model {
 impl flcn::Io for Model {
     type Timeout = ();
     fn delay_us(&mut self, microseconds: u32) -> Result<(), NvStatus> {
+        self.cut()?;
         self.trace.push(format!("t:{microseconds:x}"));
         Ok(())
     }
@@ -181,10 +199,12 @@ impl flcn::Io for Model {
         Ok(())
     }
     fn timeout_start(&mut self, microseconds: u32, flags: u32) -> Result<(), NvStatus> {
+        self.cut()?;
         self.trace.push(format!("ts:{microseconds:x}:{flags:x}"));
         Ok(())
     }
     fn timeout_check(&mut self, _: &mut (), line: u32) -> Result<NvStatus, NvStatus> {
+        self.cut()?;
         let status = if self.checks.is_empty() {
             0
         } else {
@@ -215,6 +235,7 @@ impl flcn::Io for Model {
         })
     }
     fn gpu_section(&mut self, begin: bool) -> Result<(), NvStatus> {
+        self.cut()?;
         self.trace.push(format!("gs:{:x}", u32::from(begin)));
         Ok(())
     }

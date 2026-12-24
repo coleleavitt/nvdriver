@@ -1601,6 +1601,7 @@ impl Ga10xMem {
 
     /// Every lent chunk's token, in use or not, emptying the slots: at teardown, when the lender takes back all
     /// of this GPU's chunks at once.
+    #[cfg(test)]
     pub fn spill_take_all(&mut self) -> [u64; SPILL_SLOTS] {
         let mut out = [0u64; SPILL_SLOTS];
         for (o, c) in out.iter_mut().zip(self.spill.iter_mut()) {

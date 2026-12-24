@@ -7,9 +7,9 @@ import tempfile
 import unittest
 
 if __package__:
-    from .cc_helper import available_cc_cmds, cc_cmd
+    from .cc_helper import available_cc_cmds, cc_cmd, run_probe
 else:
-    from cc_helper import available_cc_cmds, cc_cmd
+    from cc_helper import available_cc_cmds, cc_cmd, run_probe
 
 
 DRM_SOURCE = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-drm/nvidia_rs_drm.c"
@@ -435,7 +435,7 @@ int main(void) {
                 text=True,
                 check=True,
             )
-            subprocess.run([str(exe)], check=True)
+            run_probe(exe, "drm_semsurf_wait_cb_fifo_and_atomic_safety")
 
     def test_drm_module_refcount_zero_on_orphan_wait_and_fence_teardown_races(self) -> None:
         source = DRM_SOURCE.read_text(encoding="utf-8")
@@ -1339,7 +1339,7 @@ int main(void) {
                 text=True,
                 check=True,
             )
-            subprocess.run([str(exe)], check=True)
+            run_probe(exe, "drm_module_refcount_zero_on_orphan_wait_and_fence_teardown_races")
 
     def test_drm_concurrent_close_reopen_and_callback_handoff_races(self) -> None:
         source = DRM_SOURCE.read_text(encoding="utf-8")
@@ -2135,7 +2135,7 @@ int main(void) {
                 text=True,
                 check=True,
             )
-            subprocess.run([str(exe)], check=True)
+            run_probe(exe, "drm_concurrent_close_reopen_and_callback_handoff_races", timeout=30)
 
     def test_semsurf_lock_decoupled_fast_path_invariants(self) -> None:
         """Verify 0x00da hot paths bypass global RM locks (NO_API_LOCK|NO_GPUS_LOCK) and drain safely on teardown."""
@@ -2249,7 +2249,7 @@ int main(void) {
                 text=True,
                 check=True,
             )
-            subprocess.run([str(exe)], check=True)
+            run_probe(exe, "semsurf_lock_decoupled_fast_path_invariants")
 
 
 class TestLazyCtxDmaPrepareScanout(unittest.TestCase):

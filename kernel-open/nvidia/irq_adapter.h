@@ -43,6 +43,7 @@ int nv_rs_irq_cold_capabilities(struct nv_rs_pci *pci, bool query_msix,
                                 unsigned int *msix_vectors, bool *msi_capable,
                                 bool *legacy_irq_present);
 void nv_rs_irq_msix_boot_timeout(struct nv_rs_pci *pci, u8 progress);
+void nv_rs_irq_stats_dump(void);
 #endif
 int nv_rs_irq_arm(struct nv_rs_irq *irq);
 int nv_rs_irq_quiesce(struct nv_rs_irq *irq);

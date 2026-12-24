@@ -467,7 +467,7 @@ impl<const N: usize> VblankEdgeTable<N> {
         };
         let prev = entry
             .holders
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
             .unwrap_or(0);
         if prev == 1 {
             let _ = entry.key.compare_exchange(gpu_id.wrapping_add(1), 0, Ordering::SeqCst, Ordering::Acquire);

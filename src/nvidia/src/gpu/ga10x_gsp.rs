@@ -2861,13 +2861,20 @@ pub fn route_control_copyback(
     route_control_reply(reply)
 }
 
-/// Returns `true` when GSP-RM populates output fields inside the control parameter struct
-/// even on a non-zero RM status (currently `NV0073_CTRL_CMD_DP_AUXCH_CTRL` `0x0073_1341`,
-/// which returns `retryTimeMs` and `replyType` on `NV_ERR_BUSY_RETRY` / `NV_ERR_TIMEOUT_RETRY`
-/// per `ctrl0073dp.h:140-149`).
+/// Returns `true` when a reply's parameters are copied back although the control failed. Stock does so for the
+/// controls exported with `RMCTRL_FLAGS_COPYOUT_ON_ERROR` (0x800), whatever the status (580.178.04 `rpc.c:11064`;
+/// `control.c:315`). Of those, 580.178.04 and 620.85.02 `g_disp_objs_nvoc.c` list:
+/// - `NV0073_CTRL_CMD_SYSTEM_GET_CONNECT_STATE` (`0x0073_0108`, flags 0x848): `retryTimeMs`;
+/// - `NV0073_CTRL_CMD_DP_AUXCH_CTRL` (`0x0073_1341`, 0x844): `retryTimeMs`, `replyType`, `size`;
+/// - `NV0073_CTRL_CMD_DP_CTRL` (`0x0073_1343`, 0x844) and `NV0073_CTRL_CMD_DP2X_LINK_TRAINING_CTRL`
+///   (`0x0073_1383`, 0x844): `data`, `err`, `retryTimeMs`.
+///
+/// `NOT_SUPPORTED` is left out (stock divergence SD-171): [`route_control_reply`] then lets a native handler answer,
+/// which reads `params` as the request.
 pub const fn control_copies_params_on_error(cmd: u32, st: u32) -> bool {
-    use crate::rmapi::status::{BUSY_RETRY, TIMEOUT_RETRY};
-    cmd == 0x0073_1341 && (st == BUSY_RETRY.0 || st == TIMEOUT_RETRY.0)
+    matches!(cmd, 0x0073_0108 | 0x0073_1341 | 0x0073_1343 | 0x0073_1383)
+        && st != 0
+        && st != crate::rmapi::status::NOT_SUPPORTED.0
 }
 
 /// The transport a large RPC runs on.
@@ -8119,19 +8126,31 @@ mod tests {
     }
 
     #[test]
-    fn ga10x_control_aux_retry_preserves_error_copyback_only_for_aux_retry() {
-        let busy = crate::rmapi::status::BUSY_RETRY.0;
-        let timeout_retry = crate::rmapi::status::TIMEOUT_RETRY.0;
-        let invalid = crate::rmapi::status::INVALID_ARGUMENT.0;
-        let unsupported = crate::rmapi::status::NOT_SUPPORTED.0;
-
-        assert!(control_copies_params_on_error(0x0073_1341, busy));
-        assert!(control_copies_params_on_error(0x0073_1341, timeout_retry));
-        assert!(!control_copies_params_on_error(0x0073_1341, 0));
-        assert!(!control_copies_params_on_error(0x0073_1341, invalid));
-        assert!(!control_copies_params_on_error(0x0073_1341, unsupported));
-        assert!(!control_copies_params_on_error(0x0073_1343, busy));
+    fn ga10x_control_aux_retry_copies_error_replies_of_copyout_on_error_controls() {
+        use crate::rmapi::status;
+        let busy = status::BUSY_RETRY.0;
+        let timeout_retry = status::TIMEOUT_RETRY.0;
+        let unsupported = status::NOT_SUPPORTED.0;
+        for cmd in [0x0073_0108, 0x0073_1341, 0x0073_1343, 0x0073_1383] {
+            for st in [
+                busy,
+                timeout_retry,
+                status::NOT_READY.0,
+                status::TIMEOUT.0,
+                status::GENERIC.0,
+                status::INVALID_ARGUMENT.0,
+                0xdead_beef,
+            ] {
+                assert!(control_copies_params_on_error(cmd, st), "{cmd:#x} {st:#x}");
+            }
+            assert!(!control_copies_params_on_error(cmd, 0));
+            assert!(!control_copies_params_on_error(cmd, unsupported));
+        }
         assert!(!control_copies_params_on_error(0x2080_0102, timeout_retry));
+        assert!(!control_copies_params_on_error(
+            0x2080_0102,
+            status::GENERIC.0
+        ));
         // Retry statuses must still propagate back to the caller as RM errors (no native fallback).
         assert_eq!(
             route_control_copyback(Ok((busy, false)), 48),

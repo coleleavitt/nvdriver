@@ -127,7 +127,7 @@ pub trait Services: acr_load::Services + acr_wpr_region::Services {
 /// The bytes of the PMU Falcon object the chain reads or keeps.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PmuFalcon {
-    /// Saved, cleared for the run and restored.
+    /// The launcher runs with these two clear and leaves the caller's as they were.
     pub byte_3a7: bool,
     pub byte_3aa: bool,
     /// Set: no idle wait.
@@ -830,9 +830,13 @@ fn launch<S: Services>(
     if bytes as usize > code_bytes || bytes >> 2 > inputs.max_imem_words {
         return Err(Error::Buffer);
     }
-    let saved = (state.byte_3a7, state.byte_3aa);
-    state.byte_3a7 = false;
-    state.byte_3aa = false;
+    // Stock clears both for the run (a1b27c, a1b28d) and restores them on every exit after that
+    // (a1b5d6-a1b5e4). A copy does the same, also when a register access fails.
+    let state = &PmuFalcon {
+        byte_3a7: false,
+        byte_3aa: false,
+        ..*state
+    };
     acr_load::mc_gate(io, inputs.gpu_997)?;
     // Keep the launcher status and MMIO order. Use the observations for teardown.
     let hold = reset(io, &falcon, state, inputs, false)?;
@@ -884,8 +888,6 @@ fn launch<S: Services>(
         flcn::wr(io, &falcon, IRQSCLR, 0x10)?;
         pmu_state.byte_42f = false;
     }
-    state.byte_3a7 = saved.0;
-    state.byte_3aa = saved.1;
     Ok(status)
 }
 

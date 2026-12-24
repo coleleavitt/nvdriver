@@ -3526,13 +3526,14 @@ fn set_error_notifier_with(
         return ST_OBJECT_NOT_FOUND;
     };
     let engine = chan_engine_nv2080(g, c).unwrap_or(1);
+    let mut all = TsgMembers::ALL;
     write_error_notifiers(
         g,
         c,
         each_in_tsg,
         fw::ROBUST_CHANNEL_GR_EXCEPTION,
         engine,
-        &mut TsgMembers::ALL,
+        &mut all,
         0,
         sample_time,
         write_slot,

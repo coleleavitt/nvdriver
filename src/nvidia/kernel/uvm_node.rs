@@ -2185,6 +2185,7 @@ impl SysmemPageTree {
     }
 
     /// The PDE0 directory of `va`, if the tree has it.
+    #[cfg(test)]
     fn find_dir0(&self, va: u64) -> Option<usize> {
         let (i3, i2, i1, _, _) = self.indices(va);
         let p2 = self.find_child(self.pde3(va)?, i3)?;

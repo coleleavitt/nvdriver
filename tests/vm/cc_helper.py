@@ -5,6 +5,7 @@ from collections.abc import Mapping
 import os
 import shlex
 import shutil
+import subprocess
 
 
 def cc_cmd(env: Mapping[str, str] | None = None) -> list[str]:
@@ -21,3 +22,26 @@ def available_cc_cmds(env: Mapping[str, str] | None = None) -> list[list[str]]:
     path = effective_env.get("PATH") if env is None else effective_env.get("PATH", "")
     found = [[name] for name in ("gcc", "clang") if shutil.which(name, path=path)]
     return found or [cc_cmd(effective_env)]
+
+
+def run_probe(
+    probe: str | os.PathLike[str],
+    case_name: str,
+    *,
+    cwd: str | os.PathLike[str] | None = None,
+    timeout: float = 15,
+    capture_output: bool = False,
+    text: bool = False,
+) -> subprocess.CompletedProcess:
+    """Run a compiled-C probe binary with a bounded timeout and case-named failure."""
+    try:
+        return subprocess.run(
+            [os.fspath(probe)],
+            cwd=cwd,
+            check=True,
+            timeout=timeout,
+            capture_output=capture_output,
+            text=text,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise AssertionError(f"{case_name} probe timed out after {timeout}s") from exc

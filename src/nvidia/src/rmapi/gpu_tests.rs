@@ -4189,6 +4189,113 @@ fn gv100_ecc_status_follows_the_unit_states() {
     }
 }
 
+/// GPCs 0, 1, ... with these TPC counts.
+fn gpcs_with_tpcs(tpcs: &[u32]) -> GrFloorsweeping {
+    let mut tpc_masks = [0; 8];
+    for (mask, count) in tpc_masks.iter_mut().zip(tpcs) {
+        *mask = (1 << count) - 1;
+    }
+    GrFloorsweeping {
+        gpc_mask: (1 << tpcs.len()) - 1,
+        tpc_masks,
+    }
+}
+
+/// `0x2080b402` on a GV100: which places exist. For units 0 to 31 the rows are the answers of stock 580.178.04 on three
+/// cards [O], for sublocations 0 to 8: `R` is 0x1f, `.` is 0x56, a digit is OK with these flags. Units 32 to 36 come from
+/// stock's code only [D]. Everything behind the three request words is cleared, also when the place is refused.
+#[test]
+fn gv100_ecc_detailed_counts_exist_where_stock_has_them() {
+    const CMD: u32 = CMD_ECC_GET_DETAILED_ERROR_COUNTS;
+    let (mut node, call, client, _, subdevice) = pre_gsp_caps_node(0x1400_00a1, 0x1db5_10de);
+    let mut row = |set: &dyn Fn(&mut GpuFacts), unit: u32, loc: u32| -> String {
+        let gpu = node.gpus.gpu_id_of_minor(0).unwrap();
+        set(node.gpus.facts_mut(gpu).unwrap());
+        let mut ask = |subloc: u32| {
+            let mut reply = [0xee; 56];
+            for (at, word) in [unit, loc, subloc].into_iter().enumerate() {
+                reply[4 * at..][..4].copy_from_slice(&word.to_le_bytes());
+            }
+            let mut want = reply;
+            want[12..].fill(0);
+            let (engine, at) = (&mut super::channel::NoEngine, [client, subdevice]);
+            let st = capability_control(&mut node, engine, &call, at, CMD, &mut reply, &mut []);
+            want[0x10] = reply[0x10];
+            assert_eq!(reply, want, "{unit} {loc} {subloc}");
+            match (st, reply[0x10]) {
+                (0, flags @ 1..=3) => char::from(b'0' + flags),
+                (0x1f, 0) => 'R',
+                (0x56, 0) => '.',
+                other => panic!("{unit} {loc} {subloc}: {other:?}"),
+            }
+        };
+        (0..9).map(&mut ask).collect()
+    };
+    for (tpcs, ecc_on) in [
+        ([7, 7, 7, 6, 7, 6], true),  // card `04`
+        ([7, 6, 7, 7, 6, 7], false), // card `06`
+        ([6, 6, 7, 7, 7, 7], true),  // card `0c`
+    ] {
+        let set = |f: &mut GpuFacts| {
+            f.ecc_enabled = ecc_on;
+            f.gr_fs = Some(gpcs_with_tpcs(&tpcs));
+        };
+        for (unit, loc) in (0..37).flat_map(|unit| (0..21).map(move |loc| (unit, loc))) {
+            let want = match (unit, loc) {
+                (0 | 1 | 3 | 4 | 7 | 18, 0..=5) if tpcs[loc as usize] == 7 => "3333333RR",
+                (0 | 1 | 3 | 4 | 7 | 18, 0..=5) => "333333RRR",
+                (10 | 15 | 16, 0..=5) => "333333333",
+                (11, 0..=5) => "3RRRRRRRR",
+                (8 | 9, _) if !ecc_on => ".........",
+                (8, 0..=15) => "1111RRRRR",
+                (9, 0..=15) => "11RRRRRRR",
+                (9, _) => "111111111",
+                (12..=14 | 17 | 19..=27 | 30..=35, _) => ".........",
+                _ => "RRRRRRRRR",
+            };
+            assert_eq!(row(&set, unit, loc), want, "{tpcs:?} {unit} {loc}");
+        }
+    }
+    // A board with 12 FBPAs, 10 LTCs of two slices and 5 GPCs, and one whose GPCs were not read [D].
+    let fused = |f: &mut GpuFacts| {
+        f.ecc_enabled = true;
+        f.gr_fs = Some(gpcs_with_tpcs(&[7, 5, 4, 3, 7]));
+        f.fb_geo = Some(FbGeometry {
+            partition_mask: 0xfff0,
+            ltc_count: 10,
+            lts_count: 20,
+            ..FbGeometry::gv100_default()
+        });
+    };
+    for (unit, loc, want) in [
+        (0, 1, "33333RRRR"),
+        (0, 5, "RRRRRRRRR"),
+        (10, 4, "333333333"),
+        (10, 5, "RRRRRRRRR"),
+        (8, 9, "11RRRRRRR"),
+        (8, 10, "RRRRRRRRR"),
+        (9, 11, "11RRRRRRR"),
+        (9, 12, "111111111"),
+    ] {
+        assert_eq!(row(&fused, unit, loc), want, "{unit} {loc}");
+    }
+    for unit in [0, 10, 11] {
+        let unread = |f: &mut GpuFacts| f.gr_fs = None;
+        assert_eq!(row(&unread, unit, 0), "RRRRRRRRR");
+    }
+    // The location counts the enabled FBPAs only: 0 is FBPA 4, 11 is FBPA 15, and 12 has no count.
+    for (loc, want) in [(0, 104), (11, 115), (12, 0)] {
+        let mut params = [0; 56].to_vec();
+        (params[0], params[4]) = (9, loc);
+        let counted = |f: &mut GpuFacts| {
+            fused(f);
+            f.live_ecc_per_fbpa_sbe = core::array::from_fn(|fbpa| 100 + fbpa as u64);
+        };
+        let (st, reply) = subdevice_control_with(0x1400_00a1, 0x1db5, counted, CMD, params);
+        assert_eq!((st, word(&reply, 0x18)), (0, want), "{loc}");
+    }
+}
+
 /// `0x2080b402`: stock refuses L2 (unit 8) and DRAM (unit 9) with ECC off on GV100, and no graphics unit [O]. Here
 /// both follow units 1 and 0 of our own `0x2080012f` answer, on a physical GV100 only.
 #[test]
@@ -4253,6 +4360,7 @@ fn gv100_ecc_detailed_counts_follow_the_unit_states() {
             f.vbios_ecc_capable = Some(gate);
             f.live_ecc_per_fbpa_sbe[15] = 7;
             f.live_ecc_per_fbpa_dbe[15] = 3;
+            f.gr_fs = Some(gpcs_with_tpcs(&[7; 6]));
         };
         // Units off with an `EEN` are an answer too. Every other row without ECC gets NOT_SUPPORTED.
         let want = if fb_on || (state == off && een) {
@@ -4268,10 +4376,6 @@ fn gv100_ecc_detailed_counts_follow_the_unit_states() {
         for at in FB {
             let want = if fb_on { (0, 1) } else { (0x56, 0) };
             assert_eq!(ask(GV100, at, &set), want, "{state:?} {een} {bit0}");
-        }
-        // L2 is refused at every location. Stock's answer there with ECC on was not recorded.
-        for at in [[8, 1, 0], [8, 0, 1]].into_iter().filter(|_| !fb_on) {
-            assert_eq!(ask(GV100, at, &set), (0x56, 0));
         }
         for at in GR {
             assert_eq!(ask(GV100, at, &set), (0, 3));
@@ -4479,9 +4583,8 @@ fn nvml_client_escapes_and_rm_controls() {
     let mut eutil = [0xa5u8; 12];
     assert_eq!(
         ctrl(&mut node, CMD_PERF_GET_ENGINE_UTILIZATION, &mut eutil),
-        0
+        status::INVALID_ARGUMENT.0
     );
-    assert_eq!(u32::from_le_bytes(eutil[4..8].try_into().unwrap()), 0);
     let mut throttle = [0xa5u8; 52];
     assert_eq!(
         ctrl(
@@ -6862,7 +6965,7 @@ fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
     det[4..8].copy_from_slice(&3u32.to_le_bytes()); // location = partition 3
     det[8..12].copy_from_slice(&0u32.to_le_bytes()); // sublocation = 0
     assert_eq!(
-        nvml_ctrl::ecc_detailed_error_counts_with_dram(true, &per_sbe, &per_dbe, &mut det),
+        nvml_ctrl::ecc_detailed_error_counts_with_dram(true, 0xffff, &per_sbe, &per_dbe, &mut det),
         status::OK
     );
     assert_eq!(word(&det, 0x10), 0x1);
@@ -6879,7 +6982,13 @@ fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
     det_sub1[4..8].copy_from_slice(&3u32.to_le_bytes());
     det_sub1[8..12].copy_from_slice(&1u32.to_le_bytes());
     assert_eq!(
-        nvml_ctrl::ecc_detailed_error_counts_with_dram(true, &per_sbe, &per_dbe, &mut det_sub1),
+        nvml_ctrl::ecc_detailed_error_counts_with_dram(
+            true,
+            0xffff,
+            &per_sbe,
+            &per_dbe,
+            &mut det_sub1
+        ),
         status::OK
     );
     assert_eq!((word(&det_sub1, 0x18), word(&det_sub1, 0x28)), (0, 0));
@@ -6887,10 +6996,24 @@ fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
     let mut det_lrf = [0u8; 56];
     det_lrf[4..8].copy_from_slice(&3u32.to_le_bytes()); // unit = 0 (LRF)
     assert_eq!(
-        nvml_ctrl::ecc_detailed_error_counts_with_dram(true, &per_sbe, &per_dbe, &mut det_lrf),
+        nvml_ctrl::ecc_detailed_error_counts_with_dram(
+            true,
+            0xffff,
+            &per_sbe,
+            &per_dbe,
+            &mut det_lrf
+        ),
         status::OK
     );
     assert_eq!((word(&det_lrf, 0x18), word(&det_lrf, 0x28)), (0, 0));
+
+    // An FBPA past the 16 that are counted has no count.
+    let mut past = [0u8; 56];
+    past[0] = 9;
+    let (sbe, dbe) = (&[7; 16], &[7; 16]);
+    let st = nvml_ctrl::ecc_detailed_error_counts_with_dram(true, 0x1_0000, sbe, dbe, &mut past);
+    let counts = (word(&past, 0x18), word(&past, 0x28));
+    assert_eq!((st, word(&past, 0x10), counts), (status::OK, 1, (0, 0)));
 
     // 3. 0xc3e10101 `_nv029277rm` exact 1552-byte layout: { u64 dbe (+0), u64 sbe (+8) } (#289)
     let mut fb = [0xAAu8; 0x610];
@@ -14199,8 +14322,9 @@ fn gv11b_facts_initialize_xavier_15w_power_limit_default() {
 }
 
 /// Tesla P100 PCIe 16 GB (10de:15f8) power envelope: stock 580.178.04 reports min 125 W,
-/// default and max 250 W and takes `nvidia-smi -pl 150` [O]. The 12 GB board (10de:15f7, not
-/// observed) and GV100 keep 150 / 300 / 300 W.
+/// default and max 250 W and takes `nvidia-smi -pl 150` [O]. Nothing here holds a P100 to a
+/// limit, so it is refused (SD-155). The 12 GB board (10de:15f7, not observed) and GV100 keep
+/// 150 / 300 / 300 W.
 #[test]
 fn gp100_pcie_16gb_power_limits_are_125_to_250_w() {
     let limits = |sub: &mut Gp100Subdevice| {
@@ -14228,20 +14352,67 @@ fn gp100_pcie_16gb_power_limits_are_125_to_250_w() {
     assert_eq!(limits(&mut p100), (125_000, 250_000, 250_000));
     assert_eq!(current(&mut p100), 250_000);
     let set = CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET;
-    assert_eq!(p100.control(set, &mut request(150_000)), 0);
-    assert_eq!(current(&mut p100), 150_000);
-    assert_eq!(
-        p100.control(set, &mut request(300_000)),
-        status::INVALID_ARGUMENT.0
-    );
-    assert_eq!(current(&mut p100), 150_000);
+    assert_eq!(p100.control(set, &mut request(150_000)), 0x56);
+    assert_eq!(current(&mut p100), 250_000);
 
     for (boot0, pci) in [(0x1300_00a1, 0x15f7_10de), (0x1400_00a1, 0x1db5_10de)] {
         let mut other = Gp100Subdevice::with_chip(boot0, pci);
         assert_eq!(other.facts().power_limit_mw, 300_000);
         assert_eq!(limits(&mut other), (150_000, 300_000, 300_000));
-        assert_eq!(other.control(set, &mut request(300_000)), 0);
     }
+}
+
+/// `nvidia-smi -pl` (`0x2080e61e`) must not report success when nothing holds the GPU to the
+/// limit (SD-155). Stock 580.178.04 passes 35 W on a GTX 750 Ti and 200 W on a Tesla P40 to its
+/// power code [E], and answers 0x1f to a limit outside the board's range.
+#[test]
+fn power_limit_is_taken_only_where_a_governor_runs() {
+    let set = CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET;
+    // Client 0xfe is the one of nvidia-smi. Only another client can reset the limit (0xffffffff).
+    let ask = |sub: &mut Gp100Subdevice, client: u8, mw: u32| {
+        let mut request = std::vec![1, client, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        request[4..8].copy_from_slice(&mw.to_le_bytes());
+        let sent = request.clone();
+        let status = sub.control(set, &mut request);
+        assert_eq!(request, sent);
+        let facts = sub.facts();
+        (status, facts.power_limit_mw, facts.power_limit_request_mw)
+    };
+    for (boot0, pci) in [
+        (0x1170_00a2u32, 0x1380_10deu32), // GTX 750 Ti
+        (0x1240_00a1, 0x13c0_10de),       // GTX 980
+        (0x1300_00a1, 0x15f8_10de),       // Tesla P100
+        (0x1320_00a1, 0x1b38_10de),       // Tesla P40
+        (0x1340_00a1, 0x1b80_10de),       // GTX 1080
+        (0x1370_00a1, 0x1c82_10de),       // GTX 1050 Ti
+        (0x15b0_00a2, 0x15b0_10de),       // Xavier
+    ] {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        let default_mw = sub.facts().power_limit_mw;
+        // The chip decides here, not this flag.
+        for running in [false, true] {
+            sub.facts().gv100_gr_static_info_loaded = running;
+            for (client, mw) in [(0xfe, default_mw), (0xfe, 1), (0xfd, u32::MAX)] {
+                assert_eq!(
+                    ask(&mut sub, client, mw),
+                    (0x56, default_mw, 0),
+                    "boot0 {boot0:#x}, {mw} mW"
+                );
+            }
+        }
+    }
+
+    // The governor of a V100 runs with its engine, not with `runtime_engines=0`.
+    let mut v100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    assert_eq!(ask(&mut v100, 0xfe, 200_000), (0x56, 300_000, 0));
+    v100.facts().gv100_gr_static_info_loaded = true;
+    assert_eq!(ask(&mut v100, 0xfe, 200_000), (0, 200_000, 200_000));
+    assert_eq!(ask(&mut v100, 0xfe, 301_000), (0x1f, 200_000, 200_000));
+    // No total GPU power policy in the VBIOS: refused, and the limit stays.
+    v100.facts().vbios_pwr_limits_not_tgp = true;
+    assert_eq!(ask(&mut v100, 0xfd, u32::MAX), (0x56, 200_000, 200_000));
+    v100.facts().vbios_pwr_limits_not_tgp = false;
+    assert_eq!(ask(&mut v100, 0xfd, u32::MAX), (0, 300_000, 0));
 }
 
 /// The control prologue's flag checks (`_nv056312rm` -> `_nv054096rm`) on the native path, for
@@ -14262,6 +14433,7 @@ fn control_privilege_prologue_through_the_node() {
         (0x1400_00a1, 0x1db5_10de),
     ] {
         let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        sub.facts().gv100_gr_static_info_loaded = true;
         let before = sub.facts().power_limit_mw;
         let target = before - 10_000;
         // PRIVILEGED (0x2080e61e, flags 0x44): refused to a user, the limit unchanged.
@@ -14295,16 +14467,21 @@ fn control_privilege_prologue_through_the_node() {
                 0
             );
         }
-        // The same request from an administrator runs the handler.
+        // The same request from an administrator runs the handler: only GV100 takes the limit.
+        let (answer, limit_after) = if sub.facts().is_gv100() {
+            (0, target)
+        } else {
+            (status::NOT_SUPPORTED.0, before)
+        };
         assert_eq!(
             sub.control(
                 CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET,
                 &mut limit(target)
             ),
-            0,
+            answer,
             "boot0 {boot0:#x}"
         );
-        assert_eq!(sub.facts().power_limit_mw, target, "boot0 {boot0:#x}");
+        assert_eq!(sub.facts().power_limit_mw, limit_after, "boot0 {boot0:#x}");
     }
 }
 
@@ -14339,6 +14516,7 @@ fn gsp_rm_power_limit_set_is_not_accepted_locally() {
     }
     // Pre-GSP GV100 keeps the native set.
     let mut gv100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    gv100.facts().gv100_gr_static_info_loaded = true;
     assert_eq!(gv100.control(set, &mut request(200_000)), 0);
     assert_eq!(gv100.facts().power_limit_mw, 200_000);
 }
@@ -17053,6 +17231,50 @@ fn gp100_utilization_v2_answers_the_domains_nvidia_smi_asks() {
     assert_eq!((word(&util, 0x488), word(&util, 0x48c)), (166_667, 1));
 }
 
+/// `0x20802087`: status and reply for each engine type as stock 580.178.04 answers offline on
+/// GV100 (engine table filled, encoder 20 %, decoder 42 %). `nvidia-smi` of stock prints N/A for
+/// JPEG and OFA on a V100 [O].
+#[test]
+fn video_engine_utilisation_is_measured_or_refused() {
+    let ask = |sub: &mut Gp100Subdevice, engine: u32| {
+        let mut reply = std::vec![0xa5u8; 12];
+        reply[..4].copy_from_slice(&engine.to_le_bytes());
+        let status = sub.control(CMD_PERF_GET_ENGINE_UTILIZATION, &mut reply);
+        let word = |at: usize| u32::from_le_bytes(reply[at..at + 4].try_into().unwrap());
+        assert_eq!(word(0), engine);
+        (status, word(4), word(8))
+    };
+    const KEPT: u32 = 0xa5a5_a5a5;
+    let mut v100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    v100.facts().live_gpu_util_pct = 99;
+    // No engine runs, then an engine before its first sample: refused, not 0 %.
+    for running in [false, true] {
+        v100.facts().gv100_gr_static_info_loaded = running;
+        assert_eq!(ask(&mut v100, 1), (0x56, KEPT, KEPT));
+        assert_eq!(ask(&mut v100, 2), (0x56, KEPT, KEPT));
+    }
+    v100.facts().live_video_util = crate::gpu::pmu_pmgr::VideoUtil {
+        encoder: Some(20),
+        decoder: Some(42),
+    };
+    assert_eq!(ask(&mut v100, 1), (0, 20, 1_000_000));
+    assert_eq!(ask(&mut v100, 2), (0, 42, 1_000_000));
+    // A stopped engine does not leave its last value.
+    v100.facts().gv100_gr_static_info_loaded = false;
+    assert_eq!(ask(&mut v100, 1), (0x56, KEPT, KEPT));
+
+    let mut p40 = Gp100Subdevice::with_chip(0x1320_00a1, 0x1b38_10de);
+    let mut gm107 = Gp100Subdevice::with_chip(0x1170_00a2, 0x1380_10de);
+    for sub in [&mut v100, &mut p40, &mut gm107] {
+        for (engine, status) in [(0, 0x1f), (3, 0x56), (4, 0x56), (5, 0x1f), (u32::MAX, 0x1f)] {
+            assert_eq!(ask(sub, engine), (status, KEPT, KEPT), "{engine:#x}");
+        }
+    }
+    // Nothing can use the video engines of these GPUs under nvdriver.
+    assert_eq!(ask(&mut p40, 1), (0, 0, 166_667));
+    assert_eq!(ask(&mut gm107, 2), (0, 0, 166_667));
+}
+
 /// GP100's doubled clock domains: stock 580.178.04 maps a Tesla P100's graphics clock to
 /// GPC2CLK (`0x1000`) at 50 %, memory to MCLK, video to SYS2CLK (`0x8000`) at 50 % with flags
 /// 0, lists the 2x domains in `0x20809001`, and answers GPC2CLK at twice the clock nvidia-smi
@@ -17387,6 +17609,78 @@ fn p106_090_thermal_thresholds_match_stock_and_gv100_is_unchanged() {
             );
             assert_eq!(word(&params, 4), temp << 8);
         }
+    }
+}
+
+/// Expected replies: stock 580.178.04 (`_nv016237rm`) executed offline for GM107 with the register
+/// words of a stock trace of a GTX 750 Ti. Its `nvidia-smi` shows 101 C (shutdown, event 3) and
+/// 96 C (slowdown, the lowest of events 5 and 6).
+#[test]
+fn maxwell_thermal_limits_match_stock() {
+    use crate::rmapi::{gpu::CMD_THERMAL_EVENT_TEMP, maxwell_therm::MaxwellThermalLimits};
+    const WORDS: [u32; 6] = [0x1e65, 0xf7, 0x0e63, 0x0260, 0x5d, 0x58]; // 0x2070c to 0x20720
+    let read = |architecture, enabled: u32, words: [u32; 6]| {
+        MaxwellThermalLimits::read(architecture, |offset| match offset {
+            0x2_0798 => Some(enabled),
+            0x2_070c..=0x2_0720 => Some(words[(offset as usize - 0x2_070c) / 4]),
+            _ => panic!("{offset:#x}"),
+        })
+    };
+    // The request is all 0xaa, except the event and the two words that ask for a sensor offset.
+    let ask = |sub: &mut Gp100Subdevice, event: u8, offset: u8, state: u8| {
+        let mut params = std::vec![0xaau8; 24];
+        (params[0], params[8], params[0x14]) = (event, offset, state);
+        let sent = params.clone();
+        let rc = sub.control(CMD_THERMAL_EVENT_TEMP, &mut params);
+        if rc != 0 {
+            assert_eq!(
+                (rc, &params),
+                (status::NOT_SUPPORTED.0, &sent),
+                "{event:#x}"
+            );
+            return None;
+        }
+        for kept in [0..4, 8..12, 20..24] {
+            assert_eq!(params[kept.clone()], sent[kept], "{event:#x}");
+        }
+        Some([4, 0xc, 0x10].map(|at| word(&params, at)))
+    };
+    // GTX 750 Ti (GM107), Tesla M60 (GM204): the same stock functions.
+    for (boot0, pci) in [(0x1170_00a2, 0x1380_10de), (0x1240_00a1, 0x13f2_10de)] {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        let architecture = sub.facts().arch()[0];
+        for event in 0..=u8::MAX {
+            assert_eq!(ask(&mut sub, event, 0, 0), None, "not read: {event:#x}");
+        }
+        sub.facts().maxwell_thermal_limits = read(architecture, 0x268, WORDS);
+        for event in 0..=u8::MAX {
+            let want = match event {
+                3 => Some([0x6500, 0x10, 0x100]),
+                5 => Some([0x6300, 0x20, 0x100]),
+                6 => Some([0x6000, 0x80, 0x100]),
+                _ => None, // Events 4, 7 and 8 have a word, but are not enabled
+            };
+            assert_eq!(ask(&mut sub, event, 0, 0), want, "{pci:#x} {event:#x}");
+        }
+        // With a sensor offset (SD-147).
+        assert_eq!(ask(&mut sub, 6, 1, 0), None);
+        assert_eq!(ask(&mut sub, 6, 0, 1), None);
+        // The enable word decides. Set by hand, also for stock: 7 is enabled and 5 is not.
+        sub.facts().maxwell_thermal_limits = read(architecture, 0x1d8, WORDS);
+        assert_eq!(ask(&mut sub, 5, 0, 0), None);
+        assert_eq!(ask(&mut sub, 7, 0, 0), Some([0x5d00, 0x100, 0x100]));
+        // A fault word, a lost GPU and an empty register are not a temperature.
+        let words = [0xbadf_1100, 0xf7, u32::MAX, 0, 0x5d, 0x58];
+        sub.facts().maxwell_thermal_limits = read(architecture, 0x268, words);
+        for event in [3, 5, 6] {
+            assert_eq!(ask(&mut sub, event, 0, 0), None, "{event}");
+        }
+        assert_eq!(read(architecture, 0xbadf_1100, WORDS), None);
+        assert_eq!(read(architecture, u32::MAX, WORDS), None);
+        assert_eq!(MaxwellThermalLimits::read(architecture, |_| None), None);
+    }
+    for architecture in [0x130, 0x140, 0x160] {
+        assert_eq!(read(architecture, 0x268, WORDS), None);
     }
 }
 

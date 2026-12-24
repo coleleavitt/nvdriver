@@ -956,6 +956,7 @@ impl Gv100ThermalDeviceCandidates<'_> {
         self.resolve(slot).map(|(device, _)| device)
     }
 
+    #[cfg(not(target_os = "none"))]
     fn rom_device_missing(&self, slot: u8) -> bool {
         // _nv013051rm leaves holes for out-of-table ordinals and kinds with
         // no mapped class (.rodata+0x4c4bd40). Mapped drop kinds need platform

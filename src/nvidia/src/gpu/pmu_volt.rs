@@ -587,22 +587,6 @@ pub const fn build_pmu_volt_init_result(
     }
 }
 
-/// Chooses the voltage (in µV) safe to publish to live hwmon telemetry at startup:
-/// always prefer a live PMU-verified reading; otherwise publish nominal `BOOT_VOLT_UV`
-/// only when no pending rollback estimate is active (`None` if a pending recovery record
-/// exists: telemetry then reads the rail PWM, never the unverified rollback estimate).
-#[inline]
-pub const fn startup_hwmon_volt_uv(
-    verified_uv: Option<u32>,
-    has_pending_volt: bool,
-) -> Option<u32> {
-    match verified_uv {
-        Some(uv) => Some(uv),
-        None if has_pending_volt => None,
-        None => Some(BOOT_VOLT_UV),
-    }
-}
-
 /// Lower bound (in uV) for a plausible live PMU `VOLT_RAIL_GET_VOLTAGE` reply.
 pub const PMU_LIVE_VOLT_MIN_UV: u32 = 500_000;
 /// Upper bound (in uV) for a plausible live PMU `VOLT_RAIL_GET_VOLTAGE` reply.
@@ -2532,10 +2516,6 @@ mod tests {
         assert_eq!(outcome.rollback_uv, 855_000);
         assert_eq!(outcome.orig_uv, 830_000);
         assert!(outcome.loaded);
-        assert_eq!(
-            startup_hwmon_volt_uv(outcome.verified_uv, outcome.volt_ambig_or_changed),
-            None
-        );
     }
 
     #[test]
@@ -2548,10 +2528,6 @@ mod tests {
         assert!(outcome.volt_ambig_or_changed);
         assert_eq!(outcome.verified_uv, None);
         assert_eq!(outcome.rollback_uv, 880_000);
-        assert_eq!(
-            startup_hwmon_volt_uv(outcome.verified_uv, outcome.volt_ambig_or_changed),
-            None
-        );
     }
 
     #[test]
@@ -2562,17 +2538,12 @@ mod tests {
         assert!(outcome.volt_ambig_or_changed);
         assert_eq!(outcome.verified_uv, Some(900_000));
         assert_eq!(outcome.rollback_uv, 900_000);
-        assert_eq!(
-            startup_hwmon_volt_uv(outcome.verified_uv, outcome.volt_ambig_or_changed),
-            Some(900_000)
-        );
     }
 
     #[test]
-    fn inherited_pending_rollback_without_live_read_does_not_publish_estimate() {
-        // Without a verified PMU read on this startup pass, an inherited pending
-        // rollback keeps hwmon untouched (`None`) instead of publishing the
-        // retained rollback estimate or clobbering with `BOOT_VOLT_UV`.
+    fn a_startup_without_a_live_reading_verifies_no_voltage() {
+        // hwmon then shows what the rail PWM is set to, neither `BOOT_VOLT_UV` nor the
+        // rollback estimate of an earlier load.
         let failed_load = build_pmu_volt_init_result(
             false,
             None,
@@ -2583,13 +2554,8 @@ mod tests {
             false,
         );
         assert_eq!(failed_load.verified_uv, None);
-        assert_eq!(startup_hwmon_volt_uv(failed_load.verified_uv, true), None);
-        assert_eq!(
-            startup_hwmon_volt_uv(failed_load.verified_uv, false),
-            Some(BOOT_VOLT_UV)
-        );
-        assert_eq!(startup_hwmon_volt_uv(None, true), None);
-        assert_eq!(startup_hwmon_volt_uv(None, false), Some(BOOT_VOLT_UV));
+        assert_eq!(failed_load.rollback_uv, BOOT_VOLT_UV);
+        assert!(!failed_load.raised);
     }
 
     #[test]

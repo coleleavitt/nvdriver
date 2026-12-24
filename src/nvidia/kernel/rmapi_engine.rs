@@ -66,6 +66,7 @@ unsafe extern "C" {
     fn nv_rs_os_busy_us(microseconds: u32);
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_os_cpu_clock(which: u32) -> u64;
+    #[cfg(test)]
     fn nv_rs_pascal_tlb_ack() -> u32;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
@@ -8246,6 +8247,7 @@ impl LiveEngine {
         self.flush_tlb_checked(pdb_phys).is_ok()
     }
 
+    #[cfg(test)]
     fn flush_tlb_diagnostic(&mut self, pdb_phys: u64) {
         if !self.arch_mode.is_pascal() || unsafe { nv_rs_pascal_tlb_ack() } != 0 {
             let _ = self.flush_tlb_checked(pdb_phys);
@@ -8311,6 +8313,7 @@ impl LiveEngine {
     }
 
     /// Reads `NV_PFB_PRI_MMU_CTRL` until `ready` (at most 10 000 reads, as the legacy poll).
+    #[cfg(test)]
     fn poll_mmu_ctrl(&self, ready: fn(u32) -> bool) -> bool {
         self.poll_mmu_ctrl_checked(ready).is_ok()
     }

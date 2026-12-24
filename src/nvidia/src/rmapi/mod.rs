@@ -38,6 +38,7 @@ pub mod event;
 pub mod gpu;
 mod hdmi_frl;
 pub mod l2_layout;
+pub mod maxwell_therm;
 pub mod mem_mapper;
 pub mod memory;
 pub mod node;

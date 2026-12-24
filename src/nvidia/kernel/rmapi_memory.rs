@@ -2686,7 +2686,9 @@ mod tests {
             UVM_DMA_EMPTY_KEEP_CAP, UVM_DMA_SHRINK_FLOOR_CAP, UVM_DMA_SHRINK_RETRY_BASE_INSERTS,
         };
         static UVM_DMA_TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        struct UvmDmaTestCleanup(std::sync::MutexGuard<'static, ()>);
+        struct UvmDmaTestCleanup {
+            _guard: std::sync::MutexGuard<'static, ()>,
+        }
         impl Drop for UvmDmaTestCleanup {
             fn drop(&mut self) {
                 // SAFETY: `UVM_DMA_TEST_SERIAL` exclusively serializes test access to the
@@ -2694,11 +2696,11 @@ mod tests {
                 unsafe { nv_rs_uvm_dma_release_storage() };
             }
         }
-        let _cleanup = UvmDmaTestCleanup(
-            UVM_DMA_TEST_SERIAL
+        let _cleanup = UvmDmaTestCleanup {
+            _guard: UVM_DMA_TEST_SERIAL
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        );
+        };
         // SAFETY: `_cleanup` holds `UVM_DMA_TEST_SERIAL`, providing exclusive access to
         // `UVM_CPU_DMA_LEDGER` and `UVM_CPU_DMA_SLOTS` (the only test touching them), and
         // every output pointer passed to the `nv_rs_uvm_dma_*` FFI functions points to

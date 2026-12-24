@@ -749,6 +749,24 @@ impl<A: RmAlloc> HandleIndex<A> {
         }
         None
     }
+
+    /// The lowest slot under `(k0, k1)` where `matches(slot)` is true: the one a scan of the backing `Slab` in slot
+    /// order finds first. Caller must check `self.is_active()` first.
+    pub fn lowest(
+        &self,
+        k0: u32,
+        k1: u32,
+        mut matches: impl FnMut(usize) -> bool,
+    ) -> Option<usize> {
+        let mut lowest: Option<usize> = None;
+        self.find(k0, k1, |slot| {
+            if lowest.is_none_or(|l| slot < l) && matches(slot) {
+                lowest = Some(slot);
+            }
+            false
+        });
+        lowest
+    }
 }
 
 #[cfg(test)]

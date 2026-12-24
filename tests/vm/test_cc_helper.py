@@ -5,14 +5,15 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import stat
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
 
 if __package__:
-    from .cc_helper import available_cc_cmds, cc_cmd
+    from .cc_helper import available_cc_cmds, cc_cmd, run_probe
 else:
-    from cc_helper import available_cc_cmds, cc_cmd
+    from cc_helper import available_cc_cmds, cc_cmd, run_probe
 
 
 class CcHelperTests(unittest.TestCase):
@@ -60,6 +61,32 @@ class CcHelperTests(unittest.TestCase):
             self.assertEqual(available_cc_cmds({"PATH": td, "CC": "other-cc"}), [["gcc"], ["clang"]])
             with mock.patch.dict(os.environ, {"PATH": "", "CC": "env my-cc"}, clear=True):
                 self.assertEqual(available_cc_cmds(), [["env", "my-cc"]])
+
+    def test_run_probe_forwards_args_and_returns_completed_process(self) -> None:
+        completed = subprocess.CompletedProcess(["/tmp/probe"], 0, stdout="ok\n")
+        with mock.patch.object(subprocess, "run", return_value=completed) as run_mock:
+            result = run_probe(Path("/tmp/probe"), "demo_case", cwd="/tmp", timeout=30, capture_output=True, text=True)
+        self.assertIs(result, completed)
+        run_mock.assert_called_once_with(
+            ["/tmp/probe"],
+            cwd="/tmp",
+            check=True,
+            timeout=30,
+            capture_output=True,
+            text=True,
+        )
+
+    def test_run_probe_timeout_names_case_and_budget(self) -> None:
+        with mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired(["probe"], 15)):
+            with self.assertRaisesRegex(AssertionError, r"demo_case probe timed out after 15s"):
+                run_probe(Path("probe"), "demo_case")
+
+    def test_run_probe_propagates_called_process_error(self) -> None:
+        err = subprocess.CalledProcessError(2, ["probe"])
+        with mock.patch.object(subprocess, "run", side_effect=err):
+            with self.assertRaises(subprocess.CalledProcessError) as ctx:
+                run_probe("probe", "failing_case")
+        self.assertIs(ctx.exception, err)
 
 
 if __name__ == "__main__":

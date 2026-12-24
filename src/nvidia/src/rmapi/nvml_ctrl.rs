@@ -1739,14 +1739,15 @@ pub fn ecc_aggregate_error_counts_with_dram(
 /// 0x2080b402 (`NV2080_CTRL_CMD_ECC_GET_DETAILED_ERROR_COUNTS`, 56 bytes).
 #[inline(never)]
 pub fn ecc_detailed_error_counts(ecc_enabled: bool, params: &mut [u8]) -> NvStatus {
-    ecc_detailed_error_counts_with_dram(ecc_enabled, &[0; 16], &[0; 16], params)
+    ecc_detailed_error_counts_with_dram(ecc_enabled, 0, &[0; 16], &[0; 16], params)
 }
 
 /// 0x2080b402 with live per-partition BAR0 FBPA DRAM SBE/DBE counts.
 ///
 /// Verified against `libnvidia-ml.so.580.178.04` (`0xd8e1e..0xd8ea7`):
 /// - `+0x00`: `unit` (`9` = `NV2080_ECC_UNITS_DRAM`)
-/// - `+0x04`: `location` (FBPA partition index `0..16`)
+/// - `+0x04`: `location` (index among the enabled FBPA partitions, the bits of `partitions`: stock's callers of
+///   `_nv044642rm` step over a disabled one)
 /// - `+0x08`: `sublocation` (subpartition index `0..2`; `per_fbpa_*` already sums both
 ///   subpartitions, so report it on `sublocation == 0` to prevent 2x double-counting)
 /// - `+0x10`: `eccCounts.flags` (`0x1` for DRAM/LTC, `0x3` for SRAM units)
@@ -1757,6 +1758,7 @@ pub fn ecc_detailed_error_counts(ecc_enabled: bool, params: &mut [u8]) -> NvStat
 #[inline(never)]
 pub fn ecc_detailed_error_counts_with_dram(
     ecc_enabled: bool,
+    partitions: u32,
     per_fbpa_sbe: &[u64; 16],
     per_fbpa_dbe: &[u64; 16],
     params: &mut [u8],
@@ -1774,9 +1776,12 @@ pub fn ecc_detailed_error_counts_with_dram(
     if ecc_enabled {
         let flags = if unit == 8 || unit == 9 { 0x1 } else { 0x3 };
         put(params, 0x10, flags);
-        if unit == 9 && subloc == 0 && (loc as usize) < per_fbpa_sbe.len() {
-            crate::le::idx::put_u64(params, 0x18, per_fbpa_sbe[loc as usize]);
-            crate::le::idx::put_u64(params, 0x28, per_fbpa_dbe[loc as usize]);
+        let partition = crate::gpu::gr_init::nth_set_bit(partitions, loc)
+            .map(|bit| bit as usize)
+            .filter(|&bit| bit < per_fbpa_sbe.len());
+        if let (9, 0, Some(partition)) = (unit, subloc, partition) {
+            crate::le::idx::put_u64(params, 0x18, per_fbpa_sbe[partition]);
+            crate::le::idx::put_u64(params, 0x28, per_fbpa_dbe[partition]);
         }
     }
     status::OK
@@ -2444,6 +2449,10 @@ pub fn thermal_event_temp_for_gpu(
     gpu: &crate::rmapi::gpu::GpuFacts,
     params: &mut [u8],
 ) -> NvStatus {
+    if matches!(gpu.arch()[0], 0x110 | 0x120) {
+        let limits = gpu.maxwell_thermal_limits.as_ref();
+        return super::maxwell_therm::event_temperature(limits, params);
+    }
     if params.len() < 24 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -3473,6 +3482,45 @@ pub fn thermal_event_stats(params: &mut [u8]) -> NvStatus {
     }
     zero_slice(params);
     put(params, 0, 0x00cc_3404);
+    status::OK
+}
+
+/// 0x20802087 `_nv058428rm` -> `_nv014883rm` (`NV2080_CTRL_CMD_PERF_GET_VID_ENG_PERFMON_SAMPLE`,
+/// 12 bytes) on a GPU without GSP-RM: engine type, busy percentage, sampling period.
+/// stock divergence SD-156: no value before the first sample, and a period of 1 s.
+#[inline(never)]
+pub fn perf_video_engine_sample(gpu: &crate::rmapi::gpu::GpuFacts, params: &mut [u8]) -> NvStatus {
+    if params.len() < 12 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let measured = gpu.gv100_gr_static_info_loaded;
+    let (busy, period_us) = match get(params, 0) {
+        1 | 2 if !gpu.is_gv100() => {
+            // `channel::Table::object_alloc` creates no video engine object on these GPUs, so
+            // nothing can use the engines.
+            (Some(0), 166_667)
+        }
+        engine @ (1 | 2) => {
+            let video = gpu.live_video_util;
+            let busy = if engine == 1 {
+                video.encoder
+            } else {
+                video.decoder
+            };
+            (
+                busy.filter(|_| measured),
+                crate::gpu::pmu_pmgr::IDLE_SAMPLE_PERIOD_US,
+            )
+        }
+        // NVJPG and NVOFA: stock has no counter for them on these GPUs.
+        3 | 4 => (None, 0),
+        _ => return status::INVALID_ARGUMENT,
+    };
+    let Some(busy) = busy else {
+        return status::NOT_SUPPORTED;
+    };
+    put(params, 4, busy);
+    put(params, 8, period_us);
     status::OK
 }
 

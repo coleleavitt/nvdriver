@@ -703,6 +703,15 @@ pub const PFIFO_INTR_0_RUNLIST_EVENT: u32 = 0x4000_0000;
 pub const PPBDMA_INTR_0_BASE: u32 = 0x0004_0108;
 /// `NV_PPBDMA_INTR_0_DEVICE` (bit 23): SW-class method dispatch (non-fatal; handled as SW method).
 pub const PPBDMA_INTR_0_DEVICE: u32 = 0x0080_0000;
+/// `NV_PPBDMA_INTR_0_CLEAR_FAULTED_ERROR` (bit 20, GV100). On Pascal the bit is `XBARCONNECT`.
+const PPBDMA_INTR_0_CLEAR_FAULTED_ERROR: u32 = 0x0010_0000;
+/// `NV_PPBDMA_INTR_0_METHOD` (bit 21) and `NV_PPBDMA_INTR_0_SEMAPHORE` (bit 25): the host cannot
+/// execute the method in slot 0.
+const PPBDMA_INTR_0_METHOD_OR_SEMAPHORE: u32 = 0x0220_0000;
+/// `NV_PPBDMA_METHOD0(0)` (`0x0400c0`, stride `0x2000`). `NV_PPBDMA_DATA0` follows it.
+const PPBDMA_METHOD0_BASE: u32 = 0x0004_00c0;
+/// A valid host NOP: the word that stock writes over a method that failed (`_nv027740rm`).
+const PPBDMA_METHOD_NOP: u32 = 0x8040_0008;
 /// `NV_PPBDMA_CHANNEL(0)` (`0x040120`, stride `0x2000`, GV100 `dev_pbdma.ref`): bits `11:0` = active `CHID`.
 pub const PPBDMA_CHANNEL_BASE: u32 = 0x0004_0120;
 /// `NV_PPBDMA_INTR_1(0)` (`0x040148`, stride `0x2000`).
@@ -986,6 +995,33 @@ fn read_pbdma_faulting_ctx(io: &mut impl RegisterIo, p: u32) -> Result<u32, NvSt
     }
 }
 
+/// Replaces the method in slot 0 of PBDMA `p` with a NOP when `intr0` says that this method failed.
+///
+/// GV100 `dev_pbdma.ref`, `METHOD`: changing the method to a NOP and clearing the interrupt lets the
+/// PBDMA continue. Stock does this before it clears the interrupt: `_nv028254rm` for `METHOD` and
+/// `SEMAPHORE` on GM107 to GV100, only if it finds the channel (`has_channel`), and `_nv028215rm` for
+/// `CLEAR_FAULTED_ERROR` on GV100 only.
+fn drop_failed_pbdma_method(
+    io: &mut impl RegisterIo,
+    p: u32,
+    intr0: u32,
+    has_channel: bool,
+) -> Result<(), NvStatus> {
+    if crate::gpu::bar0_poll::is_pri_fault_word(intr0) {
+        return Ok(());
+    }
+    let failed = (has_channel && (intr0 & PPBDMA_INTR_0_METHOD_OR_SEMAPHORE) != 0)
+        || ((intr0 & PPBDMA_INTR_0_CLEAR_FAULTED_ERROR) != 0
+            && crate::gpu::chip_arch::BootId::decode(io.read32(PMC_BOOT_0)?, 0).boot0_arch
+                == 0x140);
+    if failed {
+        let method = PPBDMA_METHOD0_BASE + p * PPBDMA_STRIDE;
+        io.write32(method, PPBDMA_METHOD_NOP)?;
+        io.write32(method + 4, 0)?;
+    }
+    Ok(())
+}
+
 /// Stateful storm-guarded GV100 stall interrupt servicer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StormGuardedServicer {
@@ -1230,11 +1266,12 @@ impl StormGuardedServicer {
                             if valid_i0 != 0 || valid_i1 != 0 {
                                 outcome.pbdma_id_mask |= 1u32 << p;
                             }
-                            let mut w_err: Option<NvStatus> = None;
+                            let mut w_err =
+                                drop_failed_pbdma_method(io, p, valid_i0, pbdma_ctx != 0).err();
                             if valid_i0 != 0 {
                                 outcome.pbdma_intr0 |= valid_i0;
                                 if let Err(e) = io.write32(reg0, valid_i0) {
-                                    w_err = Some(e);
+                                    w_err.get_or_insert(e);
                                 }
                             }
                             if valid_i1 != 0 {
@@ -3075,6 +3112,114 @@ mod tests {
             sink.seen,
             std::vec![(XID_PBDMA_ERROR, Some(0x0000_3456_7000), 0x8, 0, 1)]
         );
+    }
+
+    #[test]
+    fn pbdma_method_error_drops_the_failed_method_before_the_interrupt() {
+        const PBDMA: u32 = 0x4000; // PBDMA 2
+        const METHOD: u32 = 0x400c0 + PBDMA;
+        const DATA: u32 = 0x400c4 + PBDMA;
+        const INTR_0: u32 = 0x40108 + PBDMA;
+        /// `INTR_0` stays pending until slot 0 holds the NOP, if `method_error`.
+        struct MethodGpu {
+            boot0: u32,
+            intr0: u32,
+            method_error: bool,
+            inst: u32,
+            method: u32,
+            en0: u32,
+            writes: std::vec::Vec<(u32, u32)>,
+        }
+        impl RegisterIo for MethodGpu {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                let pending = self.intr0 != 0;
+                Ok(match offset {
+                    PMC_BOOT_0 => self.boot0,
+                    PMC_INTR_0 if pending => PMC_BIT_PFIFO,
+                    PMC_INTR_EN_0 => self.en0,
+                    PFIFO_INTR_0 if pending => PFIFO_INTR_0_PBDMA_INTR,
+                    PFIFO_INTR_PBDMA_ID if pending => 1 << 2,
+                    METHOD => self.method,
+                    0x2798 => self.inst, // NV_PFIFO_PBDMA_STATUS_INST(2)
+                    INTR_0 => self.intr0,
+                    _ => 0,
+                })
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    PMC_INTR_EN_SET_0 => self.en0 |= value,
+                    PMC_INTR_EN_CLEAR_0 => self.en0 &= !value,
+                    METHOD => self.method = value,
+                    INTR_0 if !self.method_error || self.method == 0x8040_0008 => {
+                        self.intr0 &= !value;
+                    }
+                    _ => {}
+                }
+                if (0x40000..0x60000).contains(&offset) {
+                    self.writes.push((offset, value));
+                }
+                Ok(())
+            }
+        }
+        struct Sink(bool, u32);
+        impl FatalFaultSink for Sink {
+            fn can_accept(&mut self) -> bool {
+                self.0
+            }
+            fn record(&mut self, _summary: PgraphExceptionSummary, xid_code: u32) {
+                assert_eq!(xid_code, XID_PBDMA_ERROR);
+                self.1 += 1;
+            }
+        }
+        let run = |boot0, intr0, method_error, inst, room| {
+            let mut gpu = MethodGpu {
+                boot0,
+                intr0,
+                method_error,
+                inst,
+                method: 0xa001_0010,
+                en0: PMC_BIT_PFIFO,
+                writes: std::vec::Vec::new(),
+            };
+            let mut sink = Sink(room, 0);
+            let mut out = ServiceOutcome::default();
+            StormGuardedServicer::new(PMC_BIT_PFIFO)
+                .thread_service_into_with_sink(&mut gpu, &mut out, &mut sink)
+                .unwrap();
+            (gpu.writes, sink.1, out.stuck_mask)
+        };
+        const GV100: u32 = 0x1400_00a1;
+        const GP104: u32 = 0x1340_00a1;
+        const INST: u32 = 0x8000_0abc;
+        // Stock's writes for each interrupt bit: `_nv027740rm`, then `_nv028346rm`.
+        for (boot0, bit) in [
+            (GV100, 0x0010_0000),
+            (GV100, 0x0020_0000),
+            (GV100, 0x0200_0000),
+            (GP104, 0x0020_0000),
+            (GP104, 0x0200_0000),
+        ] {
+            let (writes, xids, stuck) = run(boot0, bit, true, INST, true);
+            let stock = [(METHOD, 0x8040_0008), (DATA, 0), (INTR_0, bit)];
+            assert_eq!(writes, stock, "{boot0:#x} {bit:#x}");
+            assert_eq!((xids, stuck), (1, 0), "{boot0:#x} {bit:#x}");
+        }
+        // Stock leaves slot 0 alone for the other bits, and bit 20 is another error on Pascal.
+        for (boot0, bit) in [(GV100, 0x8), (GV100, 0x0080_0000), (GP104, 0x0010_0000)] {
+            let (writes, _, _) = run(boot0, bit, false, INST, true);
+            assert_eq!(writes, [(INTR_0, bit)], "{boot0:#x} {bit:#x}");
+        }
+        // No channel: stock drops the method for bit 20 only.
+        for bit in [0x0020_0000, 0x0200_0000] {
+            assert_eq!(run(GV100, bit, false, 0, true).0, [(INTR_0, bit)]);
+        }
+        let dropped = [(METHOD, 0x8040_0008), (DATA, 0), (INTR_0, 0x0010_0000)];
+        assert_eq!(run(GV100, 0x0010_0000, true, 0, true).0, dropped);
+        // A failed register read has bits 20 and 25 set, but it says nothing about the method.
+        let (writes, _, _) = run(GV100, 0xbad0_0100, false, INST, true);
+        assert_eq!(writes, [(INTR_0, 0xbad0_0100)]);
+        // No room to record the fault: everything stays as it is for the next pass.
+        assert!(run(GV100, 0x0020_0000, true, INST, false).0.is_empty());
     }
 
     #[test]

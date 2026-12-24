@@ -1023,6 +1023,9 @@ struct Mirror {
     /// True once an ambiguous/timed-out `0x0080_1909` RPC left GSP-RM's refcount unknown;
     /// disables local short-circuiting so subsequent calls forward directly to GSP-RM.
     cuda_limit_desynced: bool,
+    /// A device whose default VA space was set by `NV0080_CTRL_CMD_DMA_SET_DEFAULT_VASPACE` (`0x0080_1812`)
+    /// (`deviceSetDefaultVASpace`), for [`answer_cpu_rm_device_dma`].
+    default_vaspace_set: bool,
     /// Intrusive hash-chain next slot (`0` = end, else `slot_index + 1`) for `class != CLASS_ROOT`.
     next: u16,
 }
@@ -1070,6 +1073,7 @@ const EMPTY: Mirror = Mirror {
     descendant_alloc_key: 0,
     cuda_limit_refcnt: 0,
     cuda_limit_desynced: false,
+    default_vaspace_set: false,
     next: 0,
 };
 
@@ -2314,6 +2318,7 @@ fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64) -> bool {
         descendant_alloc_key: 0,
         cuda_limit_refcnt: 0,
         cuda_limit_desynced: false,
+        default_vaspace_set: false,
         next: 0,
     };
     if add(root) {
@@ -2624,6 +2629,61 @@ fn answer_cpu_rm_entries(g: &Ga10xGpu, cmd: u32, v2: &mut [u8]) {
         }
         0x2080_0102 => cpu_rm_info::patch_gpu_info_list(v2, 4, n, g.boot_id().arch_family()),
         _ => {}
+    }
+}
+
+/// GSP-RM's reply to `NV0080_CTRL_CMD_DMA_ADV_SCHED_GET_VA_CAPS` (`0x0080_1806`) on a device, completed with the
+/// `vaRangeLo` NVIDIA's kernel side answers. The control has no ROUTE_TO_PHYSICAL (flags 0x10009): stock CPU-RM
+/// answers it from its own spaces (`deviceCtrlCmdDmaAdvSchedGetVaCaps_IMPL`, `dma.c:603-636`, the same in 580.178.04
+/// and 620.85.02), and `vaRangeLo` is the space's start (`gvaspaceGetVasInfo`, `gpu_vaspace.c:1972`). GSP-RM answers
+/// from its own copies, whose reserved base is 64 MiB (`0x400_0000` in a GA102 reply where stock 620.85.02 answers
+/// `0x10_0000`); every other field is GSP-RM's and matches stock.
+///
+/// - `hVASpace` 0: a GSP client answers from the GPU group's global space while the device has no space of its
+///   own, else from the device's (`vaspaceGetByHandleOrDeviceDefault`), whatever the device's VA flags and mode.
+///   Each of those is made with `vaStart` 0 (`_kgmmuCreateGlobalVASpace`, `kern_gmmu.c:269`; `deviceInitClientShare`,
+///   `device_share.c:268`), so it starts at `gvaspaceGetReservedVaspaceBase`, 1 MiB on the Linux build
+///   ([`VA_START_MIN`]; `gvaspaceConstruct_IMPL`, `gpu_vaspace.c:1029-1032`). Only a default set from a 0x90f1 object (`0x0080_1812`) can start elsewhere:
+///   that space is not known here and GSP-RM's answer stays (stock divergence SD-146).
+/// - another handle: the start of the 0x90f1 space it names, as the kernel side's own handler describes it
+///   (`GpuClasses::va_caps_space`); a space the kernel side does not know keeps GSP-RM's answer.
+///
+/// Out of line and given the mirror slot of the control's object rather than its fields, so the route's control
+/// entry gains no call that passes arguments on the stack: LLVM's x86 call frame pass decides per function whether
+/// to turn every such call's argument stores into pushes, and the module gate counts each push.
+///
+/// [`VA_START_MIN`]: nv_rs_core::rmapi::vaspace::VA_START_MIN
+#[inline(never)]
+fn answer_cpu_rm_device_dma(node: &Node, slot: usize, cmd: u32, params: &mut [u8]) {
+    use nv_rs_core::rmapi::vaspace;
+    let m = table()[slot];
+    if !m.is_device() {
+        return;
+    }
+    if cmd != vaspace::CMD_VA_CAPS || params.len() < vaspace::VA_CAPS_BYTES {
+        return;
+    }
+    let start = match rd(params, 164) {
+        0 if m.default_vaspace_set => None,
+        0 => Some(vaspace::VA_START_MIN),
+        handle => node.classes.find(m.client, m.object).and_then(|device| {
+            let space = node.classes.va_caps_space(&node.gpus, &device, handle).ok();
+            space.map(|(space, _)| space.start)
+        }),
+    };
+    if let Some(start) = start {
+        wr64(params, 168, start);
+    }
+}
+
+/// Records that a `NV0080_CTRL_CMD_DMA_SET_DEFAULT_VASPACE` (`0x0080_1812`) on the device of mirror slot `slot` may
+/// have applied: GSP-RM accepted it, or its outcome was lost after the request was posted (CPU-RM's device takes the
+/// default before forwarding, `deviceCtrlCmdDmaSetDefaultVASpace_IMPL`). The device's `0x0080_1806` then keeps
+/// GSP-RM's `vaRangeLo` for `hVASpace` 0.
+#[inline(never)]
+fn mark_default_vaspace_set(slot: usize) {
+    if table()[slot].is_device() {
+        table()[slot].default_vaspace_set = true;
     }
 }
 
@@ -4610,6 +4670,11 @@ pub(crate) fn pre_for_file(
         wr(top, 28, ST_NOT_SUPPORTED);
         return Some(0);
     }
+    // a 0x0080_1812 that may have applied (success, or an outcome lost after posting) leaves the device's default
+    // space to GSP-RM from now on (stock divergence SD-146)
+    if cmd == 0x0080_1812 && control_reply_may_mutate(r) {
+        mark_default_vaspace_set(m_slot);
+    }
     let copied_back = match fw::route_control_copyback(r, params.len()) {
         Some(Ok(copied)) => copied,
         Some(Err(st)) => {
@@ -4748,6 +4813,7 @@ pub(crate) fn pre_for_file(
     }
     if copied_back {
         answer_cpu_rm_entries(g, cmd, params);
+        answer_cpu_rm_device_dma(node, m_slot, cmd, params);
         g.rm_ctrl_cache
             .note_answer(m.class, cmd, cache_key_before, 0, Some(params));
         if cmd == 0x2080_019f && m.class == 0x2080 {
@@ -5969,6 +6035,8 @@ fn post_dup_object(
         descendant_alloc_key: src_m.descendant_alloc_key,
         cuda_limit_refcnt: 0,
         cuda_limit_desynced: false,
+        // a duplicate of a device whose default space was set keeps GSP-RM's answer as its source does
+        default_vaspace_set: src_m.default_vaspace_set,
         next: 0,
     };
     if let Err(st) = record(g, m) {
@@ -7821,6 +7889,7 @@ fn post_alloc(
         descendant_alloc_key: 0,
         cuda_limit_refcnt: 0,
         cuda_limit_desynced: false,
+        default_vaspace_set: false,
         next: 0,
     };
     match class {
@@ -10861,6 +10930,7 @@ pub(crate) fn test_seed_client_root_and_action(
         descendant_alloc_key: 0,
         cuda_limit_refcnt: 0,
         cuda_limit_desynced: false,
+        default_vaspace_set: false,
         next: 0,
     }));
     set_nonstall_action(client, gpu, source, ev_idx, action);
@@ -12702,7 +12772,7 @@ fn fast_semsurf_control_with(
                         }
                         i += 1;
                     }
-                    if let Some(s) = slot {
+                    if slot.is_some() {
                         let kcb_reserved = if callback_fn != 0 {
                             if !crate::ga10x_events::SEMSURF_KCB
                                 .try_reserve(RM_DEFERRED_KCB_RESERVE)
@@ -14401,6 +14471,7 @@ pub(crate) fn modeset_gsp_register_mem(
             descendant_alloc_key: 0,
             cuda_limit_refcnt: 0,
             cuda_limit_desynced: false,
+            default_vaspace_set: false,
             next: 0,
         },
     )
@@ -15197,7 +15268,7 @@ mod tests {
                 unsafe { fixture_gsp_regs(true) };
                 let _fixture = RegsFixture;
                 let g = ga10x::get(gpu).expect("test gpu");
-                let mut get_time = |node: &mut Node, params: &mut [u8; 8]| {
+                let get_time = |node: &mut Node, params: &mut [u8; 8]| {
                     let mut top = [0u8; 32];
                     wr(&mut top, 0, client);
                     wr(&mut top, 4, subdev);
@@ -21527,6 +21598,134 @@ mod tests {
         assert_eq!(run(true, false, 0x9096, 0x9096_0107, &ok, 2), (1, 15, 2));
         let mut p = reply(2);
         rewrite_r620_reply_on_580(|| panic!("version looked up"), false, 0x2080, 0x2080_0102, &ok, &mut p);
+    }
+
+    /// `0x0080_1806` takes every field from GSP-RM but `vaRangeLo`, which is stock CPU-RM's: 1 MiB for `hVASpace` 0
+    /// on any device (the global space or one made with `vaStart` 0), where 580 GSP-RM says 64 MiB. A device whose
+    /// default was set by `0x0080_1812` (or may have been: an outcome lost after posting), a duplicate of it, and a
+    /// space handle the kernel side does not know keep GSP-RM's answer; a refused `0x0080_1812` changes nothing.
+    #[test]
+    fn va_caps_range_lo_is_the_kernel_sides_space_start() {
+        use nv_rs_core::rmapi::vaspace::{CMD_VA_CAPS, VA_CAPS_BYTES, VA_START_MIN};
+        let gpu = 0x580c_a00du32;
+        // a kernel client: `0x0080_1812` is privileged (UVM sets a default space)
+        let (client, owner) = (0xc1e5_801du32, KERNEL_MODESET_OWNER);
+        let (plain, flagged) = (0x0080_801du32, 0x0080_801eu32);
+        // GSP-RM's reply: 49 VA bits, 64 KiB big pages, a 64 MiB range start
+        let mut gsp = [0u8; VA_CAPS_BYTES];
+        wr(&mut gsp, 0, 0x31);
+        wr(&mut gsp, 12, 0x1_0000);
+        wr64(&mut gsp, 168, 0x400_0000);
+        wr64(&mut gsp, 184, 0x2021_1000);
+        // GSP-RM echoes the request's `hVASpace`
+        let asked = [(plain, 0u32), (flagged, 0), (plain, 0x90f1_0001), (flagged, 0)];
+        let reply = asked.map(|(_, space)| {
+            let mut p = gsp;
+            wr(&mut p, 164, space);
+            control_reply(CMD_VA_CAPS, 0, &p)
+        });
+        // `flagged` gets a default space before the last question; then `plain` has one refused (its start stays
+        // 1 MiB) and one whose outcome is lost (GSP-RM's from then on); a duplicate of `flagged` keeps GSP-RM's
+        let set_default = control_reply(0x0080_1812, 0, &0x90f1_0002u32.to_le_bytes());
+        let refused = control_reply(0x0080_1812, ST_INVALID_ARGUMENT, &0x90f1_0002u32.to_le_bytes());
+        let timed_out = control_reply(0x0080_1812, ST_TIMEOUT, &0x90f1_0002u32.to_le_bytes());
+        let dup_ok = [0u8; nv_rs_core::gpu::gsp_rpc::DUP_OBJECT_PAYLOAD_BYTES];
+        let duplicate = 0x0080_801fu32;
+        let control = fw::function::GSP_RM_CONTROL;
+        let replies = [
+            (control, &reply[0][..]),
+            (control, &reply[1][..]),
+            (control, &reply[2][..]),
+            (control, &set_default[..]),
+            (control, &reply[3][..]),
+            (control, &refused[..]),
+            (control, &reply[0][..]),
+            (control, &timed_out[..]),
+            (control, &reply[0][..]),
+            (fw::function::DUP_OBJECT, &dup_ok[..]),
+            (control, &reply[1][..]),
+        ];
+        let mut node = Node::new();
+        for (handle, default_va_geometry) in [(plain, true), (flagged, false)] {
+            assert!(node
+                .classes
+                .insert_entry(nv_rs_core::rmapi::gpu::Entry {
+                    client,
+                    handle,
+                    parent: client,
+                    kind: nv_rs_core::rmapi::gpu::Kind::Device,
+                    gpu_id: gpu,
+                    instance: 0,
+                    cache_instance: None,
+                    watchdog: nv_rs_core::rmapi::providers::kernel_rc::Requests::default(),
+                    resource_locks: [0; 3],
+                    va_mode: 0,
+                    va_plain: false,
+                    default_va_geometry,
+                    dma_offset: 0,
+                    dma_limit: 0,
+                    default_pdb: None,
+                    default_space_id: 0,
+                    ctxdma_flags: 0,
+                    ctxdma_offset: 0,
+                    ctxdma_limit: 0,
+                    ctxdma_memory_id: 0,
+                    is_notifier: false,
+                })
+                .is_ok());
+        }
+        crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp_rm| {
+            ga10x::with_test_control_gpu(gpu, gsp_rm, || {
+                for (parent, object, class) in
+                    [(0, client, 0), (client, plain, 0x0080), (client, flagged, 0x0080)]
+                {
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        parent,
+                        object,
+                        class,
+                        ..EMPTY
+                    }));
+                }
+                let ask = |node: &mut Node, device: u32, space: u32| {
+                    let mut p = [0u8; VA_CAPS_BYTES];
+                    wr(&mut p, 164, space);
+                    let r = control_through_pre(node, (client, owner), device, CMD_VA_CAPS, &mut p, &mut []);
+                    assert_eq!(r, (Some(0), 0));
+                    let mut want = gsp;
+                    wr(&mut want, 164, space);
+                    wr64(&mut want, 168, 0);
+                    let lo = u64::from(rd(&p, 168)) | u64::from(rd(&p, 172)) << 32;
+                    wr64(&mut p, 168, 0);
+                    assert_eq!(p, want);
+                    lo
+                };
+                let got = asked[..3].iter().map(|&(device, space)| ask(&mut node, device, space)).collect::<std::vec::Vec<_>>();
+                assert_eq!(got, [VA_START_MIN, VA_START_MIN, 0x400_0000]);
+                let mut p = 0x90f1_0002u32.to_le_bytes();
+                let r = control_through_pre(&mut node, (client, owner), flagged, 0x0080_1812, &mut p, &mut []);
+                assert_eq!(r, (Some(0), 0));
+                assert_eq!(ask(&mut node, asked[3].0, asked[3].1), 0x400_0000);
+                let mut set = |node: &mut Node, device: u32| {
+                    let mut p = 0x90f1_0002u32.to_le_bytes();
+                    control_through_pre(node, (client, owner), device, 0x0080_1812, &mut p, &mut []).1
+                };
+                assert_eq!(set(&mut node, plain), ST_INVALID_ARGUMENT);
+                assert_eq!(ask(&mut node, plain, 0), VA_START_MIN);
+                assert_eq!(set(&mut node, plain), ST_TIMEOUT);
+                assert_eq!(ask(&mut node, plain, 0), 0x400_0000);
+                let mut top = [0u8; 24];
+                for (offset, value) in [(0, client), (4, client), (8, duplicate), (12, client), (16, flagged)] {
+                    wr(&mut top, offset, value);
+                }
+                let mut os = nv_rs_core::rmapi::memory::NoOs;
+                assert_eq!(post_dup_object(&mut node, &mut os, &top, owner), Some(0));
+                assert_eq!(ask(&mut node, duplicate, 0), 0x400_0000);
+                drop_client(gpu, client);
+            });
+        });
     }
 
     /// On Ampere a copy engine object's engine is its channel's: on a GR channel GR's partner CE for the channel's

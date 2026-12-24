@@ -877,9 +877,11 @@ static bool nv_rs_hmm_vma_has_cow_sharing(struct vm_area_struct *vma)
 bool nv_rs_hmm_must_use_sysmem(struct mm_struct *mm, u64 addr)
 {
     struct vm_area_struct *vma = vma_lookup(mm, (unsigned long)addr);
+    /* VM_SPECIAL and is_vm_hugetlb_page() spelled out: Linux 7.4 has neither */
+    const unsigned long unmovable = VM_IO | VM_DONTEXPAND | VM_PFNMAP | VM_MIXEDMAP | VM_HUGETLB;
 
-    return !vma || nv_rs_hmm_vma_has_cow_sharing(vma) || !vma_is_anonymous(vma) || (vma->vm_flags & VM_SPECIAL) ||
-           vma_is_dax(vma) || is_vm_hugetlb_page(vma);
+    return !vma || nv_rs_hmm_vma_has_cow_sharing(vma) || !vma_is_anonymous(vma) || (vma->vm_flags & unmovable) ||
+           vma_is_dax(vma);
 }
 
 /* One page's migration to a GPU (uvm_hmm_va_block_service_locked, uvm_hmm.c:3050-3200, for a one-page region). */

@@ -28,6 +28,7 @@ Where stock NVIDIA `580.178.04` avoids `#if LINUX_VERSION_CODE` guards altogethe
 
 - **`.llseek` omitted (`NULL`)** across `diagnostic.c`, `gpu_owner.c`, `uvm_node.c`, and `rmapi_node.c` (×2): matches stock `nvidia_fops` (`nv.c:227`) and `uvm_fops` (`uvm.c:1076`). Returns `-ESPIPE` on every kernel version (5.15–7.3+) without referencing the removed `no_llseek` macro (gone in v6.12).
 - **`container_of()` for `struct timer_list`** in `nano_timer_adapter.c`: matches stock `common/inc/nv-timer.h:39` and works on every kernel version without `from_timer` / `timer_container_of` (v6.16) guards.
+- **The VMA flags themselves instead of `VM_SPECIAL` and `is_vm_hugetlb_page()`** in `hmm_adapter.c` (`nv_rs_hmm_must_use_sysmem`): 7.4 dropped the first and renamed the second to `vma_is_hugetlb()` (stock 620.85.02 conftest `NV_VMA_IS_HUGETLB_PRESENT`). The flags have the same names on every supported kernel.
 - **`#if defined(MAX_PAGE_ORDER)`** in `rom_fw_adapter.c`: matches stock `common/inc/nv-linux.h:335` (`order > MAX_PAGE_ORDER` on ≥6.8, `order >= MAX_ORDER` on older kernels and distro backports).
 
 ## Version guards

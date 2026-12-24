@@ -430,6 +430,11 @@ fn sm_score(
     Ok(((least * 0x400 + world) * 0x400 + balance) as i32)
 }
 
+/// The position of the set bit of `mask` that has `n` set bits below it.
+pub(crate) fn nth_set_bit(mask: u32, n: u32) -> Option<u32> {
+    (0..32).filter(|bit| mask >> bit & 1 != 0).nth(n as usize)
+}
+
 /// Graphics+a90 `_nv032985rm(gpu, graphics, gpc, tpc, &index)`: the position
 /// of the TPC among the TPCs of the GPC's PPC units. `Err` is status 0x40.
 fn tpc_position(geometry: &Geometry, chip: &Chip, gpc: usize, tpc: u32) -> Result<u32, NvStatus> {
@@ -495,9 +500,7 @@ fn sm_ids(geometry: &mut Geometry, chip: &Chip) -> Result<(), NvStatus> {
         let position = tpc_position(geometry, chip, usize::from(entry.gpc), u32::from(entry.tpc))?;
         // The bit of the fuse TPC mask (record +18) with that many set bits below it.
         let mask = geometry.records[usize::from(entry.gpc)].tpc_mask;
-        let physical = (0..32u32)
-            .filter(|bit| mask >> bit & 1 != 0)
-            .nth(position as usize);
+        let physical = nth_set_bit(mask, position);
         geometry.sm_tpcs[slot].physical = physical.map_or(-1, |bit| bit as i8);
     }
     Ok(())
@@ -569,7 +572,7 @@ pub fn init_locked_into<I: Io>(
         if mask == 0 {
             return Ok(Err(INVALID_STATE));
         }
-        let Some(physical) = (0..32).filter(|bit| mask >> bit & 1 != 0).nth(index) else {
+        let Some(physical) = nth_set_bit(mask, index as u32) else {
             return Ok(Err(INVALID_ARGUMENT));
         };
         // Graphics+cd0 _nv033254rm accepts every GPC and reports its TPC count.

@@ -649,18 +649,78 @@ fn sort_extents_by_base(extents: &mut [Extent]) {
     heapsort_by_key(extents, |extent| extent.base);
 }
 
-/// Sorts `extents` by `base` for [`merge_sorted_extents`], whose result does not depend on the order of extents with
-/// the same base (any sort gives it the same extents). A natural merge sort through `buf`: O(n) when the extents come
-/// in a few ascending or descending runs, as the extents of one VA space do (each index yields its own in insertion
-/// order), and O(n log n) at worst. [`sort_extents_by_base`]'s heapsort is O(n log n) on every input, and running it
-/// on each allocation of an address space made every allocation cost O(n log n) in the live ones. When `buf` cannot
-/// grow to `extents.len()` the heapsort runs instead, with the same merged result.
-fn sort_extents_for_merge<A: RmAlloc>(extents: &mut [Extent], buf: &mut DynVec<Extent, A>) {
+/// Most monotone lanes [`sort_extents_for_merge`] deals its input into before it leaves the sort to the heapsort. The
+/// lanes (16 bytes each) are zeroed with stores the compiler keeps inline: past 128 bytes it calls `memset`, which the
+/// kernel object must not.
+const SORT_LANES: usize = 6;
+
+/// One lane of [`sort_extents_for_merge`]: the extents dealt to it so far keep their order and are monotone in `base`.
+#[derive(Clone, Copy)]
+struct SortLane {
+    /// Base of the last extent dealt to it.
+    last: u64,
+    len: u32,
+    /// 0 while it holds one extent, then 1 (non-decreasing) or -1 (non-increasing).
+    dir: i8,
+}
+
+impl SortLane {
+    const EMPTY: Self = Self {
+        last: 0,
+        len: 0,
+        dir: 0,
+    };
+}
+
+/// Deals the extent at `base` to the first of `lanes[..*used]` it keeps monotone, or to a new lane: its index, or
+/// `None` when all [`SORT_LANES`] are taken and none fits.
+#[inline(always)]
+fn deal_extent(lanes: &mut [SortLane; SORT_LANES], used: &mut usize, base: u64) -> Option<usize> {
+    for (i, lane) in lanes[..*used].iter_mut().enumerate() {
+        let fits = match lane.dir {
+            0 => true,
+            1 => base >= lane.last,
+            _ => base <= lane.last,
+        };
+        if fits {
+            if lane.dir == 0 {
+                lane.dir = if base >= lane.last { 1 } else { -1 };
+            }
+            lane.last = base;
+            lane.len += 1;
+            return Some(i);
+        }
+    }
+    if *used == SORT_LANES {
+        return None;
+    }
+    lanes[*used] = SortLane {
+        last: base,
+        len: 1,
+        dir: 0,
+    };
+    *used += 1;
+    Some(*used - 1)
+}
+
+/// Most natural runs [`sort_extents_for_merge`] merges as they come; more go through the lanes.
+const FEW_RUNS: usize = 8;
+
+/// Reverses the falling natural runs of `extents` in place, so all of them ascend, and returns how many there are.
+/// Past [`FEW_RUNS`] it puts back what it reversed and returns `FEW_RUNS + 1`.
+fn rise_extent_runs(extents: &mut [Extent]) -> usize {
     let n = extents.len();
-    // Descending runs become ascending ones; one run left is sorted.
+    let (mut fall_start, mut fall_end) = ([0usize; FEW_RUNS], [0usize; FEW_RUNS]);
+    let mut falls = 0usize;
     let mut runs = 0usize;
     let mut i = 0usize;
     while i < n {
+        if runs == FEW_RUNS {
+            for k in 0..falls {
+                extents[fall_start[k]..fall_end[k]].reverse();
+            }
+            return FEW_RUNS + 1;
+        }
         let start = i;
         i += 1;
         if i < n && extents[i].base < extents[i - 1].base {
@@ -668,6 +728,9 @@ fn sort_extents_for_merge<A: RmAlloc>(extents: &mut [Extent], buf: &mut DynVec<E
                 i += 1;
             }
             extents[start..i].reverse();
+            fall_start[falls] = start;
+            fall_end[falls] = i;
+            falls += 1;
         } else {
             while i < n && extents[i].base >= extents[i - 1].base {
                 i += 1;
@@ -675,23 +738,85 @@ fn sort_extents_for_merge<A: RmAlloc>(extents: &mut [Extent], buf: &mut DynVec<E
         }
         runs += 1;
     }
+    runs
+}
+
+/// Sorts `extents` by `base` for [`merge_sorted_extents`], whose result does not depend on the order of extents with
+/// the same base (any sort gives it the same extents). The extents of a VA space come from per-space index chains
+/// newest first, so each allocator direction gives one monotone sequence: bottom-up allocations fall, top-down ones
+/// (sparse reservations) rise. Up to [`FEW_RUNS`] natural runs (one index after another) are reversed in place where
+/// they fall and merged pairwise through `buf`. When the two directions interleave in one chain a run ends every few
+/// extents, and a natural merge sort costs O(n log n); the extents are then dealt, in order, into at most
+/// [`SORT_LANES`] monotone lanes laid out one after another in `buf`, the falling ones are reversed and the lanes are
+/// merged pairwise. Either is O(n) for the fixed bounds. [`sort_extents_by_base`]'s heapsort is O(n log n) on every
+/// input, and running it on each allocation of an address space made every allocation cost O(n log n) in the live
+/// ones. It still runs when the extents need more lanes or `buf` cannot grow to `extents.len()`, with the same merged
+/// result. Returns how many merge passes it made (none when one run, or the heapsort, sorted the extents).
+#[inline(never)]
+fn sort_extents_for_merge<A: RmAlloc>(
+    extents: &mut [Extent],
+    buf: &mut DynVec<Extent, A>,
+) -> usize {
+    let n = extents.len();
+    let runs = rise_extent_runs(extents);
     if runs <= 1 {
-        return;
+        return 0;
+    }
+    let mut lanes = [SortLane::EMPTY; SORT_LANES];
+    let mut used = 0usize;
+    if runs > FEW_RUNS {
+        if n > u32::MAX as usize {
+            sort_extents_by_base(extents);
+            return 0;
+        }
+        for ext in extents.iter() {
+            if deal_extent(&mut lanes, &mut used, ext.base).is_none() {
+                sort_extents_by_base(extents);
+                return 0;
+            }
+        }
     }
     if !buf.reserve_total(n) {
         sort_extents_by_base(extents);
-        return;
+        return 0;
     }
     while buf.len() < n {
         if !buf.try_push(Extent { base: 0, last: 0 }) {
             sort_extents_by_base(extents);
-            return;
+            return 0;
         }
     }
     let buf = &mut buf.as_mut_slice()[..n];
-    let mut in_extents = true;
+    // where the ascending runs are: in `extents`, or one per lane in `buf`
+    let mut in_extents = used == 0;
+    if !in_extents {
+        // Each lane's place in `buf`; dealing again from no lanes (a new lane is written whole) deals every extent to
+        // the same lane.
+        let mut next = [0usize; SORT_LANES];
+        let mut at = 0usize;
+        for i in 0..used {
+            next[i] = at;
+            at += lanes[i].len as usize;
+        }
+        used = 0;
+        for ext in extents.iter() {
+            let Some(i) = deal_extent(&mut lanes, &mut used, ext.base) else {
+                return 0; // not reached: the first deal fitted every extent
+            };
+            buf[next[i]] = *ext;
+            next[i] += 1;
+        }
+        for i in 0..used {
+            let start = next[i] - lanes[i].len as usize;
+            if lanes[i].dir < 0 {
+                buf[start..next[i]].reverse();
+            }
+        }
+    }
+    let mut passes = 0usize;
     loop {
-        runs = if in_extents {
+        passes += 1;
+        let runs = if in_extents {
             merge_extent_runs(extents, buf)
         } else {
             merge_extent_runs(buf, extents)
@@ -707,6 +832,7 @@ fn sort_extents_for_merge<A: RmAlloc>(extents: &mut [Extent], buf: &mut DynVec<E
             extents[k] = core::hint::black_box(buf[k]);
         }
     }
+    passes
 }
 
 /// One pass of [`sort_extents_for_merge`]: merges each pair of adjacent ascending runs of `src` into `dst` (same
@@ -814,6 +940,156 @@ impl<A: RmAlloc> VirtCacheSlot<A> {
             extents: DynVec::new(),
         }
     }
+}
+
+/// Number of [`SpaceUnionSlot`]s: the address spaces allocated in at the same time.
+const SPACE_UNION_SLOTS: usize = 8;
+
+/// The address space whose occupied extents a [`SpaceUnionSlot`] holds: with `with_objects`, what
+/// [`Table::virtual_alloc_reserved_indexed_for_geom`] collects for it without the reserved ranges it is given, the
+/// objects and reserving mappings [`Table::collect_matching_virtual_extents_indexed`] takes; with `with_dma_maps`, the
+/// DMA maps of the space (`gpu::GpuClasses` reports them through [`Table::space_unions_on_dma_map`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SpaceQuery {
+    gpu: u32,
+    explicit_new: bool,
+    space_pdb: u64,
+    space_id: u64,
+    with_objects: bool,
+    with_dma_maps: bool,
+}
+
+impl SpaceQuery {
+    const NONE: Self = Self {
+        gpu: 0,
+        explicit_new: false,
+        space_pdb: 0,
+        space_id: 0,
+        with_objects: false,
+        with_dma_maps: false,
+    };
+
+    /// Whether quarantined ranges count (they belong to a hardware root, which an explicit space without one has
+    /// not).
+    fn takes_quarantined(self) -> bool {
+        !(self.explicit_new && self.space_pdb == 0)
+    }
+
+    /// Whether [`Table::collect_matching_virtual_extents_indexed`] takes an object or reserving mapping stamped `st`:
+    /// the union of the index chains it walks for this query and of the conditions it puts on each. The tests check
+    /// every cached answer against a fresh collection.
+    fn takes_stamp(self, st: VirtRootStamp) -> bool {
+        if !(self.with_objects && st.stamped && st.valid && st.gpu == self.gpu) {
+            return false;
+        }
+        let (pdb, sid) = (self.space_pdb, self.space_id);
+        if self.explicit_new && pdb == 0 {
+            sid != 0 && st.space_id == sid
+        } else if pdb != 0 && sid != 0 {
+            st.space_id == sid || (st.space_id == 0 && st.space_pdb == pdb)
+        } else if pdb != 0 {
+            st.space_pdb == pdb
+        } else {
+            (!st.explicit_new && st.space_pdb == 0)
+                || (sid != 0 && st.space_id == sid && (st.explicit_new || st.space_pdb != 0))
+        }
+    }
+}
+
+/// The occupied extents of one [`SpaceQuery`], sorted and merged, kept up to date as objects, reserving mappings and
+/// DMA maps of the space come and go, so an allocation in a space with thousands of them need not collect, sort and
+/// merge them all again. `aliased` once two of them overlapped: a removal then cannot tell what else still covers its
+/// range, and the slot goes invalid until the next allocation collects again.
+struct SpaceUnionSlot<A: RmAlloc = DefaultAlloc> {
+    query: SpaceQuery,
+    valid: bool,
+    aliased: bool,
+    len: usize,
+    tick: u64,
+    extents: DynVec<Extent, A>,
+}
+
+impl<A: RmAlloc> SpaceUnionSlot<A> {
+    const fn new() -> Self {
+        Self {
+            query: SpaceQuery::NONE,
+            valid: false,
+            aliased: false,
+            len: 0,
+            tick: 0,
+            extents: DynVec::new(),
+        }
+    }
+}
+
+/// The occupied range of a virtual object as [`Table::collect_matching_virtual_extents_indexed`] takes it, and
+/// whether it is a quarantined one (taken only by some spaces, [`SpaceQuery::takes_quarantined`]).
+fn virt_object_extent(backing: &Backing) -> Option<(Extent, bool)> {
+    match *backing {
+        Backing::Virtual {
+            range: Some(ext), ..
+        } => Some((ext, false)),
+        Backing::QuarantinedVirtual { range, .. } => Some((range, true)),
+        _ => None,
+    }
+}
+
+/// Whether one of `merged` (sorted, disjoint) meets `[base, last]`.
+fn extents_meet(merged: &[Extent], base: u64, last: u64) -> bool {
+    let i = merged.partition_point(|e| e.last < base);
+    merged.get(i).is_some_and(|e| e.base <= last)
+}
+
+/// Whether two of the extents, sorted by base, overlap.
+fn sorted_extents_alias(extents: &[Extent]) -> bool {
+    let mut max_last = 0u64;
+    for (i, ext) in extents.iter().enumerate() {
+        if i > 0 && ext.base <= max_last {
+            return true;
+        }
+        if i == 0 || ext.last > max_last {
+            max_last = ext.last;
+        }
+    }
+    false
+}
+
+/// Keeps `merged`, the occupied extents of `query` sorted and merged (`aliased`: two of them overlapped before the
+/// merge), in the least recently used of `slots`, at `tick`. Nothing is kept when the slot cannot grow.
+fn space_union_fill<A: RmAlloc>(
+    slots: &mut [SpaceUnionSlot<A>],
+    tick: u64,
+    query: SpaceQuery,
+    aliased: bool,
+    merged: &[Extent],
+) {
+    let mut victim = 0usize;
+    let mut best_tick = u64::MAX;
+    for (i, slot) in slots.iter().enumerate() {
+        if !slot.valid {
+            victim = i;
+            break;
+        }
+        if slot.tick < best_tick {
+            best_tick = slot.tick;
+            victim = i;
+        }
+    }
+    let Some(slot) = slots.get_mut(victim) else {
+        return;
+    };
+    slot.valid = false;
+    slot.extents.clear();
+    for &ext in merged {
+        if !slot.extents.try_push(ext) {
+            return;
+        }
+    }
+    slot.query = query;
+    slot.len = merged.len();
+    slot.aliased = aliased;
+    slot.tick = tick;
+    slot.valid = true;
 }
 
 /// Inserts `ext` into the sorted, maximally-merged `cache[..*len]`.
@@ -3432,6 +3708,8 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// O(1) chained hash index over live (`handle != 0`) `FLAG_SPARSE` ranged virtual objects.
     sparse_virt_index: HandleIndex<A>,
     sparse_virt_live: usize,
+    /// Live `Backing::QuarantinedVirtual` objects.
+    quarantined_live: usize,
     /// O(1) chained hash index over stamped `reserves_va` `dma_mappings` with `space_id != 0`.
     dma_va_by_sid: HandleIndex<A>,
     dma_va_sid_live: usize,
@@ -3491,6 +3769,16 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// `(client, space)` covering `Backing::Virtual` + `reserves_va` `dma_mappings`.
     virt_caches: [VirtCacheSlot<A>; VIRT_CACHE_SLOTS],
     virt_cache_tick: u64,
+    /// LRU slots of the occupied extents of the spaces allocated in through
+    /// [`Self::virtual_alloc_reserved_indexed_for_geom`].
+    space_unions: [SpaceUnionSlot<A>; SPACE_UNION_SLOTS],
+    space_union_tick: u64,
+    /// Kept occupied extents the tests checked against a fresh collection.
+    #[cfg(test)]
+    space_union_checks: usize,
+    /// Whether tests check kept occupied extents (not when they time allocations).
+    #[cfg(test)]
+    pub(crate) check_space_unions: bool,
     /// GPUs whose frees scrub on the CE. Stays set after the spans drain, so a clean grant
     /// does not fall back to an alloc-time zero.
     scrub_gpus: DynVec<u32, A>,
@@ -3630,6 +3918,7 @@ impl<A: RmAlloc> Table<A> {
             virt_zero_sid_live: 0,
             sparse_virt_index: HandleIndex::new(),
             sparse_virt_live: 0,
+            quarantined_live: 0,
             dma_va_by_sid: HandleIndex::new(),
             dma_va_sid_live: 0,
             dma_va_by_pdb: HandleIndex::new(),
@@ -3668,6 +3957,12 @@ impl<A: RmAlloc> Table<A> {
                 VirtCacheSlot::new(),
             ],
             virt_cache_tick: 0,
+            space_unions: [const { SpaceUnionSlot::new() }; SPACE_UNION_SLOTS],
+            space_union_tick: 0,
+            #[cfg(test)]
+            space_union_checks: 0,
+            #[cfg(test)]
+            check_space_unions: true,
             scrub_gpus: DynVec::new(),
             scrub_closed: DynVec::new(),
             scrub_dropped: DynVec::new(),
@@ -5212,6 +5507,73 @@ impl<A: RmAlloc> Table<A> {
     ) -> Result<Option<Extent>, NvStatus> {
         self.virtual_alloc_reserved(client, space, block, heap, None)
     }
+    /// Keeps each valid [`SpaceUnionSlot`] whose query `takes` `ext` exact as `ext` joins (`add`) or leaves the
+    /// occupied extents.
+    fn space_unions_on_change(
+        &mut self,
+        ext: Extent,
+        add: bool,
+        takes: impl Fn(SpaceQuery) -> bool,
+    ) {
+        for slot in &mut self.space_unions {
+            if !slot.valid || !takes(slot.query) {
+                continue;
+            }
+            if add {
+                video_cache_insert_extent(
+                    &mut slot.extents,
+                    &mut slot.len,
+                    &mut slot.valid,
+                    &mut slot.aliased,
+                    ext,
+                );
+            } else {
+                video_cache_remove_extent(
+                    &mut slot.extents,
+                    &mut slot.len,
+                    &mut slot.valid,
+                    slot.aliased,
+                    ext,
+                );
+            }
+        }
+    }
+
+    /// An object (`ext` from [`virt_object_extent`]) or reserving mapping stamped `st` joins or leaves the
+    /// per-space indexes.
+    fn space_unions_on_stamp(&mut self, st: VirtRootStamp, ext: Option<(Extent, bool)>, add: bool) {
+        if let Some((ext, quarantined)) = ext {
+            self.space_unions_on_change(ext, add, |q| {
+                q.takes_stamp(st) && (!quarantined || q.takes_quarantined())
+            });
+        }
+    }
+
+    /// A DMA map at `ext` joins (`add`) or leaves the address spaces `(gpu, space_pdb, space_id)` for which
+    /// `in_space` holds.
+    pub(crate) fn space_unions_on_dma_map(
+        &mut self,
+        ext: Extent,
+        add: bool,
+        in_space: impl Fn(u32, u64, u64) -> bool,
+    ) {
+        self.space_unions_on_change(ext, add, |q| {
+            q.with_dma_maps && in_space(q.gpu, q.space_pdb, q.space_id)
+        });
+    }
+
+    /// The valid slot holding `query`'s occupied extents.
+    fn space_union_slot(&mut self, query: SpaceQuery) -> Option<usize> {
+        self.space_union_tick = self.space_union_tick.wrapping_add(1);
+        let tick = self.space_union_tick;
+        let i = self
+            .space_unions
+            .iter()
+            .position(|slot| slot.valid && slot.query == query)?;
+        self.space_unions[i].tick = tick;
+        Some(i)
+    }
+
     fn virt_cache_on_add(&mut self, client: u32, space: u32, ext: Extent) {
         for slot in &mut self.virt_caches {
             if slot.valid && slot.client == client && slot.space == space {
@@ -5290,16 +5652,7 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         sort_extents_by_base(self.scratch.as_mut_slice());
-        let mut aliased = false;
-        let mut max_last = 0u64;
-        for (i, &ext) in self.scratch.as_slice().iter().enumerate() {
-            if i > 0 && ext.base <= max_last {
-                aliased = true;
-            }
-            if i == 0 || ext.last > max_last {
-                max_last = ext.last;
-            }
-        }
+        let aliased = sorted_extents_alias(self.scratch.as_slice());
         let merged_len = merge_sorted_extents(self.scratch.as_mut_slice());
         let slot = &mut self.virt_caches[victim];
         while slot.extents.len() < merged_len {
@@ -5342,7 +5695,13 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
-    fn link_virt_stamp_indices(&mut self, slot: usize, st: VirtRootStamp) {
+    fn link_virt_stamp_indices(
+        &mut self,
+        slot: usize,
+        st: VirtRootStamp,
+        ext: Option<(Extent, bool)>,
+    ) {
+        self.space_unions_on_stamp(st, ext, true);
         if st.in_sid_index() {
             let (k0, k1) = space_sid_key(st.gpu, st.space_id);
             self.virt_by_sid.insert(k0, k1, slot);
@@ -5361,7 +5720,13 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
-    fn unlink_virt_stamp_indices(&mut self, slot: usize, st: VirtRootStamp) {
+    fn unlink_virt_stamp_indices(
+        &mut self,
+        slot: usize,
+        st: VirtRootStamp,
+        ext: Option<(Extent, bool)>,
+    ) {
+        self.space_unions_on_stamp(st, ext, false);
         if st.in_sid_index() {
             let (k0, k1) = space_sid_key(st.gpu, st.space_id);
             self.virt_by_sid.remove(k0, k1, slot);
@@ -5380,7 +5745,8 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
-    fn link_dma_va_stamp_indices(&mut self, slot: usize, st: VirtRootStamp) {
+    fn link_dma_va_stamp_indices(&mut self, slot: usize, st: VirtRootStamp, ext: Extent) {
+        self.space_unions_on_stamp(st, Some((ext, false)), true);
         if st.in_sid_index() {
             let (k0, k1) = space_sid_key(st.gpu, st.space_id);
             self.dma_va_by_sid.insert(k0, k1, slot);
@@ -5399,7 +5765,8 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
-    fn unlink_dma_va_stamp_indices(&mut self, slot: usize, st: VirtRootStamp) {
+    fn unlink_dma_va_stamp_indices(&mut self, slot: usize, st: VirtRootStamp, ext: Extent) {
+        self.space_unions_on_stamp(st, Some((ext, false)), false);
         if st.in_sid_index() {
             let (k0, k1) = space_sid_key(st.gpu, st.space_id);
             self.dma_va_by_sid.remove(k0, k1, slot);
@@ -5432,12 +5799,15 @@ impl<A: RmAlloc> Table<A> {
         if old == new_stamp {
             return;
         }
+        let ext = self.objects[slot]
+            .as_ref()
+            .and_then(|o| virt_object_extent(&o.backing));
         if old.stamped {
-            self.unlink_virt_stamp_indices(slot, old);
+            self.unlink_virt_stamp_indices(slot, old, ext);
         }
         self.virt_stamps[slot] = new_stamp;
         if new_stamp.stamped {
-            self.link_virt_stamp_indices(slot, new_stamp);
+            self.link_virt_stamp_indices(slot, new_stamp, ext);
         }
     }
 
@@ -5452,8 +5822,12 @@ impl<A: RmAlloc> Table<A> {
         if old == new_stamp {
             return;
         }
+        let ext = Extent {
+            base: m.base,
+            last: m.last,
+        };
         if old.stamped {
-            self.unlink_dma_va_stamp_indices(slot, old);
+            self.unlink_dma_va_stamp_indices(slot, old, ext);
         }
         m.gpu = new_stamp.gpu;
         m.space_id = new_stamp.space_id;
@@ -5463,7 +5837,7 @@ impl<A: RmAlloc> Table<A> {
         m.root_valid = new_stamp.valid;
         self.dma_mappings[slot] = Some(m);
         if new_stamp.stamped {
-            self.link_dma_va_stamp_indices(slot, new_stamp);
+            self.link_dma_va_stamp_indices(slot, new_stamp, ext);
         }
     }
 
@@ -6193,7 +6567,11 @@ impl<A: RmAlloc> Table<A> {
         }
         if m.reserves_va {
             if m.root_stamped {
-                self.link_dma_va_stamp_indices(slot, m.root_stamp());
+                let ext = Extent {
+                    base: m.base,
+                    last: m.last,
+                };
+                self.link_dma_va_stamp_indices(slot, m.root_stamp(), ext);
             } else if !self.dma_va_unstamped.try_push(slot as u32) {
                 self.dma_va_unstamped_overflow = true;
             }
@@ -6218,7 +6596,11 @@ impl<A: RmAlloc> Table<A> {
         }
         if m.reserves_va {
             if m.root_stamped {
-                self.unlink_dma_va_stamp_indices(slot, m.root_stamp());
+                let ext = Extent {
+                    base: m.base,
+                    last: m.last,
+                };
+                self.unlink_dma_va_stamp_indices(slot, m.root_stamp(), ext);
             }
             self.virt_cache_on_remove(
                 m.client,
@@ -6461,12 +6843,16 @@ impl<A: RmAlloc> Table<A> {
             explicit_new,
             space_pdb,
             space_id,
+            None,
             push_pending,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
+    /// `cached`: `Some(with_dma_maps)` when `push_pending` pushes exactly the DMA maps of the space that
+    /// [`Self::space_unions_on_dma_map`] is told about (`with_dma_maps`) or nothing (`false`); the occupied extents of
+    /// the space are then kept between calls ([`SpaceUnionSlot`]). `None`: they are collected on every call.
     pub fn virtual_alloc_reserved_indexed_for_geom(
         &mut self,
         block: &mut [u8],
@@ -6479,45 +6865,179 @@ impl<A: RmAlloc> Table<A> {
         explicit_new: bool,
         space_pdb: u64,
         space_id: u64,
+        cached: Option<bool>,
         mut push_pending: impl FnMut(&mut dyn FnMut(Extent) -> bool) -> bool,
     ) -> Result<Option<Extent>, NvStatus> {
+        let space = SpaceQuery {
+            gpu,
+            explicit_new,
+            space_pdb,
+            space_id,
+            with_objects: true,
+            with_dma_maps: false,
+        };
+        let query = cached.map(|with_dma_maps| SpaceQuery {
+            with_dma_maps,
+            ..space
+        });
+        let hit = query.and_then(|q| self.space_union_slot(q));
+        // The occupied extents of the space, sorted and merged, in `scratch[..len]`. Tests collect them again and check
+        // the kept ones.
+        let mut len = match hit {
+            Some(slot) if !self.checks_space_unions() => {
+                self.scratch.clear();
+                let union = &self.space_unions[slot];
+                for &ext in &union.extents.as_slice()[..union.len] {
+                    if !self.scratch.try_push(ext) {
+                        return Err(status::INSUFFICIENT_RESOURCES);
+                    }
+                }
+                union.len
+            }
+            _ => {
+                let (len, aliased) =
+                    self.collect_space_occupancy(space, query.is_some(), &mut push_pending)?;
+                match (hit, query) {
+                    #[cfg(test)]
+                    (Some(slot), _) => {
+                        self.space_union_checks += 1;
+                        let union = &self.space_unions[slot];
+                        assert_eq!(
+                            &union.extents.as_slice()[..union.len],
+                            &self.scratch.as_slice()[..len],
+                            "the occupied extents kept for gpu {gpu}, explicit {explicit_new}, pdb {space_pdb:#x}, \
+                             space id {space_id}, with DMA maps {cached:?}",
+                        );
+                    }
+                    (None, Some(q)) => space_union_fill(
+                        &mut self.space_unions,
+                        self.space_union_tick,
+                        q,
+                        aliased,
+                        &self.scratch.as_slice()[..len],
+                    ),
+                    _ => {}
+                }
+                len
+            }
+        };
+        // the reserved ranges join them
+        let (mut valid, mut overlap) = (true, false);
+        for ext in [reserved, extra_reserved].into_iter().flatten() {
+            video_cache_insert_extent(&mut self.scratch, &mut len, &mut valid, &mut overlap, ext);
+        }
+        if !valid {
+            return Err(status::INSUFFICIENT_RESOURCES);
+        }
+        virtual_memory_sorted_for_geom(
+            block,
+            heap,
+            &self.scratch.as_slice()[..len],
+            reserved,
+            turing_plus,
+            geom,
+        )
+    }
+
+    /// Whether `[va, end)` may meet a DMA map of the address space `(gpu, space_pdb, space_id)`: `false` only when
+    /// their kept extents show it meets none. `collect` pushes the extents of those maps when they are not kept (what
+    /// [`Self::space_unions_on_dma_map`] is told about the space).
+    pub(crate) fn dma_maps_may_meet(
+        &mut self,
+        gpu: u32,
+        space_pdb: u64,
+        space_id: u64,
+        va: u64,
+        end: u64,
+        collect: impl FnOnce(&mut dyn FnMut(Extent) -> bool) -> bool,
+    ) -> bool {
+        if va >= end {
+            return false;
+        }
+        let query = SpaceQuery {
+            gpu,
+            explicit_new: false,
+            space_pdb,
+            space_id,
+            with_objects: false,
+            with_dma_maps: true,
+        };
+        let hit = self.space_union_slot(query);
+        let len = match hit {
+            Some(slot) if !self.checks_space_unions() => {
+                let union = &self.space_unions[slot];
+                return extents_meet(&union.extents.as_slice()[..union.len], va, end - 1);
+            }
+            _ => {
+                self.scratch.clear();
+                let scratch = &mut self.scratch;
+                if !collect(&mut |ext| scratch.try_push(ext)) {
+                    return true;
+                }
+                sort_extents_for_merge(self.scratch.as_mut_slice(), &mut self.sort_buf);
+                let aliased = sorted_extents_alias(self.scratch.as_slice());
+                let len = merge_sorted_extents(self.scratch.as_mut_slice());
+                match hit {
+                    #[cfg(test)]
+                    Some(slot) => {
+                        self.space_union_checks += 1;
+                        let union = &self.space_unions[slot];
+                        assert_eq!(
+                            &union.extents.as_slice()[..union.len],
+                            &self.scratch.as_slice()[..len],
+                            "the DMA maps kept for gpu {gpu}, pdb {space_pdb:#x}, space id {space_id}",
+                        );
+                    }
+                    _ => space_union_fill(
+                        &mut self.space_unions,
+                        self.space_union_tick,
+                        query,
+                        aliased,
+                        &self.scratch.as_slice()[..len],
+                    ),
+                }
+                len
+            }
+        };
+        extents_meet(&self.scratch.as_slice()[..len], va, end - 1)
+    }
+
+    #[inline(always)]
+    fn checks_space_unions(&self) -> bool {
+        #[cfg(test)]
+        return self.check_space_unions;
+        #[cfg(not(test))]
+        false
+    }
+
+    /// Collects into `scratch` what `push_pending` pushes and the occupied extents of `space`
+    /// ([`Self::collect_matching_virtual_extents_indexed`]), sorted and merged: their number, and with `alias` whether
+    /// two of them overlapped (else `false`).
+    fn collect_space_occupancy(
+        &mut self,
+        space: SpaceQuery,
+        alias: bool,
+        push_pending: &mut impl FnMut(&mut dyn FnMut(Extent) -> bool) -> bool,
+    ) -> Result<(usize, bool), NvStatus> {
         self.scratch.clear();
-        if let Some(res) = reserved {
-            if !self.scratch.try_push(res) {
-                return Err(status::INSUFFICIENT_RESOURCES);
-            }
-        }
-        if let Some(extra) = extra_reserved {
-            if !self.scratch.try_push(extra) {
-                return Err(status::INSUFFICIENT_RESOURCES);
-            }
-        }
         {
             let scratch = &mut self.scratch;
             if !push_pending(&mut |ext| scratch.try_push(ext)) {
                 return Err(status::INSUFFICIENT_RESOURCES);
             }
         }
-        let include_quarantined = !(explicit_new && space_pdb == 0);
         if !self.collect_matching_virtual_extents_indexed(
-            gpu,
-            explicit_new,
-            space_pdb,
-            space_id,
-            include_quarantined,
+            space.gpu,
+            space.explicit_new,
+            space.space_pdb,
+            space.space_id,
+            space.takes_quarantined(),
         ) {
             return Err(status::INSUFFICIENT_RESOURCES);
         }
         sort_extents_for_merge(self.scratch.as_mut_slice(), &mut self.sort_buf);
-        let merged_len = merge_sorted_extents(self.scratch.as_mut_slice());
-        virtual_memory_sorted_for_geom(
-            block,
-            heap,
-            &self.scratch.as_slice()[..merged_len],
-            reserved,
-            turing_plus,
-            geom,
-        )
+        let aliased = alias && sorted_extents_alias(self.scratch.as_slice());
+        Ok((merge_sorted_extents(self.scratch.as_mut_slice()), aliased))
     }
     /// Allocates a guaranteed non-overlapping GPU VA range for `NV_ESC_RM_MAP_MEMORY_DMA`
     /// (`0x57`) on an un-ranged virtual memory handle (e.g. `0x70` `NV01_MEMORY_VIRTUAL`),
@@ -7079,6 +7599,7 @@ impl<A: RmAlloc> Table<A> {
                 space_id,
                 ..
             } => {
+                self.quarantined_live += 1;
                 self.set_virt_object_stamp(
                     slot,
                     VirtRootStamp::resolved(object.gpu, false, space_pdb, space_id),
@@ -7094,6 +7615,9 @@ impl<A: RmAlloc> Table<A> {
     }
 
     fn unlink_virt_object_slot(&mut self, slot: usize, removed: &Object) {
+        if matches!(removed.backing, Backing::QuarantinedVirtual { .. }) {
+            self.quarantined_live = self.quarantined_live.saturating_sub(1);
+        }
         if let Backing::Virtual {
             range: Some(ext),
             sparse: true,
@@ -7109,13 +7633,17 @@ impl<A: RmAlloc> Table<A> {
         if !self.virt_stamps_disabled && slot < self.virt_stamps.len() {
             let st = self.virt_stamps[slot];
             if st.stamped {
-                self.unlink_virt_stamp_indices(slot, st);
+                self.unlink_virt_stamp_indices(slot, st, virt_object_extent(&removed.backing));
             }
             self.virt_stamps[slot] = VirtRootStamp::UNSTAMPED;
         }
     }
     pub fn has_room(&self) -> bool {
         self.objects.has_room()
+    }
+    /// Whether a quarantined virtual range is live.
+    pub(crate) fn has_quarantined(&self) -> bool {
+        self.quarantined_live != 0
     }
     pub fn remove(&mut self, client: u32, handle: u32) -> Option<Object> {
         let obj_slot = self.obj_slot(client, handle);
@@ -8239,6 +8767,13 @@ mod tests {
         runs.extend((0..n).rev().map(|i| at(2 * i)));
         runs.extend((0..n).map(|i| at(2 * i + 1)));
         orders.push(("runs", runs));
+        // newest first, a bottom-up allocation and two top-down ones each time (a Vulkan heap's virtual range and its
+        // sparse reservations): one falling and one rising lane, interleaved
+        let mut interleaved = std::vec![at(n * 4), at(n * 4 + 7)];
+        for i in (0..n).rev() {
+            interleaved.extend([at(3 * n - 2 * i - 1), at(3 * n - 2 * i), at(i)]);
+        }
+        orders.push(("interleaved", interleaved));
         orders.push(("random", (0..n).map(|_| at(random() % (n + 1))).collect()));
         // equal bases with different ends, overlaps and duplicates
         orders.push((
@@ -8264,16 +8799,313 @@ mod tests {
         v
     }
 
+    /// Random objects, quarantined ranges and reserving mappings come and go and change stamps in a few address
+    /// spaces, with allocations between them: every allocation that finds kept occupied extents also collects them
+    /// again and checks the two agree (the assertion in `virtual_alloc_reserved_indexed_for_geom`).
     #[test]
-    fn the_run_merge_sort_merges_to_what_the_heapsort_does() {
+    fn kept_occupied_extents_follow_every_change_of_their_space() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        const PDBS: [u64; 3] = [0, 0x1_0000_0000, 0x2_0000_0000];
+        const SIDS: [u64; 3] = [0, 10, 11];
+        let stamp = |random: &mut dyn FnMut(u64) -> u64| {
+            let mut st = VirtRootStamp::resolved(
+                1 + random(2) as u32,
+                random(2) == 0,
+                PDBS[random(3) as usize],
+                SIDS[random(3) as usize],
+            );
+            st.valid = random(8) != 0;
+            st
+        };
+        // 64 KiB ranges on a grid of 256 slots, some overlapping two slots
+        let range = |random: &mut dyn FnMut(u64) -> u64| {
+            let base = 0x4000_0000 + random(256) * 0x1_0000;
+            Extent {
+                base,
+                last: base + 0xffff + 0x1_0000 * (random(4) == 0) as u64,
+            }
+        };
+        let heap = Heap {
+            start: 0x4000_0000,
+            limit: 0x4fff_ffff,
+            externally_owned: false,
+        };
+        // `tables[0]` checks kept extents against a fresh collection; `tables[1]` uses them as the driver does, and
+        // must place every range where the first one does
+        let mut tables: [Table; 2] = [Table::new(), Table::new()];
+        tables[1].check_space_unions = false;
+        let mut objects = std::vec::Vec::new();
+        let mut mappings = std::vec::Vec::new();
+        // DMA maps the test keeps for `dma_maps_may_meet`: `(gpu, space_pdb, space_id, extent)`
+        let mut dma_maps: std::vec::Vec<(u32, u64, u64, Extent)> = std::vec::Vec::new();
+        let mut next_handle = 0x100u32;
+        let (mut placed, mut met) = (0usize, 0usize);
+        for step in 0..8000 {
+            match random(13) {
+                0 | 1 => {
+                    let st = stamp(&mut random);
+                    let ext = range(&mut random);
+                    let quarantined = random(5) == 0;
+                    let sparse = random(3) == 0;
+                    let handle = if quarantined { 0 } else { next_handle };
+                    next_handle += 1;
+                    let backing = if quarantined {
+                        Backing::QuarantinedVirtual {
+                            space_pdb: st.space_pdb,
+                            space_id: st.space_id,
+                            range: ext,
+                        }
+                    } else {
+                        Backing::Virtual {
+                            space: 0,
+                            range: Some(ext),
+                            pte_kind: 0,
+                            page_size: PAGE_4K,
+                            sparse,
+                        }
+                    };
+                    let object = Object {
+                        client: if quarantined { 0 } else { 1 },
+                        handle,
+                        gpu: st.gpu,
+                        size: ext.last - ext.base + 1,
+                        backing,
+                        p2p: 0,
+                        device_read_only: false,
+                        duped: false,
+                    };
+                    let mut inserted = [false; 2];
+                    for (t, done) in tables.iter_mut().zip(&mut inserted) {
+                        *done = if quarantined {
+                            t.insert(object).is_ok()
+                        } else {
+                            t.insert_stamped(object, st).is_ok()
+                        };
+                    }
+                    assert_eq!(inserted[0], inserted[1]);
+                    if !quarantined && inserted[0] {
+                        objects.push(handle);
+                    }
+                }
+                2 => {
+                    let st = stamp(&mut random);
+                    let ext = range(&mut random);
+                    let m = DmaMapping {
+                        client: 1,
+                        space: 0,
+                        dma: 0x9000 + step,
+                        memory: 0x9000 + step,
+                        base: ext.base,
+                        last: ext.last,
+                        mapped_size: ext.last - ext.base + 1,
+                        reserves_va: true,
+                        shared_gpu: None,
+                        gpu: st.gpu,
+                        space_id: st.space_id,
+                        space_pdb: st.space_pdb,
+                        explicit_new: st.explicit_new,
+                        root_stamped: true,
+                        root_valid: st.valid,
+                    };
+                    let slots = tables.each_mut().map(|t| t.insert_dma_mapping(m));
+                    assert_eq!(slots[0], slots[1]);
+                    if let Some(slot) = slots[0] {
+                        mappings.push(slot);
+                    }
+                }
+                3 if !objects.is_empty() => {
+                    let handle = objects.swap_remove(random(objects.len() as u64) as usize);
+                    for t in &mut tables {
+                        assert!(t.remove(1, handle).is_some());
+                    }
+                }
+                4 if random(3) == 0 => {
+                    // a quarantined range goes (they all have handle 0)
+                    for t in &mut tables {
+                        let _ = t.remove(0, 0);
+                    }
+                }
+                5 if !mappings.is_empty() => {
+                    let slot = mappings.swap_remove(random(mappings.len() as u64) as usize);
+                    for t in &mut tables {
+                        assert!(t.remove_dma_mapping_at(slot).is_some());
+                    }
+                }
+                6 if !objects.is_empty() => {
+                    let handle = objects[random(objects.len() as u64) as usize];
+                    let st = stamp(&mut random);
+                    for t in &mut tables {
+                        let slot = t.obj_slot(1, handle).unwrap();
+                        t.set_virt_object_stamp(slot, st);
+                    }
+                }
+                7 if !mappings.is_empty() => {
+                    let slot = mappings[random(mappings.len() as u64) as usize];
+                    let st = stamp(&mut random);
+                    for t in &mut tables {
+                        t.set_dma_mapping_stamp(slot, st);
+                    }
+                }
+                8 => {
+                    let st = stamp(&mut random);
+                    let (gpu, pdb, sid) = if random(4) == 0 {
+                        (st.gpu, st.space_pdb, st.space_id)
+                    } else {
+                        (1, PDBS[1], SIDS[1])
+                    };
+                    let map = (gpu, pdb, sid, range(&mut random));
+                    dma_maps.push(map);
+                    for t in &mut tables {
+                        t.space_unions_on_dma_map(map.3, true, |g, p, i| {
+                            (g, p, i) == (map.0, map.1, map.2)
+                        });
+                    }
+                }
+                9 if !dma_maps.is_empty() && random(3) == 0 => {
+                    let map = dma_maps.swap_remove(random(dma_maps.len() as u64) as usize);
+                    for t in &mut tables {
+                        t.space_unions_on_dma_map(map.3, false, |g, p, i| {
+                            (g, p, i) == (map.0, map.1, map.2)
+                        });
+                    }
+                }
+                10 => {
+                    // whether a range meets a DMA map of its space, mostly in one space
+                    let (gpu, pdb, sid) = if random(4) == 0 {
+                        let st = stamp(&mut random);
+                        (st.gpu, st.space_pdb, st.space_id)
+                    } else {
+                        (1, PDBS[1], SIDS[1])
+                    };
+                    let ext = range(&mut random);
+                    let ext = Extent {
+                        base: ext.base + random(2) * 0x8000,
+                        last: ext.last - random(2) * 0x7fff,
+                    };
+                    let of_space =
+                        |&&(g, p, i, _): &&(u32, u64, u64, Extent)| (g, p, i) == (gpu, pdb, sid);
+                    let expected = dma_maps
+                        .iter()
+                        .filter(of_space)
+                        .any(|m| m.3.base <= ext.last && m.3.last >= ext.base);
+                    for t in &mut tables {
+                        let got =
+                            t.dma_maps_may_meet(gpu, pdb, sid, ext.base, ext.last + 1, |push| {
+                                dma_maps.iter().filter(of_space).all(|m| push(m.3))
+                            });
+                        assert_eq!(
+                            got, expected,
+                            "step {step}: {ext:x?} meets a DMA map of its space"
+                        );
+                    }
+                    met += expected as usize;
+                }
+                _ => {
+                    // mostly the same three spaces, so their extents stay kept; one of them (a new space by id alone)
+                    // does not take quarantined ranges
+                    let st = match random(8) {
+                        0 | 1 => stamp(&mut random),
+                        2 => VirtRootStamp::resolved(1, true, 0, SIDS[1]),
+                        _ => VirtRootStamp::resolved(1, random(2) == 0, PDBS[1], SIDS[1]),
+                    };
+                    let got = tables.each_mut().map(|t| {
+                        assert!(t.can_use_virt_root_index());
+                        let mut block = make_video_block(0x1_0000, 0, FLAG_VIRTUAL, 0x1_0000);
+                        t.virtual_alloc_reserved_indexed_for_geom(
+                            &mut block,
+                            &heap,
+                            None,
+                            None,
+                            true,
+                            PageGeometry::V2_DEFAULT,
+                            st.gpu,
+                            st.explicit_new,
+                            st.space_pdb,
+                            st.space_id,
+                            Some(false),
+                            |_| true,
+                        )
+                    });
+                    assert_eq!(got[0], got[1], "step {step}: where the range goes");
+                    placed += matches!(got[0], Ok(Some(_))) as usize;
+                }
+            }
+        }
+        assert!(
+            tables[0].space_union_checks > 500,
+            "{} checks",
+            tables[0].space_union_checks
+        );
+        assert!(placed > 500 && met > 100, "{placed} placed, {met} met");
+    }
+
+    /// `extents_meet` on a merged list: a range meets an extent that shares one byte with it.
+    #[test]
+    fn a_range_meets_the_merged_extents_it_shares_a_byte_with() {
+        let merged = [
+            Extent {
+                base: 0x1000,
+                last: 0x1fff,
+            },
+            Extent {
+                base: 0x4000,
+                last: 0x4fff,
+            },
+        ];
+        for (base, last, meets) in [
+            (0, 0xfff, false),
+            (0, 0x1000, true),
+            (0x1fff, 0x3fff, true),
+            (0x2000, 0x3fff, false),
+            (0x2000, 0x4000, true),
+            (0x4fff, 0x5000, true),
+            (0x5000, u64::MAX, false),
+            (0, u64::MAX, true),
+        ] {
+            assert_eq!(
+                extents_meet(&merged, base, last),
+                meets,
+                "{base:#x}..={last:#x}"
+            );
+        }
+        assert!(!extents_meet(&[], 0, u64::MAX));
+    }
+
+    #[test]
+    fn the_lane_sort_merges_to_what_the_heapsort_does() {
         for n in [0u64, 1, 2, 3, 7, 64, 1000] {
             for (name, extents) in extent_orders(n) {
                 let expected = merged_by(&extents, sort_extents_by_base);
                 let mut buf: DynVec<Extent> = DynVec::new();
-                let got = merged_by(&extents, |v| sort_extents_for_merge(v, &mut buf));
+                let got = merged_by(&extents, |v| {
+                    sort_extents_for_merge(v, &mut buf);
+                });
                 assert_eq!(got, expected, "{name}, {n} extents");
                 let mut v = extents.clone();
-                sort_extents_for_merge(&mut v, &mut buf);
+                // a pass merges pairs of ascending runs: the natural ones, up to FEW_RUNS, or one per lane
+                let runs = rise_extent_runs(&mut extents.clone());
+                let (mut lanes, mut used) = ([SortLane::EMPTY; SORT_LANES], 0usize);
+                let dealt = extents
+                    .iter()
+                    .all(|e| deal_extent(&mut lanes, &mut used, e.base).is_some());
+                let ascending = match runs {
+                    0 | 1 => 1,
+                    r if r <= FEW_RUNS => r,
+                    _ if dealt => used,
+                    _ => 1, // the heapsort
+                };
+                let passes = sort_extents_for_merge(&mut v, &mut buf);
+                assert_eq!(
+                    passes,
+                    ascending.next_power_of_two().trailing_zeros() as usize,
+                    "{name}, {n}: merge passes for {ascending} ascending runs"
+                );
                 assert!(
                     v.windows(2).all(|w| w[0].base <= w[1].base),
                     "{name}, {n}: sorted"
@@ -8283,19 +9115,63 @@ mod tests {
     }
 
     #[test]
-    fn the_run_merge_sort_falls_back_to_the_heapsort_without_a_buffer() {
+    fn the_lane_sort_falls_back_to_the_heapsort_without_a_buffer() {
         for (name, extents) in extent_orders(300) {
             let expected = merged_by(&extents, sort_extents_by_base);
             let mut buf: DynVec<Extent> = DynVec::new();
             crate::rmapi::slab::fail::set(Some("Extent"));
-            let got = merged_by(&extents, |v| sort_extents_for_merge(v, &mut buf));
+            let got = merged_by(&extents, |v| {
+                sort_extents_for_merge(v, &mut buf);
+            });
             let refused = crate::rmapi::slab::fail::hits();
             crate::rmapi::slab::fail::set(None);
             assert_eq!(got, expected, "{name}");
-            if name != "ascending" && name != "descending" {
-                assert!(refused > 0, "{name}: the buffer was asked for");
+            // the buffer is asked for when the extents come in two to FEW_RUNS runs, or in more that fit the lanes
+            let runs = rise_extent_runs(&mut extents.clone());
+            let (mut lanes, mut used) = ([SortLane::EMPTY; SORT_LANES], 0usize);
+            let dealt = extents
+                .iter()
+                .all(|e| deal_extent(&mut lanes, &mut used, e.base).is_some());
+            match name {
+                "runs" => assert!(runs > 1 && runs <= FEW_RUNS, "{name}: {runs} runs"),
+                "interleaved" => {
+                    assert!(runs > FEW_RUNS && dealt && used > 1, "{name}: {used} lanes")
+                }
+                "random" => assert!(runs > FEW_RUNS && !dealt, "{name}: {used} lanes"),
+                _ => {}
             }
+            assert_eq!(
+                refused > 0,
+                runs > 1 && (runs <= FEW_RUNS || dealt),
+                "{name}: the buffer was asked for"
+            );
             assert_eq!(buf.len(), 0, "{name}");
+        }
+    }
+
+    /// Up to FEW_RUNS runs all ascend afterwards; past that the extents are left as they came (the lanes deal them in
+    /// that order).
+    #[test]
+    fn rising_the_runs_puts_them_back_past_few_runs() {
+        let at = |base: u64| Extent {
+            base,
+            last: base + 0xfff,
+        };
+        for runs in 1..=FEW_RUNS + 3 {
+            // falling runs of three, each above the last
+            let extents: std::vec::Vec<Extent> = (0..runs as u64)
+                .flat_map(|r| (0..3u64).rev().map(move |k| at(0x1_0000 * (r * 3 + k))))
+                .collect();
+            let mut v = extents.clone();
+            let got = rise_extent_runs(&mut v);
+            if runs <= FEW_RUNS {
+                // the runs join into one ascending sequence
+                assert_eq!(got, runs, "{runs} runs");
+                assert!(v.windows(2).all(|w| w[0].base <= w[1].base), "{runs} runs");
+            } else {
+                assert_eq!(got, FEW_RUNS + 1, "{runs} runs");
+                assert_eq!(v, extents, "{runs} runs: put back");
+            }
         }
     }
 
@@ -11884,6 +12760,7 @@ mod tests {
                 false,
                 0x1_0000_0000,
                 10,
+                None,
                 |_| true,
             )
             .unwrap()
@@ -11912,6 +12789,7 @@ mod tests {
                 false,
                 0x1_0000_0000,
                 10,
+                None,
                 |_| true,
             )
             .unwrap()
@@ -11945,6 +12823,7 @@ mod tests {
                 false,
                 0x1_0000_0000,
                 10,
+                None,
                 |_| true,
             ),
             Err(status::INVALID_STATE)
