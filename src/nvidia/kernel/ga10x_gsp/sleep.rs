@@ -144,6 +144,11 @@ impl Ga10xGsp {
         self.rpc_inplace(func::ALLOC_MEMORY, buf.get(), len).map(|(status, _)| status)
     }
 
+    fn core_halted(&self) -> bool {
+        let v = self.frd(GSP, RV + 0x388);
+        v != u32::MAX && v & 0x10 != 0
+    }
+
     pub(crate) fn sleep_meta(&self) -> u64 {
         self.save.meta.addr()
     }
@@ -155,10 +160,7 @@ impl Ga10xGsp {
         let mut none = [0u8; 0];
         let reply = self.rpc(function::UNLOADING_GUEST_DRIVER, &gsp_sleep::unload_for_sleep(), &mut none);
         let suspended = poll_sleep(5_000_000, || self.frd(GSP, 0x040) == 0x8000_0000);
-        let halted = poll_sleep(5_000_000, || {
-            let v = self.frd(GSP, RV + 0x388);
-            v != u32::MAX && v & 0x10 != 0
-        });
+        let halted = poll_sleep(5_000_000, || self.core_halted());
         self.note(
             b"sleep: GSP-RM unloaded (RPC result, suspended, halted, ms)\0",
             reply.map_or_else(|e| e as u64, |(status, _)| u64::from(status)),
@@ -193,7 +195,10 @@ impl Ga10xGsp {
         // the core is halted, so the boot firmware of the last boot is not read any more
         self.fmc.free(&mut self.dma);
         self.fmc_args.free(&mut self.dma);
-        self.fsp_boot(self.save.meta.addr(), true)?;
+        if let Err(e) = self.fsp_boot(self.save.meta.addr(), true) {
+            self.running = !self.core_halted();
+            return Err(e);
+        }
         self.running = true;
         let mut none = [0u8; 0];
         match self.wait(function::EVENT_GSP_INIT_DONE, u32::MAX, &mut none, INIT_DONE_TIMEOUT_MS) {
@@ -202,7 +207,7 @@ impl Ga10xGsp {
                 Ok(())
             }
             r => {
-                self.running = false;
+                self.running = !self.core_halted();
                 let (status, errno) = r.map_or_else(|e| (0, e), |(status, _)| (status, EIO));
                 self.error(b"sleep: GSP-RM did not resume (status, errno)\0", u64::from(status), errno as u64, 0, 0);
                 self.dump(b"sleep: resume failed\0");
