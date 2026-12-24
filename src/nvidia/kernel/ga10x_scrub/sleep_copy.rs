@@ -42,9 +42,14 @@ impl SleepBuffer {
         Ok(unsafe { core::slice::from_raw_parts_mut(page.cast::<u32>(), 1024) })
     }
 
-    /// Gives up the memory for good: a copy that did not end may still write it.
-    fn leak(self) {
-        core::mem::forget(self);
+    /// Keeps the memory until [`after_gsp_stop`]: a copy that did not end may still use it. The caller holds the RM API
+    /// node's lock.
+    fn abandon(self, gpu_id: u32) {
+        // SAFETY: the caller's lock.
+        match unsafe { &mut *ABANDONED.0.get() }.iter_mut().find(|slot| slot.is_none()) {
+            Some(slot) => *slot = Some((gpu_id, self)),
+            None => core::mem::forget(self),
+        }
     }
 }
 
@@ -52,6 +57,19 @@ impl Drop for SleepBuffer {
     fn drop(&mut self) {
         // SAFETY: `handle` came from `nv_rs_sleep_buffer_alloc` and is freed once.
         unsafe { nv_rs_sleep_buffer_free(self.handle) };
+    }
+}
+
+struct Abandoned(core::cell::UnsafeCell<[Option<(u32, SleepBuffer)>; 4]>);
+// SAFETY: used only under the RM API node's lock.
+unsafe impl Sync for Abandoned {}
+static ABANDONED: Abandoned = Abandoned(core::cell::UnsafeCell::new([const { None }; 4]));
+
+/// Frees the buffers of copies that did not end: the DMA of `gpu_id` has stopped. The caller holds the RM API node's lock.
+pub(crate) fn after_gsp_stop(gpu_id: u32) {
+    // SAFETY: the caller's lock.
+    for slot in unsafe { &mut *ABANDONED.0.get() } {
+        drop(slot.take_if(|(id, _)| *id == gpu_id));
     }
 }
 
@@ -117,7 +135,7 @@ pub(crate) fn exchange_client_memory(g: &mut Ga10xGpu) -> i32 {
     }
     let t0 = ga10x_gsp::now_ns();
     if let Err(e) = copy(g, base, &saved, true) {
-        saved.leak();
+        saved.abandon(g.gpu_id);
         let _ = g.pause_user_channels(false);
         return e;
     }
@@ -139,8 +157,8 @@ pub(crate) fn exchange_client_memory(g: &mut Ga10xGpu) -> i32 {
     let t3 = ga10x_gsp::now_ns();
     if let Err(e) = result {
         ga10x_gsp::error(g.pci, b"sleep exchange: FAILED, client memory lost (errno, bytes)\0", e as u64, bytes, 0, 0);
-        saved.leak();
-        junk.leak();
+        saved.abandon(g.gpu_id);
+        junk.abandon(g.gpu_id);
         return e;
     }
     ga10x_gsp::note(
@@ -194,13 +212,14 @@ fn save(g: &mut Ga10xGpu, spoil: bool) -> Result<Saved, i32> {
     let mut area = SleepBuffer::new(g.pci, area_bytes)?;
     let junk = if spoil { Some(SleepBuffer::new(g.pci, STEP)?) } else { None };
     g.pause_user_channels(true)?;
-    let saved = g
-        .sleep_register_now()
-        .and_then(|()| copy(g, base, &client, true))
-        .and_then(|()| copy(g, floor, &area, true));
+    if let Err(e) = g.sleep_register_now() {
+        let _ = g.pause_user_channels(false);
+        return Err(e);
+    }
+    let saved = copy(g, base, &client, true).and_then(|()| copy(g, floor, &area, true));
     if let Err(e) = saved {
-        client.leak();
-        area.leak();
+        client.abandon(g.gpu_id);
+        area.abandon(g.gpu_id);
         let _ = g.pause_user_channels(false);
         return Err(e);
     }
@@ -208,7 +227,7 @@ fn save(g: &mut Ga10xGpu, spoil: bool) -> Result<Saved, i32> {
         let mut at = 0;
         while at + STEP <= bytes {
             if let Err(e) = copy(g, base + at, &junk, false) {
-                junk.leak();
+                junk.abandon(g.gpu_id);
                 return Err(e);
             }
             at += STEP;
@@ -293,7 +312,7 @@ fn restore(g: &mut Ga10xGpu, mut saved: Saved) -> Result<(), i32> {
     g.sleep_kernel_channels(false)?;
     let base = g.mem.client_base;
     if let Err(e) = copy(g, base, &saved.client, false) {
-        saved.client.leak();
+        saved.client.abandon(g.gpu_id);
         return Err(e);
     }
     let t3 = ga10x_gsp::now_ns();
@@ -402,8 +421,8 @@ pub(crate) fn selftest(g: &mut Ga10xGpu, vram: u64, bytes: u64) -> bool {
     let t2 = ga10x_gsp::now_ns();
     if let Err(e) = saved {
         ga10x_gsp::error(g.pci, b"sleep copy self-test: FAILED, copy did not end (errno, vram, bytes)\0", e as u64, vram, bytes, 0);
-        out.leak();
-        back.leak();
+        out.abandon(g.gpu_id);
+        back.abandon(g.gpu_id);
         return false;
     }
     // SAFETY: the copies have ended.

@@ -1038,6 +1038,10 @@ a new entry starts at SD-26.
   A GPU without a CUDA program is torn down as before, also when a graphics program uses it. Before the kernel
   freezes the programs it takes their BAR mappings away and waits up to 5 s until GR0 is quiet for 20 ms, so that no
   running kernel is interrupted, not even one that spins until its program's CPU side writes a flag; stock does not.
+  A GPU that is still busy after the freeze is torn down instead of saved. The page list of GSP-RM's own video memory
+  has to fit four RPC records (about 127 MiB); a GPU with more is torn down too.
+- **Stock's likely reason** (a guess): it tracks every allocation, so it can copy less, and it has to serve systems with
+  less free memory than video memory.
 - **Why**: a program with a GPU VA space in UVM is what cannot start over by itself.
 - **Suspect it when**: a suspend fails or takes long with little free system memory, or a program computes wrong results
   after a sleep. A kernel of about 5 ms that the pause does interrupt never ends, with stock 580.196.07 neither.

@@ -389,6 +389,9 @@ static void nv_rs_remove(struct pci_dev *pdev)
      * diagnostic open before tearing down RMAPI/GA10x state so a diagnostic
      * open in BOOTING cannot publish ACTIVE via LeaveActive after ga10x::end. */
     nv_rs_gpu_owner_unregister_open(owner);
+    /* Removed while it sleeps: drops what was saved, so that the teardown below finds the GPU. */
+    if (nv_rs_ga10x_asleep(nv_rs_pdev_gpu_id(pdev)))
+        (void)nv_rs_ga10x_sleep_restore(nv_rs_pdev_gpu_id(pdev), false);
     nv_rs_rmapi_node_gpu_remove(pdev);
     pci_set_drvdata(pdev, NULL);
 #ifdef CONFIG_PM
@@ -1545,12 +1548,16 @@ int nv_rs_pci_driver_register(void)
         nv_rs_pci_ro_exit();
         return error;
     }
+#ifdef CONFIG_PM
     (void)register_pm_notifier(&nv_rs_pm_notifier); /* cannot fail */
+#endif
     return 0;
 }
 void nv_rs_pci_driver_unregister(void)
 {
+#ifdef CONFIG_PM
     (void)unregister_pm_notifier(&nv_rs_pm_notifier);
+#endif
     nv_rs_rmapi_stop_backing_reclaim();
     nv_rs_platform_driver_unregister();
     pci_unregister_driver(&nv_rs_driver);

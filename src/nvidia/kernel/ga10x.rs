@@ -4482,7 +4482,7 @@ impl Ga10xGpu {
     /// longer than its time slice does not go on after it, with stock 580.196.07 neither. The programs cannot submit
     /// anything meanwhile.
     #[inline(never)]
-    fn wait_gr0_quiet(&self) {
+    fn wait_gr0_quiet(&self) -> bool {
         let start = ga10x_gsp::now_ns();
         let (mut quiet_from, mut seen, mut busy_scans, mut scans) = (start, 0u32, 0u64, 0u64);
         loop {
@@ -4493,7 +4493,8 @@ impl Ga10xGpu {
                 quiet_from = now;
                 busy_scans += 1;
             }
-            if now - quiet_from >= GR0_QUIET_NS || now - start >= 5_000_000_000 {
+            let quiet = now - quiet_from >= GR0_QUIET_NS;
+            if quiet || now - start >= 5_000_000_000 {
                 ga10x_gsp::note(
                     self.pci,
                     b"sleep: GR0 wait (us, scans, busy scans, all channel status bits seen)\0",
@@ -4502,7 +4503,7 @@ impl Ga10xGpu {
                     busy_scans,
                     u64::from(seen),
                 );
-                return;
+                return quiet;
             }
             ga10x_gsp::sleep_us(1000);
         }
@@ -4518,10 +4519,22 @@ impl Ga10xGpu {
         if pause {
             // SAFETY: only changes the mappings of the programs' files; the RM API lock is held.
             unsafe { nv_rs_rmapi_pause_user_mappings(self.gpu_id, true) };
-            self.wait_gr0_quiet();
+            if !self.wait_gr0_quiet() {
+                // the kernel that the pause would interrupt may never go on
+                // SAFETY: as above
+                unsafe { nv_rs_rmapi_pause_user_mappings(self.gpu_id, false) };
+                return Err(ga10x_gsp::ETIMEDOUT);
+            }
         }
         let status = self.rm_control(client, subdevice, 0x2080_1117, &mut [u8::from(pause)]);
-        if !pause || status != Ok(0) {
+        // A doorbell is lost while the channels are off, so the mappings return only when they are on again. A pause that
+        // failed may have stopped some.
+        let running = if pause {
+            status != Ok(0) && self.rm_control(client, subdevice, 0x2080_1117, &mut [0]) == Ok(0)
+        } else {
+            status == Ok(0)
+        };
+        if running {
             // SAFETY: as above
             unsafe { nv_rs_rmapi_pause_user_mappings(self.gpu_id, false) };
         }
@@ -4544,7 +4557,7 @@ impl Ga10xGpu {
         let [client, device, subdevice] = ids;
         // NV0080_CTRL_CMD_FB_GET_COMPBIT_STORE_INFO, `Size` first; stock saves the store when GCOFF is supported
         let mut store = [0u8; 80];
-        if gcoff && self.rm_control(client, device, 0x0080_1306, &mut store)? != 0 {
+        if gcoff && self.rm_control_with_copyback(client, device, 0x0080_1306, &mut store)? != (0, true) {
             return Err(EIO);
         }
         let comptag_bytes = fw::rd64(&store, 0).unwrap_or(0);
@@ -6122,6 +6135,7 @@ impl Ga10xGpu {
                 // GSP-RM and the falcons are stopped: the system memory of the GPU's objects can go too
                 crate::uvm_r620::after_gsp_stop(self);
                 self.scrub.free_ring_after_gsp_stop(&mut self.sys);
+                crate::ga10x_scrub::sleep_copy::after_gsp_stop(self.gpu_id);
                 crate::uvm_kchan::free_after_gsp_stop(self);
                 for buf in &mut self.gr_global_dma {
                     self.sys.free_dma_buf(buf);
