@@ -1013,9 +1013,9 @@ struct nv_rs_kms_device {
 	void __iomem *disp_bar0;
 	/* BAR0 window over the NVDISP front end (0x610000..0x640000).  Diagnostic
 	 * mapping: the FE registers show whether the raster and the push-buffer
-	 * client are still armed when we hand the engine back.  The single write
-	 * through it is the teardown stop of the FE push-buffer client, which has
-	 * to run before the channels lose their instance memory. */
+	 * client are still armed when we hand the engine back.  At teardown,
+	 * FE_PBCLIENT (0x10010/0x10014) stays live through detach_pushbuf and
+	 * RmFree, then is saved (SD-98) and cleared before pushbuffer DMA is freed. */
 	void __iomem *disp_fe;
 	struct nv_rs_modeset_dma_buf core_pb;
 	u32 core_put;
@@ -3509,29 +3509,9 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 				readl(hb + 0x0008U), readl(hb + 0x0020U),
 				readl(hb + 0x0074U));
 		}
-		/* Host-side FE push-buffer client: the state the next RM cannot
-		 * reprogram while it waits for the engine to go idle.  Stop it
-		 * here, while the display instance memory it points at is still
-		 * alive, and log the transition.  This is the only write through
-		 * the FE window, and it has to stay ahead of both the unmapping
-		 * below and nv_rs_modeset_gsp_detach_pushbuf(): once the channels
-		 * are detached the FE must no longer be polling their memory. */
 		if (dev->disp_fe && dev->rm_disp_ready) {
-			u32 cfg_before = readl(dev->disp_fe + 0x10010U);
-			u32 addr_before = readl(dev->disp_fe + 0x10014U);
-
-			/* stock divergence SD-98: the next session writes it back. */
-			kms_save_disp_instmem(dev->gpu_id, cfg_before, addr_before);
-			writel(0U, dev->disp_fe + 0x10010U);
-			writel(0U, dev->disp_fe + 0x10014U);
-			/* Read back: the write is posted only once the
-			 * register returns the new value. */
-			(void)readl(dev->disp_fe + 0x10014U);
-			usleep_range(200, 500);
-			pr_info("nvidia_rs_modeset: teardown FE pbclient cfg 0x%08x->0x%08x addr 0x%08x->0x%08x\n",
-				cfg_before,
+			pr_info("nvidia_rs_modeset: teardown FE pbclient cfg=0x%08x addr=0x%08x\n",
 				readl(dev->disp_fe + 0x10010U),
-				addr_before,
 				readl(dev->disp_fe + 0x10014U));
 		}
 	}
@@ -3557,10 +3537,6 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 	 * half returned IRQ_NONE". */
 	nv_rs_irq_stats_dump();
 
-	if (dev->disp_fe) {
-		iounmap(dev->disp_fe);
-		dev->disp_fe = NULL;
-	}
 	{
 		u32 unquiesced_mask = 0U;
 		u32 h_client = dev->h_client;
@@ -3703,6 +3679,30 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 		 * confirms teardown of h_client. */
 		kms_dp_retain_pending_cleanups(dev, root_freed ? 0U : unquiesced_mask);
 		kms_retire_retained_sessions(dev->gpu_id, true);
+		/* Keep FE_PBCLIENT live while GSP-RM executes detach_pushbuf and RmFree
+		 * on display channels (prevents 0xffffff92 teardown RPC timeouts on TU102,
+		 * refs #2048), then save (SD-98) and stop it before pushbuffer DMA is freed. */
+		if (dev->disp_fe && dev->rm_disp_ready) {
+			u32 cfg_before = readl(dev->disp_fe + 0x10010U);
+			u32 addr_before = readl(dev->disp_fe + 0x10014U);
+
+			kms_save_disp_instmem(dev->gpu_id, cfg_before, addr_before);
+			writel(0U, dev->disp_fe + 0x10010U);
+			writel(0U, dev->disp_fe + 0x10014U);
+			/* Read back: the write is posted only once the
+			 * register returns the new value. */
+			(void)readl(dev->disp_fe + 0x10014U);
+			usleep_range(200, 500);
+			pr_info("nvidia_rs_modeset: teardown FE pbclient cfg 0x%08x->0x%08x addr 0x%08x->0x%08x\n",
+				cfg_before,
+				readl(dev->disp_fe + 0x10010U),
+				addr_before,
+				readl(dev->disp_fe + 0x10014U));
+		}
+		if (dev->disp_fe) {
+			iounmap(dev->disp_fe);
+			dev->disp_fe = NULL;
+		}
 		if (root_freed) {
 			LIST_HEAD(retained_mem);
 			unsigned long flags;

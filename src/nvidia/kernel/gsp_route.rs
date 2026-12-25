@@ -10006,102 +10006,25 @@ fn sysmem_contiguous_dma(
         .ok_or(ST_INVALID_ARGUMENT)
 }
 
-#[inline(never)]
-fn set_disp_channel_pushbuf(
-    g: &mut Ga10xGpu,
-    node: &Node,
-    gpu_id: u32,
-    client: u32,
+struct DispChannelPushbufParams {
     class: u32,
-    params: &[u8],
-) -> u32 {
+    inst: u32,
+    pb_size: u32,
+    subdev_mask: u32,
+    /// `(addr_space, phys_addr, limit, snoop)` for DMA pushbuffer attach; `None` on detach or PIO.
+    backing: Option<(u32, u64, u64, u32)>,
+}
+
+fn encode_disp_channel_pushbuf(p: DispChannelPushbufParams) -> [u8; 56] {
     let mut pb = [0u8; 56];
-    let ch_inst = if params.len() >= 4 { rd(params, 0) } else { 0 };
-    wr(&mut pb, 0x1c, class);
-    wr(&mut pb, 0x20, ch_inst);
-    if is_disp_dma_channel_class(class) && params.len() >= 8 {
-        let h_ctxdma = rd(params, 4);
-        let pb_size = if params.len() >= 0x20 {
-            rd(params, 0x1c)
-        } else {
-            0
-        };
-        let subdev_id = if params.len() >= 0x24 {
-            rd(params, 0x20)
-        } else {
-            0
-        };
-        wr(&mut pb, 0x2c, pb_size);
-        wr(&mut pb, 0x30, subdev_id);
-        let ctx_entry = node.classes.find(client, h_ctxdma);
-        let h_mem = ctx_entry.map_or(0, |e| e.instance);
-        let ctx_offset = ctx_entry.map_or(0, |e| e.ctxdma_offset);
-        let ctx_limit = ctx_entry.map_or(0, |e| e.ctxdma_limit);
-        let pb_desc: Option<(u32, u64, u64, u32)> =
-            if let Some(mem) = node.classes.memory.find(client, h_mem) {
-                match mem.backing {
-                    nv_rs_core::rmapi::memory::Backing::System {
-                        pages, contiguous, ..
-                    } => {
-                        if mem.size == 0 || ctx_offset >= mem.size {
-                            return ST_INVALID_ARGUMENT;
-                        }
-                        let remaining = mem.size - ctx_offset;
-                        let max_lim = remaining - 1;
-                        if ctx_limit > max_lim {
-                            return ST_INVALID_ARGUMENT;
-                        }
-                        let lim = if ctx_limit != 0 { ctx_limit } else { max_lim };
-                        let phys = match sysmem_contiguous_dma(
-                            gpu_id,
-                            pages,
-                            contiguous,
-                            ctx_offset,
-                            lim.saturating_add(1),
-                        ) {
-                            Ok(p) => p,
-                            Err(st) => return st,
-                        };
-                        // Host sysmem pages in `rmapi_node.c` are mapped WB (`PAGE_KERNEL`), so the
-                        // Display FE MUST use snooped coherent PCIe reads (`snoop=1`, `aperture=3`).
-                        Some((1u32, phys, lim, 1u32))
-                    }
-                    nv_rs_core::rmapi::memory::Backing::Video {
-                        offset,
-                        bytes,
-                        scatter_id,
-                        ..
-                    } => {
-                        if scatter_id != 0 || bytes == 0 || ctx_offset >= bytes {
-                            return ST_INVALID_ARGUMENT;
-                        }
-                        let remaining = bytes - ctx_offset;
-                        let max_lim = remaining - 1;
-                        if ctx_limit > max_lim {
-                            return ST_INVALID_ARGUMENT;
-                        }
-                        let lim = if ctx_limit != 0 { ctx_limit } else { max_lim };
-                        let Some(phys) = offset.checked_add(ctx_offset) else {
-                            return ST_INVALID_ARGUMENT;
-                        };
-                        Some((2u32, phys, lim, 0u32))
-                    }
-                    _ => return ST_INVALID_STATE,
-                }
-            } else if let Some(res) = lookup_modeset_ctxdma(gpu_id, client, h_ctxdma) {
-                let (is_vidmem, phys_addr, limit, _pte_kind, _flags) = match res {
-                    Ok(v) => v,
-                    Err(st) => return st,
-                };
-                if is_vidmem {
-                    Some((2u32, phys_addr, limit, 0u32))
-                } else {
-                    Some((1u32, phys_addr, limit, 1u32))
-                }
-            } else {
-                None
-            };
-        if let Some((addr_space, phys_addr, limit, snoop)) = pb_desc {
+    wr(&mut pb, 0x1c, p.class);
+    wr(&mut pb, 0x20, p.inst);
+    wr(&mut pb, 0x2c, p.pb_size);
+    wr(&mut pb, 0x30, p.subdev_mask);
+    if let Some((addr_space, phys_addr, limit, snoop)) = p.backing {
+        // Detaching / zeroed pushbuffer (`phys_addr == 0 && limit == 0`) must keep `valid = 0`
+        // (`kdispSetPushBufferParamsToPhysical_IMPL`).
+        if phys_addr != 0 || limit != 0 {
             let aperture = if addr_space == 1 && snoop != 0 {
                 3u32
             } else if addr_space == 1 {
@@ -10115,15 +10038,124 @@ fn set_disp_channel_pushbuf(
             wr(&mut pb, 0x18, snoop);
             pb[0x24] = 1; // valid = true
             wr(&mut pb, 0x28, aperture);
-            trace(
-                b"disp pb detail (pa_lo, pa_hi, ctxdma, mem)\0",
-                phys_addr as u32,
-                (phys_addr >> 32) as u32,
-                h_ctxdma,
-                h_mem,
-            );
         }
     }
+    pb
+}
+
+#[inline(never)]
+fn set_disp_channel_pushbuf(
+    g: &mut Ga10xGpu,
+    node: &Node,
+    gpu_id: u32,
+    client: u32,
+    class: u32,
+    params: &[u8],
+) -> u32 {
+    let ch_inst = if params.len() >= 4 { rd(params, 0) } else { 0 };
+    let (pb_size, subdev_id, pb_desc, h_ctxdma, h_mem) =
+        if is_disp_dma_channel_class(class) && params.len() >= 8 {
+            let h_ctxdma = rd(params, 4);
+            let pb_size = if params.len() >= 0x20 {
+                rd(params, 0x1c)
+            } else {
+                0
+            };
+            let subdev_id = if params.len() >= 0x24 {
+                rd(params, 0x20)
+            } else {
+                0
+            };
+            let ctx_entry = node.classes.find(client, h_ctxdma);
+            let h_mem = ctx_entry.map_or(0, |e| e.instance);
+            let ctx_offset = ctx_entry.map_or(0, |e| e.ctxdma_offset);
+            let ctx_limit = ctx_entry.map_or(0, |e| e.ctxdma_limit);
+            let pb_desc: Option<(u32, u64, u64, u32)> =
+                if let Some(mem) = node.classes.memory.find(client, h_mem) {
+                    match mem.backing {
+                        nv_rs_core::rmapi::memory::Backing::System {
+                            pages, contiguous, ..
+                        } => {
+                            if mem.size == 0 || ctx_offset >= mem.size {
+                                return ST_INVALID_ARGUMENT;
+                            }
+                            let remaining = mem.size - ctx_offset;
+                            let max_lim = remaining - 1;
+                            if ctx_limit > max_lim {
+                                return ST_INVALID_ARGUMENT;
+                            }
+                            let lim = if ctx_limit != 0 { ctx_limit } else { max_lim };
+                            let phys = match sysmem_contiguous_dma(
+                                gpu_id,
+                                pages,
+                                contiguous,
+                                ctx_offset,
+                                lim.saturating_add(1),
+                            ) {
+                                Ok(p) => p,
+                                Err(st) => return st,
+                            };
+                            // Host sysmem pages in `rmapi_node.c` are mapped WB (`PAGE_KERNEL`), so the
+                            // Display FE MUST use snooped coherent PCIe reads (`snoop=1`, `aperture=3`).
+                            Some((1u32, phys, lim, 1u32))
+                        }
+                        nv_rs_core::rmapi::memory::Backing::Video {
+                            offset,
+                            bytes,
+                            scatter_id,
+                            ..
+                        } => {
+                            if scatter_id != 0 || bytes == 0 || ctx_offset >= bytes {
+                                return ST_INVALID_ARGUMENT;
+                            }
+                            let remaining = bytes - ctx_offset;
+                            let max_lim = remaining - 1;
+                            if ctx_limit > max_lim {
+                                return ST_INVALID_ARGUMENT;
+                            }
+                            let lim = if ctx_limit != 0 { ctx_limit } else { max_lim };
+                            let Some(phys) = offset.checked_add(ctx_offset) else {
+                                return ST_INVALID_ARGUMENT;
+                            };
+                            Some((2u32, phys, lim, 0u32))
+                        }
+                        _ => return ST_INVALID_STATE,
+                    }
+                } else if let Some(res) = lookup_modeset_ctxdma(gpu_id, client, h_ctxdma) {
+                    let (is_vidmem, phys_addr, limit, _pte_kind, _flags) = match res {
+                        Ok(v) => v,
+                        Err(st) => return st,
+                    };
+                    if is_vidmem {
+                        Some((2u32, phys_addr, limit, 0u32))
+                    } else {
+                        Some((1u32, phys_addr, limit, 1u32))
+                    }
+                } else {
+                    None
+                };
+            (pb_size, subdev_id, pb_desc, h_ctxdma, h_mem)
+        } else {
+            (0, 0, None, 0, 0)
+        };
+    if let Some((_, phys_addr, limit, _)) = pb_desc
+        && (phys_addr != 0 || limit != 0)
+    {
+        trace(
+            b"disp pb detail (pa_lo, pa_hi, ctxdma, mem)\0",
+            phys_addr as u32,
+            (phys_addr >> 32) as u32,
+            h_ctxdma,
+            h_mem,
+        );
+    }
+    let mut pb = encode_disp_channel_pushbuf(DispChannelPushbufParams {
+        class,
+        inst: ch_inst,
+        pb_size,
+        subdev_mask: subdev_id,
+        backing: pb_desc,
+    });
     match g.internal_control(0x2080_0a58, &mut pb) {
         Ok(()) => 0,
         Err(_) => 0xffff,
@@ -14385,7 +14417,9 @@ fn purge_modeset_client(gpu: u32, client: u32) {
     }
 }
 
-/// Registers a kernel-side VRAM or DMA-coherent display buffer handle with GSP-RM on `gpu_id`.
+/// Detaches display channel `class`/`inst` from its pushbuffer via
+/// `NV2080_CTRL_CMD_INTERNAL_DISPLAY_CHANNEL_PUSHBUFFER` (`0x2080_0a58`) with `valid = 0` and
+/// zeroed physical address / limit.
 ///
 /// Caller holds `nv_rs_rmapi_lock` (acquired in strict `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`
 /// order). Returns `0` (`NV_OK`) on success, or `0x56` (`NV_ERR_NOT_SUPPORTED`) when `gpu_id`
@@ -14399,12 +14433,16 @@ pub(crate) fn modeset_gsp_detach_pushbuf(gpu_id: u32, h_client: u32, class: u32,
     if h_client == 0 || class == 0 || !is_disp_channel_class(class) {
         return ST_INVALID_ARGUMENT;
     }
-    let mut pb = [0u8; 56];
-    wr(&mut pb, 0x1c, class);
-    wr(&mut pb, 0x20, inst);
-    // The 580 ABI carries the display subdevice instance in the last dword; nouveau always uses BIT(0).
-    wr(&mut pb, 0x30, 1);
-    pb[0x24] = if (class & 0xff) != 0x7a { 1 } else { 0 };
+    // On detach (`phys_addr == 0 && limit == 0`), `pb[0x24]` (`valid`) must be `0`
+    // (`kdispSetPushBufferParamsToPhysical_IMPL`), never `1`.
+    // The 580 ABI carries the display subdevice instance mask in the last dword; `BIT(0)` = subdevice 0.
+    let mut pb = encode_disp_channel_pushbuf(DispChannelPushbufParams {
+        class,
+        inst,
+        pb_size: 0,
+        subdev_mask: 1,
+        backing: None,
+    });
     // The firmware's own status, not a collapsed 0xffff: the teardown log has to show whether GSP-RM
     // refused the detach or the control never reached it (`0x8000_0000 | errno` from `err()`).
     let rc = err(g.internal_control_status(0x2080_0a58, &mut pb));
@@ -26932,5 +26970,180 @@ mod tests {
             assert_eq!(rd(&sent, 16), 12);
             assert_eq!(&sent[H..H + 12], &req_params[..], "case {idx}: request bytes unchanged");
         }
+    }
+
+    #[test]
+    fn disp_channel_pushbuf_detach_clears_valid_and_attach_sets_valid() {
+        use nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES as H;
+
+        // 1. Encoder invariants:
+        //    - Detach (`backing: None`) and zeroed `phys_addr == 0 && limit == 0` yield `pb[0x24] == 0`.
+        //    - Attach (`backing: Some((1, phys, limit, 1))`) yields `pb[0x24] == 1` with phys/limit.
+        //    - PIO CursorImm (`0xc57a`, `backing: None`) yields `pb[0x24] == 0`.
+        let detach_c57d = encode_disp_channel_pushbuf(DispChannelPushbufParams {
+            class: 0xc57d,
+            inst: 0,
+            pb_size: 0,
+            subdev_mask: 1,
+            backing: None,
+        });
+        assert_eq!(detach_c57d[0x24], 0);
+        assert_eq!(rd64(&detach_c57d, 0x08), 0);
+        assert_eq!(rd64(&detach_c57d, 0x10), 0);
+        assert_eq!(rd(&detach_c57d, 0x1c), 0xc57d);
+        assert_eq!(rd(&detach_c57d, 0x20), 0);
+        assert_eq!(rd(&detach_c57d, 0x30), 1);
+
+        let zero_backing = encode_disp_channel_pushbuf(DispChannelPushbufParams {
+            class: 0xc57e,
+            inst: 2,
+            pb_size: 0,
+            subdev_mask: 1,
+            backing: Some((1, 0, 0, 1)),
+        });
+        assert_eq!(zero_backing[0x24], 0);
+        assert_eq!(rd(&zero_backing, 0x00), 0);
+        assert_eq!(rd64(&zero_backing, 0x08), 0);
+        assert_eq!(rd64(&zero_backing, 0x10), 0);
+        assert_eq!(rd(&zero_backing, 0x18), 0);
+        assert_eq!(rd(&zero_backing, 0x28), 0);
+
+        let attach_c57e = encode_disp_channel_pushbuf(DispChannelPushbufParams {
+            class: 0xc57e,
+            inst: 1,
+            pb_size: 0x1000,
+            subdev_mask: 1,
+            backing: Some((1, 0x2000_4000, 0xfff, 1)),
+        });
+        assert_eq!(attach_c57e[0x24], 1);
+        assert_eq!(rd(&attach_c57e, 0x00), 1);
+        assert_eq!(rd64(&attach_c57e, 0x08), 0x2000_4000);
+        assert_eq!(rd64(&attach_c57e, 0x10), 0xfff);
+        assert_eq!(rd(&attach_c57e, 0x18), 1);
+        assert_eq!(rd(&attach_c57e, 0x1c), 0xc57e);
+        assert_eq!(rd(&attach_c57e, 0x20), 1);
+        assert_eq!(rd(&attach_c57e, 0x28), 3);
+        assert_eq!(rd(&attach_c57e, 0x2c), 0x1000);
+        assert_eq!(rd(&attach_c57e, 0x30), 1);
+
+        let pio_c57a = encode_disp_channel_pushbuf(DispChannelPushbufParams {
+            class: 0xc57a,
+            inst: 0,
+            pb_size: 0,
+            subdev_mask: 0,
+            backing: None,
+        });
+        assert_eq!(pio_c57a[0x24], 0);
+        assert_eq!(rd64(&pio_c57a, 0x08), 0);
+        assert_eq!(rd64(&pio_c57a, 0x10), 0);
+        assert_eq!(rd(&pio_c57a, 0x1c), 0xc57a);
+
+        // 2. End-to-end `modeset_gsp_detach_pushbuf` sends `0x2080_0a58` with `pb[0x24] == 0`
+        //    and zeroed `phys_addr`/`limit` for `C57D`, `C57E`, `C57B`, and `C57A`.
+        let gpu = 0x0007_0a58u32;
+        let client = 0xc1e0_0a58u32;
+        assert_eq!(
+            modeset_gsp_detach_pushbuf(gpu, client, 0xc57d, 0),
+            ST_NOT_SUPPORTED
+        );
+
+        let mut reply = std::vec![0u8; H + 56];
+        wr(&mut reply, 8, 0x2080_0a58);
+        wr(&mut reply, 12, 0);
+        for (idx, (class, inst)) in [(0xc57du32, 0u32), (0xc57e, 0), (0xc57b, 1), (0xc57a, 0)]
+            .into_iter()
+            .enumerate()
+        {
+            let replies = [(fw::function::GSP_RM_CONTROL, reply.as_slice())];
+            let (rc, sent) = crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+                let rc = ga10x::with_test_control_gpu(gpu, gsp, || {
+                    modeset_gsp_detach_pushbuf(gpu, client, class, inst)
+                });
+                (rc, gsp.test_cmdq_payload(0, H + 56))
+            });
+            assert_eq!(rc, 0, "case {idx} class {class:#x}");
+            assert_eq!(rd(&sent, 8), 0x2080_0a58);
+            assert_eq!(rd(&sent, 16), 56);
+            let pb = &sent[H..H + 56];
+            assert_eq!(pb[0x24], 0, "detach valid flag must be 0 for {class:#x}");
+            assert_eq!(rd(pb, 0x00), 0, "addr_space must be 0 for {class:#x}");
+            assert_eq!(rd64(pb, 0x08), 0, "phys_addr must be 0 for {class:#x}");
+            assert_eq!(rd64(pb, 0x10), 0, "limit must be 0 for {class:#x}");
+            assert_eq!(rd(pb, 0x18), 0, "snoop must be 0 for {class:#x}");
+            assert_eq!(rd(pb, 0x1c), class);
+            assert_eq!(rd(pb, 0x20), inst);
+            assert_eq!(rd(pb, 0x28), 0, "aperture must be 0 for {class:#x}");
+            assert_eq!(rd(pb, 0x2c), 0, "pb_size must be 0 for {class:#x}");
+            assert_eq!(rd(pb, 0x30), 1, "subdev_mask must be 1 for {class:#x}");
+        }
+
+        // 3. End-to-end `set_disp_channel_pushbuf` sets `pb[0x24] == 1` for C57D/C57E with
+        //    recorded modeset VidMem backing and `pb[0x24] == 0` for PIO 0xc57a.
+        let mut node = Node::new();
+        let h_dev = 0x8000_0001u32;
+        let h_mem = 0x9000_0001u32;
+        let h_ctx = 0xa000_0001u32;
+        let mut dma_params = [0u8; 40];
+        wr(&mut dma_params, 0x00, 0); // inst
+        wr(&mut dma_params, 0x04, h_ctx); // hObjectBuffer
+        wr(&mut dma_params, 0x1c, 0x1000); // pb_size
+        wr(&mut dma_params, 0x20, 1); // subdev_id
+
+        for class in [0xc57du32, 0xc57eu32] {
+            let (st, sent) = crate::ga10x_gsp::with_test_rm_replies(
+                &[(fw::function::GSP_RM_CONTROL, &reply)],
+                |gsp| {
+                    let st = ga10x::with_test_control_gpu(gpu, gsp, || {
+                        assert!(record_modeset_mem(
+                            gpu, client, h_dev, h_mem, true, 0x1200_0000, 0x1000, 0
+                        ));
+                        assert!(record_modeset_ctx(
+                            gpu, client, h_dev, h_ctx, h_mem, 0, 0, 0xfff
+                        ));
+                        let g = ga10x::get(gpu).expect("test gpu");
+                        let st = set_disp_channel_pushbuf(
+                            g,
+                            &node,
+                            gpu,
+                            client,
+                            class,
+                            &dma_params,
+                        );
+                        purge_modeset_client(gpu, client);
+                        st
+                    });
+                    (st, gsp.test_cmdq_payload(0, H + 56))
+                },
+            );
+            assert_eq!(st, 0);
+            let pb = &sent[H..H + 56];
+            assert_eq!(pb[0x24], 1, "attach valid flag must be 1 for {class:#x}");
+            assert_eq!(rd(pb, 0x00), 2);
+            assert_eq!(rd64(pb, 0x08), 0x1200_0000);
+            assert_eq!(rd64(pb, 0x10), 0xfff);
+            assert_eq!(rd(pb, 0x1c), class);
+            assert_eq!(rd(pb, 0x28), 1);
+            assert_eq!(rd(pb, 0x2c), 0x1000);
+            assert_eq!(rd(pb, 0x30), 1);
+        }
+
+        let pio_params = [0u8; 16];
+        let (st_pio, sent_pio) = crate::ga10x_gsp::with_test_rm_replies(
+            &[(fw::function::GSP_RM_CONTROL, &reply)],
+            |gsp| {
+                let st = ga10x::with_test_control_gpu(gpu, gsp, || {
+                    let g = ga10x::get(gpu).expect("test gpu");
+                    set_disp_channel_pushbuf(g, &node, gpu, client, 0xc57a, &pio_params)
+                });
+                (st, gsp.test_cmdq_payload(0, H + 56))
+            },
+        );
+        assert_eq!(st_pio, 0);
+        let pb_pio = &sent_pio[H..H + 56];
+        assert_eq!(pb_pio[0x24], 0, "PIO 0xc57a valid flag must be 0");
+        assert_eq!(rd64(pb_pio, 0x08), 0);
+        assert_eq!(rd64(pb_pio, 0x10), 0);
+        assert_eq!(rd(pb_pio, 0x1c), 0xc57a);
+        let _ = &mut node;
     }
 }

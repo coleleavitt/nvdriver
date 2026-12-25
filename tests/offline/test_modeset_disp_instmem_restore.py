@@ -51,6 +51,19 @@ class ModesetDispInstmemRestoreTests(unittest.TestCase):
         fn = extract_function(self.source, "static void kms_save_disp_instmem(")
         self.assertIn("if (cfg == 0U)\n\t\treturn;", fn)
 
+    def test_teardown_clears_fe_after_rm_free_and_before_dma_free(self) -> None:
+        put_fn = extract_function(self.source, "static void kms_put_device_locked(")
+        detach_pos = put_fn.find("nv_rs_modeset_gsp_detach_pushbuf(")
+        rm_free_pos = put_fn.find("kms_rm_free_status(h_client, 0, h_client)")
+        save_pos = put_fn.find("kms_save_disp_instmem(dev->gpu_id, cfg_before, addr_before)")
+        clear_pos = put_fn.find("writel(0U, dev->disp_fe + 0x10010U)")
+        dma_free_pos = put_fn.find("nv_rs_modeset_dma_free(&dev->core_pb)")
+        self.assertGreater(detach_pos, 0)
+        self.assertGreater(rm_free_pos, detach_pos)
+        self.assertGreater(save_pos, rm_free_pos, "FE_PBCLIENT must stay live through detach and RmFree")
+        self.assertGreater(clear_pos, save_pos)
+        self.assertGreater(dma_free_pos, clear_pos, "FE_PBCLIENT must stop before pushbuffer DMA is freed")
+
 
 if __name__ == "__main__":
     unittest.main()
