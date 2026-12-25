@@ -65,7 +65,9 @@ static int nv_rs_pm_power_on_and_verify(struct device *d, struct pci_dev *p, str
 static int pci_save_state(struct pci_dev *p) { (void)p; ++saves; return save_error; }
 static int teardown_error;
 static int nv_rs_pm_do_suspend(struct device *d, u32 action) {
-    (void)d; assert(action == NV_RS_PM_ACTION_STANDBY); ++teardowns; suspended = !teardown_error; return teardown_error;
+    (void)d; assert(action == NV_RS_PM_ACTION_STANDBY); ++teardowns; suspended = !teardown_error;
+    if (suspended && channels_off) channels_off = mappings_away = false; /* the teardown ends the pause */
+    return teardown_error;
 }
 static int nv_rs_pm_do_resume(struct device *d) { (void)d; if (suspended) ++resumes; suspended = false; return 0; }
 """
@@ -148,7 +150,7 @@ int main(void) {
     /* channels left off by a failed restore: torn down once the diagnostic open is gone, not while it is there */
     for (int i = 0; i < 2; ++i) {
         reset(); channels_off = mappings_away = true; diagnostic_held = i;
-        assert(nv_rs_pm_quiesce(&pdev.dev, NULL) == 0 && teardowns == !i && resumes == !i && mappings_away);
+        assert(nv_rs_pm_quiesce(&pdev.dev, NULL) == 0 && teardowns == !i && resumes == !i && mappings_away == i);
     }
     channels_off = diagnostic_held = mappings_away = false;
     /* neither the saved state nor a teardown: no success */

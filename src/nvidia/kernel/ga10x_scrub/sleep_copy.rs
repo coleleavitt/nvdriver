@@ -146,6 +146,11 @@ fn save(g: &mut Ga10xGpu) -> Result<Saved, i32> {
         return Err(e);
     }
     let pte_clears = pte_clears();
+    if pte_clears & 1 != 0 {
+        // a PTE is being cleared right now: the copy could miss it, and the count would not change again
+        let _ = g.pause_user_channels(false);
+        return Err(ga10x_gsp::EBUSY);
+    }
     let saved = copy(g, base, &client, true).and_then(|()| copy(g, floor, &area, true));
     if let Err(e) = saved {
         client.abandon(g.gpu_id);
