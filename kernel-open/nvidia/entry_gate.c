@@ -59,6 +59,14 @@ int nv_rs_gate_enter(void)
     return 0;
 }
 
+int nv_rs_gate_try_enter(void)
+{
+    if (!percpu_ref_tryget_live(&nv_rs_gate_ref))
+        return -EAGAIN;
+    rwsem_acquire_read(&nv_rs_gate_map, 0, 1, _RET_IP_);
+    return 0;
+}
+
 void nv_rs_gate_enter_release(void)
 {
     might_sleep();

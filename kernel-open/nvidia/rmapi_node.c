@@ -14320,26 +14320,28 @@ static __poll_t nv_rs_rmapi_poll(struct file *file, poll_table *wait)
  * outside: events remain readable while it is closed. .mmap runs under mmap_lock, where nobody may sleep here. The
  * control node's .open sets up host memory only and stays outside too: misc_open() calls it with misc_mtx held, and a
  * sleeper there would block every open, registration and removal of a misc device. The per-GPU node's .open starts the
- * GPU and must enter; it has that problem as long as the node is a misc device. Sleep closes the gate with user tasks
- * frozen, so nobody waits there then; whoever closes it while tasks run must give the node its own major first. */
-static int nv_rs_rmapi_open_gated(int (*open)(struct inode *, struct file *), struct inode *inode,
-                                  struct file *file)
+ * GPU and must enter. As a misc device it has the same problem, so it gets -EAGAIN instead of sleeping. Sleep closes the
+ * gate with user tasks frozen; they run while it is closed only when a saved GPU did not come back at the resume
+ * (nv_rs_pm_quiesce() in pci_driver.c). The open through the node's own major holds no such lock and waits. */
+static int nv_rs_rmapi_gpu_open_file_entry(struct inode *inode, struct file *file)
+{
+    int result = nv_rs_gate_try_enter();
+
+    if (result)
+        return result;
+    result = nv_rs_rmapi_gpu_open_file(inode, file);
+    nv_rs_gate_exit();
+    return result;
+}
+static int nv_rs_rmapi_gpu_cdev_open_entry(struct inode *inode, struct file *file)
 {
     int result = nv_rs_gate_enter();
 
     if (result)
         return result;
-    result = open(inode, file);
+    result = nv_rs_rmapi_gpu_cdev_open(inode, file);
     nv_rs_gate_exit();
     return result;
-}
-static int nv_rs_rmapi_gpu_open_file_entry(struct inode *inode, struct file *file)
-{
-    return nv_rs_rmapi_open_gated(nv_rs_rmapi_gpu_open_file, inode, file);
-}
-static int nv_rs_rmapi_gpu_cdev_open_entry(struct inode *inode, struct file *file)
-{
-    return nv_rs_rmapi_open_gated(nv_rs_rmapi_gpu_cdev_open, inode, file);
 }
 static int nv_rs_rmapi_release_entry(struct inode *inode, struct file *file)
 {

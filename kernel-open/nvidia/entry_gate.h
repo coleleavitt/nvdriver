@@ -19,6 +19,8 @@ void nv_rs_gate_destroy(void);
 /* Enter from a system call, before it reads or changes anything. Sleeps while the gate is closed; -ERESTARTSYS on a
  * signal. */
 int nv_rs_gate_enter(void);
+/* The same without sleeping, for a caller that holds a lock others need: -EAGAIN while the gate is closed. */
+int nv_rs_gate_try_enter(void);
 /* Enter from a file's release, which cannot fail: sleeps without looking at signals. */
 void nv_rs_gate_enter_release(void);
 void nv_rs_gate_exit(void);

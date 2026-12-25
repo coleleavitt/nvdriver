@@ -183,6 +183,11 @@ static void test_basic(void)
     CHECK(nv_rs_gate_enter() == 0);
     nv_rs_gate_exit();
     nv_rs_gate_exit();
+    CHECK(nv_rs_gate_try_enter() == 0);
+    nv_rs_gate_exit();
+    CHECK(nv_rs_gate_close(&gpu_a, 1000) == 0);
+    CHECK(nv_rs_gate_try_enter() == -EAGAIN); /* closed: it does not sleep */
+    nv_rs_gate_open(&gpu_a);
     CHECK(nv_rs_gate_close(NULL, 30) == -EINVAL);
     nv_rs_gate_open(NULL);
     nv_rs_gate_open(&gpu_a); /* holds nothing after the failed close */
