@@ -30,12 +30,17 @@ pub(crate) struct SaveArea {
     heap: Radix3,
     /// `GspFwSRMeta`.
     meta: DmaBuf,
+    /// GSP-RM was told about `heap`, so that stays until the teardown.
+    heap_registered: bool,
+    /// Saved for a hibernation, not for a suspend.
+    hibernate: bool,
 }
 
 impl SaveArea {
     pub(super) fn free(&mut self, dma: &mut LinuxDma) {
         self.wpr.free();
         self.heap.free();
+        self.heap_registered = false;
         self.meta.free(dma);
     }
 
@@ -87,8 +92,11 @@ impl Ga10xGsp {
         let out: &mut [u8; gsp_sleep::SR_META_BYTES] = page.try_into().map_err(|_| EINVAL)?;
         // As in stock, the area for GSP-RM's own video memory stays for as long as GSP-RM knows it from an earlier save;
         // the rest is of use for one resume only (`kgspFreeSuspendResumeData_TU102`).
+        // A second call for the same sleep finds the area of the first one (`sleep_reserve_gsp`).
         let known = self.save.heap.bytes == heap;
-        self.save.wpr.free();
+        if self.save.wpr.bytes != wpr {
+            self.save.wpr.free();
+        }
         self.save.meta.free(&mut self.dma);
         if !known {
             self.save.heap.free();
@@ -104,6 +112,15 @@ impl Ga10xGsp {
         allocated
     }
 
+    /// After a sleep, also one without a save: frees what [`Self::sleep_prepare`] allocated and GSP-RM does not know.
+    pub(crate) fn sleep_release(&mut self) {
+        self.save.wpr.free();
+        self.save.meta.free(&mut self.dma);
+        if !self.save.heap_registered {
+            self.save.heap.free();
+        }
+    }
+
     fn sleep_allocate(
         &mut self,
         wpr: u64,
@@ -111,7 +128,9 @@ impl Ga10xGsp {
         flags: u8,
         meta: &mut [u8; gsp_sleep::SR_META_BYTES],
     ) -> Result<(), i32> {
-        self.save.wpr = Radix3::alloc_save_area(self.pci, wpr)?;
+        if self.save.wpr.bytes != wpr {
+            self.save.wpr = Radix3::alloc_save_area(self.pci, wpr)?;
+        }
         if self.save.heap.bytes != heap {
             self.save.heap = Radix3::alloc_save_area(self.pci, heap)?;
         }
@@ -145,6 +164,7 @@ impl Ga10xGsp {
         let len = heap_list_bytes(pages);
         let mut buf = Bytes::zeroed(len.max(fw::MAX_ELEMENT_BYTES))?;
         header.encode(list, buf.get()).map_err(|_| E2BIG)?;
+        self.save.heap_registered = true; // also when the reply is lost
         self.rpc_inplace(func::ALLOC_MEMORY, buf.get(), len).map(|(status, _)| status)
     }
 
@@ -157,12 +177,17 @@ impl Ga10xGsp {
         self.save.meta.addr()
     }
 
+    /// What the next save is for.
+    pub(crate) fn sleep_kind(&mut self, hibernate: bool) {
+        self.save.hibernate = hibernate;
+    }
+
     /// GSP-RM saves itself and stops.
     #[inline(never)]
     pub(crate) fn sleep_unload(&mut self) -> Result<(), i32> {
         let t0 = now_ns();
         let mut none = [0u8; 0];
-        let reply = self.rpc(function::UNLOADING_GUEST_DRIVER, &gsp_sleep::unload_for_sleep(), &mut none);
+        let reply = self.rpc(function::UNLOADING_GUEST_DRIVER, &gsp_sleep::unload_for_sleep(self.save.hibernate), &mut none);
         let suspended = poll_sleep(5_000_000, || self.frd(GSP, 0x040) == 0x8000_0000);
         let halted = poll_sleep(5_000_000, || self.core_halted());
         self.note(
@@ -199,7 +224,7 @@ impl Ga10xGsp {
         for off in (0x20..args.len()).step_by(4) {
             fw::wr32(&mut args, off, self.rmargs.try_rd32(&self.dma, off as u64)?).map_err(fw_errno)?;
         }
-        gsp_sleep::set_resume_args(&mut args);
+        gsp_sleep::set_resume_args(&mut args, self.save.hibernate);
         for off in (0x20..args.len()).step_by(4) {
             self.rmargs.wr32(&self.dma, off as u64, fw::rd32(&args, off).map_err(fw_errno)?)?;
         }

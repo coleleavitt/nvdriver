@@ -4608,12 +4608,10 @@ impl Ga10xGpu {
         if status? == 0 { Ok(()) } else { Err(EIO) }
     }
 
-    /// Allocates the save area and tells GSP-RM where it is. `ids` are its internal client, device and subdevice,
-    /// `object` a free handle for the time of the call.
+    /// Allocates what GSP-RM saves itself into, or finds it allocated already.
     #[inline(never)]
-    fn sleep_register(&mut self, ids: [u32; 3], gcoff: bool, heap_end: u64, object: u32) -> Result<(), i32> {
-        use nv_rs_core::gpu::gsp_sleep;
-        let [client, device, subdevice] = ids;
+    fn sleep_allocate_gsp(&mut self, ids: [u32; 3], gcoff: bool, heap_end: u64) -> Result<(), i32> {
+        let [client, device, _] = ids;
         // NV0080_CTRL_CMD_FB_GET_COMPBIT_STORE_INFO, `Size` first; stock saves the store when RTD3 GCOFF is supported
         let mut store = [0u8; 80];
         if gcoff && self.rm_control_with_copyback(client, device, 0x0080_1306, &mut store)? != (0, true) {
@@ -4623,9 +4621,20 @@ impl Ga10xGpu {
         if comptag_bytes >= 1 << 30 {
             return Err(EINVAL);
         }
+        // SAFETY: the GSP lives as long as `self`; no other reference to it is held across the call.
+        let gsp = unsafe { &mut *self.gsp };
+        gsp.sleep_prepare(heap_end, comptag_bytes)
+    }
+
+    /// Allocates the save area and tells GSP-RM where it is. `ids` are its internal client, device and subdevice,
+    /// `object` a free handle for the time of the call.
+    #[inline(never)]
+    fn sleep_register(&mut self, ids: [u32; 3], gcoff: bool, heap_end: u64, object: u32) -> Result<(), i32> {
+        use nv_rs_core::gpu::gsp_sleep;
+        let [client, _, subdevice] = ids;
+        self.sleep_allocate_gsp(ids, gcoff, heap_end)?;
         // SAFETY: the GSP lives as long as `self`; no other reference to it is held across these calls.
         let gsp = unsafe { &mut *self.gsp };
-        gsp.sleep_prepare(heap_end, comptag_bytes)?;
         let registered = gsp.sleep_register_heap(client, subdevice, object);
         if registered != Ok(0) {
             // the reply may be what was lost
@@ -4646,9 +4655,28 @@ impl Ga10xGpu {
 
     /// [`Self::sleep_register`] once the GPU is up.
     pub(crate) fn sleep_register_now(&mut self) -> Result<(), i32> {
-        let i = &self.mem.info;
-        let (ids, gcoff, end) = ([i.client, i.device, i.subdevice], i.gcx.gcoff_rtd3, i.heap_limit + 1);
+        let (ids, gcoff, end) = self.sleep_ids();
         self.sleep_register(ids, gcoff, end, 0xcaf0_0510)
+    }
+
+    /// [`Self::sleep_allocate_gsp`] before the freeze.
+    pub(crate) fn sleep_reserve_gsp(&mut self) -> Result<(), i32> {
+        let (ids, gcoff, end) = self.sleep_ids();
+        self.sleep_allocate_gsp(ids, gcoff, end)
+    }
+
+    /// The counterpart of [`Self::sleep_reserve_gsp`] after the sleep. Not after a failed restore, whose GSP-RM may
+    /// still read the memory until the teardown.
+    pub(crate) fn sleep_release_gsp(&mut self) {
+        if !self.user_channels_off && !self.gsp.is_null() {
+            // SAFETY: the GSP lives as long as `self`; no other reference to it is held here.
+            unsafe { (*self.gsp).sleep_release() };
+        }
+    }
+
+    fn sleep_ids(&self) -> ([u32; 3], bool, u64) {
+        let i = &self.mem.info;
+        ([i.client, i.device, i.subdevice], i.gcx.gcoff_rtd3, i.heap_limit + 1)
     }
 
     /// Stops or restarts the scheduling of the channels that still run, those of the kernel side
@@ -4665,6 +4693,12 @@ impl Ga10xGpu {
             0,
         );
         if status? == 0 { Ok(()) } else { Err(EIO) }
+    }
+
+    /// What the next save is for.
+    pub(crate) fn sleep_kind(&mut self, hibernate: bool) {
+        // SAFETY: the GSP lives as long as `self`; no other reference to it is held here.
+        unsafe { (*self.gsp).sleep_kind(hibernate) };
     }
 
     /// GSP-RM saves itself and stops, or boots from there.
@@ -6434,16 +6468,25 @@ pub extern "C" fn nv_rs_ga10x_sleep_quiesce(gpu_id: u32) -> bool {
     }
 }
 
+/// Before the kernel freezes the programs for a sleep: allocates the system memory for [`nv_rs_ga10x_sleep_save`]; after
+/// it: frees what was not used. The caller keeps `gpu_id` bound to the driver.
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_sleep_reserve(gpu_id: u32, reserve: bool) {
+    use crate::ga10x_scrub::sleep_copy;
+    if reserve { sleep_copy::reserve(gpu_id) } else { sleep_copy::unreserve(gpu_id) }
+}
+
 /// Before a system sleep: saves the video memory of `gpu_id` and GSP-RM's state to system memory. 0: the GPU may lose its
 /// power, and [`nv_rs_ga10x_sleep_restore`] has to follow. Otherwise a negative errno.
 #[cfg(not(test))]
 #[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_ga10x_sleep_save(gpu_id: u32) -> i32 {
+pub extern "C" fn nv_rs_ga10x_sleep_save(gpu_id: u32, hibernate: bool) -> i32 {
     let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
     let Some(g) = get(gpu_id) else {
         return ga10x_gsp::ENODEV;
     };
-    let rc = crate::ga10x_scrub::sleep_copy::sleep(g);
+    let rc = crate::ga10x_scrub::sleep_copy::sleep(g, hibernate);
     if rc == 0 {
         swap_state(gpu_id, ACTIVE, SLEEPING);
     }

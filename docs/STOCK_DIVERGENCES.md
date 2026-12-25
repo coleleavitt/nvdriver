@@ -1254,7 +1254,9 @@ a new entry starts at SD-26.
   revokes the programs' mappings and stops their channels at once, without a wait for running kernels.
 - **nvdriver**: by default a sleep ends the programs (SD-48). With `sleep_save_vram=1` (GB20x with the 580 GSP-RM) the
   programs are paused, all video memory is copied to system memory, allocated or not, and GSP-RM saves itself. If any
-  step fails the GPU is torn down as before. Hibernation still ends the programs, and one GPU at a time is saved.
+  step fails the GPU is torn down as before. A hibernation does the same, so its image has the saved memory in it: it
+  needs that much more swap space and time. One GPU at a time is saved, the first that
+  gets the memory for it before the programs are frozen.
   A GPU without a CUDA program is torn down as before, also when a graphics program uses it, and so is every GPU while
   video memory is exported to another device as a dma-buf (RM exports; not the PRIME path of the DRM driver). A GPU
   with the replayable fault service (`uvm_r620_faults`) is not saved either: unless `s2idle_keep_gpu` keeps it powered, it

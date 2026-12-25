@@ -124,22 +124,74 @@ struct Asleep(core::cell::UnsafeCell<Option<(u32, Saved)>>);
 // SAFETY: used only under the RM API node's lock.
 unsafe impl Sync for Asleep {}
 static ASLEEP: Asleep = Asleep(core::cell::UnsafeCell::new(None));
+/// The memory for it, from [`reserve`].
+static RESERVED: Asleep = Asleep(core::cell::UnsafeCell::new(None));
+
+/// The bytes of the programs' memory and of the kernel side's area; `None` when they cannot be saved.
+fn save_sizes(g: &Ga10xGpu) -> Option<(u64, u64)> {
+    let (base, last) = (g.mem.client_base, g.mem.client_last);
+    let area = g.mem.int_top.saturating_sub(g.mem.int_floor);
+    (last >= base && is_active(g) && !g.mem.zero_fb && area != 0 && !g.mem.any_lent())
+        .then(|| ((last - base + 1) & !0xfff, area))
+}
+
+/// Allocates the memory for a [`sleep`] ahead of it, while the kernel can still make room, and before a hibernation
+/// counts the pages of its image. Without it the GPU is not saved.
+#[cfg(not(test))]
+pub(crate) fn reserve(gpu_id: u32) {
+    let sizes = {
+        let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
+        if reserved_for_other(gpu_id) {
+            return;
+        }
+        crate::ga10x::get(gpu_id)
+            .and_then(|g| save_sizes(g).filter(|_| g.sleep_reserve_gsp().is_ok()).map(|s| (g.pci, s)))
+    };
+    let Some((pci, (client, area))) = sizes else {
+        return;
+    };
+    // not under the lock, which the programs still need: the caller keeps the GPU bound
+    if let (Ok(client), Ok(area)) = (SleepBuffer::new(pci, client), SleepBuffer::new(pci, area)) {
+        let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
+        // SAFETY: the lock is held.
+        unsafe { *RESERVED.0.get() = Some((gpu_id, Saved { client, area, pte_clears: 0 })) };
+    }
+}
+
+/// Gives back what [`reserve`] allocated and no sleep used.
+#[cfg(not(test))]
+pub(crate) fn unreserve(gpu_id: u32) {
+    let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
+    drop(take_reserved(gpu_id));
+    if let Some(g) = crate::ga10x::get(gpu_id) {
+        g.sleep_release_gsp();
+    }
+}
+
+/// Whether the memory is reserved for another GPU, which is then the one that is saved. The caller holds the RM API
+/// node's lock.
+fn reserved_for_other(gpu_id: u32) -> bool {
+    // SAFETY: the caller's lock.
+    unsafe { &*RESERVED.0.get() }.as_ref().is_some_and(|(id, _)| *id != gpu_id)
+}
+
+/// The caller holds the RM API node's lock.
+fn take_reserved(gpu_id: u32) -> Option<Saved> {
+    // SAFETY: the caller's lock.
+    unsafe { &mut *RESERVED.0.get() }.take_if(|(id, _)| *id == gpu_id).map(|(_, saved)| saved)
+}
 
 /// Pauses the programs, saves all video memory and lets GSP-RM save itself. After an error the GPU has to be torn down,
 /// which ends the programs.
 #[inline(never)]
 fn save(g: &mut Ga10xGpu) -> Result<Saved, i32> {
-    let (base, last, floor) = (g.mem.client_base, g.mem.client_last, g.mem.int_floor);
-    let area_bytes = g.mem.int_top.saturating_sub(floor);
-    if last < base || !is_active(g) || g.mem.zero_fb || area_bytes == 0 || g.mem.any_lent() {
-        return Err(EINVAL);
-    }
+    let (base, floor) = (g.mem.client_base, g.mem.int_floor);
+    let (bytes, area_bytes) = save_sizes(g).ok_or(EINVAL)?;
     if !g.sleep_ready {
         return Err(ga10x_gsp::EBUSY); // it did not get quiet before the freeze, or a program came later
     }
-    let bytes = (last - base + 1) & !0xfff;
-    let client = SleepBuffer::new(g.pci, bytes)?;
-    let mut area = SleepBuffer::new(g.pci, area_bytes)?;
+    let reserved = take_reserved(g.gpu_id).filter(|s| s.client.bytes == bytes && s.area.bytes == area_bytes);
+    let Saved { client, mut area, .. } = reserved.ok_or(ENOMEM)?;
     g.pause_user_channels(true)?;
     if let Err(e) = g.sleep_register_now() {
         let _ = g.pause_user_channels(false);
@@ -259,13 +311,14 @@ fn pte_clears(gpu_id: u32) -> u64 {
 
 /// Before a system sleep: [`save`], kept for [`wake`]. Returns 0 or a negative errno. The caller holds the RM API node's
 /// lock.
-pub(crate) fn sleep(g: &mut Ga10xGpu) -> i32 {
+pub(crate) fn sleep(g: &mut Ga10xGpu, hibernate: bool) -> i32 {
     // SAFETY: the caller's lock.
     let slot = unsafe { &mut *ASLEEP.0.get() };
     if slot.is_some() {
         return EINVAL; // one GPU at a time
     }
     let t0 = ga10x_gsp::now_ns();
+    g.sleep_kind(hibernate);
     match save(g) {
         Ok(saved) => {
             *slot = Some((g.gpu_id, saved));

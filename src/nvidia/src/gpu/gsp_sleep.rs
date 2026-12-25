@@ -15,11 +15,24 @@ const SR_META_FLAGS: usize = 0xa0;
 pub const CMD_FBSR_INIT: u32 = 0x2080_0ac2;
 pub const FBSR_INIT_BYTES: usize = 24;
 
-/// `NV2080_CTRL_GPU_SET_POWER_STATE_GPU_LEVEL_3`: the level of a system sleep.
-pub const LEVEL_SLEEP: u32 = 3;
+/// `NV2080_CTRL_GPU_SET_POWER_STATE_GPU_LEVEL_3` for a suspend, `_7` for a hibernation.
+const fn level(hibernate: bool) -> u32 {
+    if hibernate {
+        7
+    } else {
+        3
+    }
+}
 
-/// `GPU_STATE_FLAGS_PM_SUSPEND`, the flags of a resume from a system sleep (`gpuResumeFromStandby`).
-const FLAGS_SLEEP: u32 = 1 << 3;
+/// `GPU_STATE_FLAGS_PM_SUSPEND` and `GPU_STATE_FLAGS_PM_HIBERNATE`, the flags of a resume (`gpuResumeFromStandby`,
+/// `gpuResumeFromHibernate`).
+const fn resume_flags(hibernate: bool) -> u32 {
+    if hibernate {
+        1 << 4
+    } else {
+        1 << 3
+    }
+}
 
 /// `GSP_SR_INIT_ARGUMENTS` in the 580 `GSP_ARGUMENTS_CACHED`, after the 0x20 bytes of the queue arguments.
 const RM_ARGS_SR: usize = 0x20;
@@ -86,16 +99,16 @@ pub fn fbsr_init_params(
 }
 
 /// `rpc_unloading_guest_driver_v1F_07` for a sleep: `bInPMTransition` 1, `bGc6Entering` 0, `newLevel`.
-pub fn unload_for_sleep() -> [u8; 8] {
+pub fn unload_for_sleep(hibernate: bool) -> [u8; 8] {
     let mut out = [1, 0, 0, 0, 0, 0, 0, 0];
-    le::set::u32(&mut out, 4, LEVEL_SLEEP);
+    le::set::u32(&mut out, 4, level(hibernate));
     out
 }
 
 /// Turns the arguments of a normal boot into those of a resume (`kgspPopulateGspRmInitArgs`).
-pub fn set_resume_args(rm_args: &mut [u8]) {
-    le::set::u32(rm_args, RM_ARGS_SR, LEVEL_SLEEP);
-    le::set::u32(rm_args, RM_ARGS_SR + 4, FLAGS_SLEEP);
+pub fn set_resume_args(rm_args: &mut [u8], hibernate: bool) {
+    le::set::u32(rm_args, RM_ARGS_SR, level(hibernate));
+    le::set::u32(rm_args, RM_ARGS_SR + 4, resume_flags(hibernate));
     le::set::array(rm_args, RM_ARGS_SR + 8, [1u8]);
 }
 
@@ -186,7 +199,8 @@ mod tests {
 
     #[test]
     fn messages() {
-        assert_eq!(unload_for_sleep(), [1, 0, 0, 0, 3, 0, 0, 0]);
+        assert_eq!(unload_for_sleep(false), [1, 0, 0, 0, 3, 0, 0, 0]);
+        assert_eq!(unload_for_sleep(true), [1, 0, 0, 0, 7, 0, 0, 0]);
         let p = fbsr_init_params(0xc1, 0xcaf, true, 0xab_cdef_0000);
         assert_eq!((le::u32(&p, 0), le::u32(&p, 4), p[8]), (0xc1, 0xcaf, 1));
         assert!(p[9..16].iter().all(|&b| b == 0));
@@ -196,7 +210,12 @@ mod tests {
     #[test]
     fn resume_args_keep_the_rest_of_the_page() {
         let mut args = [0x77; 0x60];
-        set_resume_args(&mut args);
+        set_resume_args(&mut args, true);
+        assert_eq!(
+            (le::u32(&args, 0x20), le::u32(&args, 0x24), args[0x28]),
+            (7, 16, 1)
+        );
+        set_resume_args(&mut args, false);
         assert_eq!(
             (le::u32(&args, 0x20), le::u32(&args, 0x24), args[0x28]),
             (3, 8, 1)
