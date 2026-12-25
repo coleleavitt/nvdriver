@@ -115,6 +115,8 @@ struct Saved {
     client: SleepBuffer,
     /// The kernel side's area.
     area: SleepBuffer,
+    /// Used up by the save.
+    request: ga10x_gsp::HeapRequest,
     /// [`crate::ga10x::vid_pte_clears`] before the copy.
     pte_clears: u64,
 }
@@ -144,17 +146,20 @@ pub(crate) fn reserve(gpu_id: u32) {
         if reserved_for_other(gpu_id) {
             return;
         }
-        crate::ga10x::get(gpu_id)
-            .and_then(|g| save_sizes(g).filter(|_| g.sleep_reserve_gsp().is_ok()).map(|s| (g.pci, s)))
+        crate::ga10x::get(gpu_id).and_then(|g| {
+            let sizes = save_sizes(g)?;
+            let request = g.sleep_reserve_gsp().ok()?;
+            Some((g.pci, sizes, request))
+        })
     };
-    let Some((pci, (client, area))) = sizes else {
+    let Some((pci, (client, area), request)) = sizes else {
         return;
     };
     // not under the lock, which the programs still need: the caller keeps the GPU bound
     if let (Ok(client), Ok(area)) = (SleepBuffer::new(pci, client), SleepBuffer::new(pci, area)) {
         let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
         // SAFETY: the lock is held.
-        unsafe { *RESERVED.0.get() = Some((gpu_id, Saved { client, area, pte_clears: 0 })) };
+        unsafe { *RESERVED.0.get() = Some((gpu_id, Saved { client, area, request, pte_clears: 0 })) };
     }
 }
 
@@ -191,9 +196,9 @@ fn save(g: &mut Ga10xGpu) -> Result<Saved, i32> {
         return Err(ga10x_gsp::EBUSY); // it did not get quiet before the freeze, or a program came later
     }
     let reserved = take_reserved(g.gpu_id).filter(|s| s.client.bytes == bytes && s.area.bytes == area_bytes);
-    let Saved { client, mut area, .. } = reserved.ok_or(ENOMEM)?;
+    let Saved { client, mut area, mut request, .. } = reserved.ok_or(ENOMEM)?;
     g.pause_user_channels(true)?;
-    if let Err(e) = g.sleep_register_now() {
+    if let Err(e) = g.sleep_register_now(&mut request) {
         let _ = g.pause_user_channels(false);
         return Err(e);
     }
@@ -228,7 +233,7 @@ fn save(g: &mut Ga10xGpu) -> Result<Saved, i32> {
         return Err(e);
     }
     g.sleep_gsp(true)?;
-    Ok(Saved { client, area, pte_clears })
+    Ok(Saved { client, area, request, pte_clears })
 }
 
 /// Puts the pages in use of the kernel side's area back. The BAR0 window takes 0.4 ms for a page, so only the top of the

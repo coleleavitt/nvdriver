@@ -55,6 +55,9 @@ fn heap_list_bytes(pages: u64) -> usize {
     nv_rs_core::gpu::gsp_rpc::AllocMemoryHeader::wire_header_bytes() + pages as usize * 8
 }
 
+/// Memory for one [`Ga10xGsp::sleep_register_heap`]: the page list, then the message.
+pub(crate) struct HeapRequest(Bytes);
+
 impl Ga10xGsp {
     pub(crate) fn sleep_supported(&self) -> bool {
         !self.gmc && fsp::boots_through_cot(self.fw_family) && !fw::is_zero_fb_family(self.fw_family)
@@ -92,7 +95,6 @@ impl Ga10xGsp {
         let out: &mut [u8; gsp_sleep::SR_META_BYTES] = page.try_into().map_err(|_| EINVAL)?;
         // As in stock, the area for GSP-RM's own video memory stays for as long as GSP-RM knows it from an earlier save;
         // the rest is of use for one resume only (`kgspFreeSuspendResumeData_TU102`).
-        // A second call for the same sleep finds the area of the first one (`sleep_reserve_gsp`).
         let known = self.save.heap.bytes == heap;
         if self.save.wpr.bytes != wpr {
             self.save.wpr.free();
@@ -139,14 +141,33 @@ impl Ga10xGsp {
         self.save.meta.write(&mut self.dma, 0, meta)
     }
 
-    /// `ALLOC_MEMORY` of the save area for GSP-RM's own video memory as the object `memory`; the RM status.
+    /// For the save area that [`Self::sleep_prepare`] allocated.
+    pub(crate) fn sleep_heap_request(&self) -> Result<HeapRequest, i32> {
+        let pages = self.save.heap.pages();
+        let message = heap_list_bytes(pages).max(fw::MAX_ELEMENT_BYTES);
+        Bytes::zeroed(pages as usize * 8 + message).map(HeapRequest)
+    }
+
+    /// `ALLOC_MEMORY` of the save area for GSP-RM's own video memory as the object `memory`; the RM status. Allocates
+    /// no memory: it runs in the suspend callback too.
     #[inline(never)]
-    pub(crate) fn sleep_register_heap(&mut self, client: u32, parent: u32, memory: u32) -> Result<u32, i32> {
+    pub(crate) fn sleep_register_heap(
+        &mut self,
+        client: u32,
+        parent: u32,
+        memory: u32,
+        request: &mut HeapRequest,
+    ) -> Result<u32, i32> {
         use nv_rs_core::gpu::gsp_rpc::{func, AllocMemoryHeader};
         let pages = self.save.heap.pages();
-        let mut list = Bytes::zeroed(pages as usize * 8)?;
-        // SAFETY: the allocation is 8-byte aligned kernel memory of `pages` words, zeroed.
-        let list = unsafe { core::slice::from_raw_parts_mut(list.get().as_mut_ptr().cast::<u64>(), pages as usize) };
+        let len = heap_list_bytes(pages);
+        // nothing prepared, or a request for another save area
+        if self.save.meta.addr() == 0 || request.0.get().len() != pages as usize * 8 + len.max(fw::MAX_ELEMENT_BYTES) {
+            return Err(EINVAL);
+        }
+        let (list, buf) = request.0.get().split_at_mut(pages as usize * 8);
+        // SAFETY: the allocation is 8-byte aligned kernel memory, initialized, and starts with `pages` words.
+        let list = unsafe { core::slice::from_raw_parts_mut(list.as_mut_ptr().cast::<u64>(), pages as usize) };
         for (index, slot) in list.iter_mut().enumerate() {
             *slot = self.save.heap.page(index as u64);
         }
@@ -161,11 +182,9 @@ impl Ga10xGsp {
             length: self.save.heap.bytes,
             page_count: pages as u32,
         };
-        let len = heap_list_bytes(pages);
-        let mut buf = Bytes::zeroed(len.max(fw::MAX_ELEMENT_BYTES))?;
-        header.encode(list, buf.get()).map_err(|_| E2BIG)?;
+        header.encode(list, buf).map_err(|_| E2BIG)?;
         self.save.heap_registered = true; // also when the reply is lost
-        self.rpc_inplace(func::ALLOC_MEMORY, buf.get(), len).map(|(status, _)| status)
+        self.rpc_inplace(func::ALLOC_MEMORY, buf, len).map(|(status, _)| status)
     }
 
     fn core_halted(&self) -> bool {

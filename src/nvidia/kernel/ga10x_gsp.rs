@@ -570,6 +570,7 @@ impl Drop for Bytes {
 }
 
 mod sleep;
+pub(crate) use sleep::HeapRequest;
 
 // ---- radix3 tables ----
 

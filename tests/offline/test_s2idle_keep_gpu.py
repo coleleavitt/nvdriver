@@ -267,7 +267,7 @@ int main(void) {
     assert(nv_rs_pm_quiesce(&pdev.dev, NULL) == 0 && quiesces == 1 && !mappings_away && !reserved);
     /* a GPU that does not get idle keeps its programs running and does not stop the suspend */
     gets_idle = false;
-    assert(nv_rs_pm_quiesce(&pdev.dev, &pdev) == 0 && quiesces == 2 && !mappings_away);
+    assert(nv_rs_pm_quiesce(&pdev.dev, &pdev) == 0 && quiesces == 2 && !mappings_away && !reserved);
     /* hibernation: the image has the saved state, and the GPU stays off while it is written, also after .complete */
     reset(); sleep_save_vram = true;
     assert(nv_rs_pmops_freeze(&pdev.dev) == 0 && asleep && saved_for_hibernation && teardowns == 0);

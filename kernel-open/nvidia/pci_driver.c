@@ -1186,8 +1186,10 @@ static int nv_rs_pm_quiesce(struct device *dev, void *prepare)
         }
     } else if (owner && nv_rs_pm_can_save(pdev, owner)) {
         nv_rs_ga10x_sleep_reserve(gpu_id, true);
-        if (!nv_rs_ga10x_sleep_quiesce(gpu_id))
+        if (!nv_rs_ga10x_sleep_quiesce(gpu_id)) {
+            nv_rs_ga10x_sleep_reserve(gpu_id, false); /* another GPU may use it */
             dev_warn(dev, "the GPU did not get idle: a sleep that powers it off ends the programs that use it\n");
+        }
     }
     if (!prepare)
         nv_rs_gate_open(dev);

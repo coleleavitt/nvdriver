@@ -4608,9 +4608,9 @@ impl Ga10xGpu {
         if status? == 0 { Ok(()) } else { Err(EIO) }
     }
 
-    /// Allocates what GSP-RM saves itself into, or finds it allocated already.
+    /// Allocates what GSP-RM saves itself into, and what [`Self::sleep_register`] needs.
     #[inline(never)]
-    fn sleep_allocate_gsp(&mut self, ids: [u32; 3], gcoff: bool, heap_end: u64) -> Result<(), i32> {
+    fn sleep_allocate_gsp(&mut self, ids: [u32; 3], gcoff: bool, heap_end: u64) -> Result<ga10x_gsp::HeapRequest, i32> {
         let [client, device, _] = ids;
         // NV0080_CTRL_CMD_FB_GET_COMPBIT_STORE_INFO, `Size` first; stock saves the store when RTD3 GCOFF is supported
         let mut store = [0u8; 80];
@@ -4623,19 +4623,22 @@ impl Ga10xGpu {
         }
         // SAFETY: the GSP lives as long as `self`; no other reference to it is held across the call.
         let gsp = unsafe { &mut *self.gsp };
-        gsp.sleep_prepare(heap_end, comptag_bytes)
+        gsp.sleep_prepare(heap_end, comptag_bytes)?;
+        gsp.sleep_heap_request()
     }
 
-    /// Allocates the save area and tells GSP-RM where it is. `ids` are its internal client, device and subdevice,
-    /// `object` a free handle for the time of the call.
+    /// Tells GSP-RM where the save area is. `client` and `subdevice` are its internal ones, `object` a free handle for
+    /// the time of the call.
     #[inline(never)]
-    fn sleep_register(&mut self, ids: [u32; 3], gcoff: bool, heap_end: u64, object: u32) -> Result<(), i32> {
+    fn sleep_register(
+        &mut self,
+        [client, subdevice, object]: [u32; 3],
+        request: &mut ga10x_gsp::HeapRequest,
+    ) -> Result<(), i32> {
         use nv_rs_core::gpu::gsp_sleep;
-        let [client, _, subdevice] = ids;
-        self.sleep_allocate_gsp(ids, gcoff, heap_end)?;
         // SAFETY: the GSP lives as long as `self`; no other reference to it is held across these calls.
         let gsp = unsafe { &mut *self.gsp };
-        let registered = gsp.sleep_register_heap(client, subdevice, object);
+        let registered = gsp.sleep_register_heap(client, subdevice, object, request);
         if registered != Ok(0) {
             // the reply may be what was lost
             let _ = self.rm_free(client, subdevice, object);
@@ -4654,15 +4657,14 @@ impl Ga10xGpu {
     }
 
     /// [`Self::sleep_register`] once the GPU is up.
-    pub(crate) fn sleep_register_now(&mut self) -> Result<(), i32> {
-        let (ids, gcoff, end) = self.sleep_ids();
-        self.sleep_register(ids, gcoff, end, 0xcaf0_0510)
+    pub(crate) fn sleep_register_now(&mut self, request: &mut ga10x_gsp::HeapRequest) -> Result<(), i32> {
+        self.sleep_register([self.mem.info.client, self.mem.info.subdevice, 0xcaf0_0510], request)
     }
 
     /// [`Self::sleep_allocate_gsp`] before the freeze.
-    pub(crate) fn sleep_reserve_gsp(&mut self) -> Result<(), i32> {
-        let (ids, gcoff, end) = self.sleep_ids();
-        self.sleep_allocate_gsp(ids, gcoff, end)
+    pub(crate) fn sleep_reserve_gsp(&mut self) -> Result<ga10x_gsp::HeapRequest, i32> {
+        let i = &self.mem.info;
+        self.sleep_allocate_gsp([i.client, i.device, i.subdevice], i.gcx.gcoff_rtd3, i.heap_limit + 1)
     }
 
     /// The counterpart of [`Self::sleep_reserve_gsp`] after the sleep. Not after a failed restore, whose GSP-RM may
@@ -4672,11 +4674,6 @@ impl Ga10xGpu {
             // SAFETY: the GSP lives as long as `self`; no other reference to it is held here.
             unsafe { (*self.gsp).sleep_release() };
         }
-    }
-
-    fn sleep_ids(&self) -> ([u32; 3], bool, u64) {
-        let i = &self.mem.info;
-        ([i.client, i.device, i.subdevice], i.gcx.gcoff_rtd3, i.heap_limit + 1)
     }
 
     /// Stops or restarts the scheduling of the channels that still run, those of the kernel side
@@ -4729,12 +4726,19 @@ impl Ga10xGpu {
         // registered before the save and freed after it: GSP-RM knows it only if it restored its objects
         const KEPT: u32 = MEMORY + 1;
         let ids = [info.client, info.device, info.subdevice];
-        if let Err(e) = self.sleep_register(ids, info.gcx.gcoff_rtd3, info.heap_limit + 1, MEMORY) {
-            ga10x_gsp::error(self.pci, b"sleep self-test: not prepared, skipped (errno)\0", e as u64, 0, 0, 0);
-            return if e == EBUSY { Err(e) } else { Ok(()) };
-        }
+        let prepared = self.sleep_allocate_gsp(ids, info.gcx.gcoff_rtd3, info.heap_limit + 1).and_then(|mut request| {
+            self.sleep_register([info.client, info.subdevice, MEMORY], &mut request)?;
+            Ok(request)
+        });
+        let mut request = match prepared {
+            Ok(request) => request,
+            Err(e) => {
+                ga10x_gsp::error(self.pci, b"sleep self-test: not prepared, skipped (errno)\0", e as u64, 0, 0, 0);
+                return if e == EBUSY { Err(e) } else { Ok(()) };
+            }
+        };
         // SAFETY: `boot_rm` runs with a live GSP; no other reference to it is held across the call.
-        if unsafe { &mut *self.gsp }.sleep_register_heap(info.client, info.subdevice, KEPT) != Ok(0) {
+        if unsafe { &mut *self.gsp }.sleep_register_heap(info.client, info.subdevice, KEPT, &mut request) != Ok(0) {
             // the reply may be what was lost
             let _ = self.rm_free(info.client, info.subdevice, KEPT);
             return Ok(());
