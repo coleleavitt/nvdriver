@@ -115,7 +115,7 @@ struct Saved {
     client: SleepBuffer,
     /// The kernel side's area.
     area: SleepBuffer,
-    /// [`crate::uvm_node::vid_pte_clears`] before the copy.
+    /// [`crate::ga10x::vid_pte_clears`] before the copy.
     pte_clears: u64,
 }
 
@@ -254,7 +254,7 @@ fn restore(g: &mut Ga10xGpu, mut saved: Saved) -> Result<(), i32> {
 }
 
 fn pte_clears(gpu_id: u32) -> u64 {
-    crate::uvm_node::vid_pte_clears(gpu_id).load(core::sync::atomic::Ordering::SeqCst)
+    crate::ga10x::vid_pte_clears(gpu_id).load(core::sync::atomic::Ordering::SeqCst)
 }
 
 /// Before a system sleep: [`save`], kept for [`wake`]. Returns 0 or a negative errno. The caller holds the RM API node's
@@ -279,9 +279,20 @@ pub(crate) fn sleep(g: &mut Ga10xGpu) -> i32 {
     }
 }
 
+/// Gives the memory back that holds the state of `gpu_id`, whose programs run on without it. A later [`wake`] fails, so
+/// the GPU is restarted.
+pub(crate) fn discard(gpu_id: u32) {
+    // SAFETY: the caller holds the RM API node's lock.
+    let slot = unsafe { &mut *ASLEEP.0.get() };
+    if slot.as_ref().is_some_and(|(id, _)| *id == gpu_id) {
+        *slot = None;
+    }
+}
+
 /// After it: [`restore`], or without `powered` only gives the saved memory back. Returns 0 or a negative errno; after an
 /// error the GPU has to be torn down.
 pub(crate) fn wake(g: &mut Ga10xGpu, powered: bool) -> i32 {
+    g.sleep_powered_on();
     // SAFETY: the caller holds the RM API node's lock.
     let slot = unsafe { &mut *ASLEEP.0.get() };
     let saved = match slot.take() {
@@ -291,7 +302,6 @@ pub(crate) fn wake(g: &mut Ga10xGpu, powered: bool) -> i32 {
             return EINVAL;
         }
     };
-    g.sleep_powered_on();
     if !powered {
         return EIO;
     }

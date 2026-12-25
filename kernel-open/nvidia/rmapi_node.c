@@ -14343,7 +14343,7 @@ static __poll_t nv_rs_rmapi_poll(struct file *file, poll_table *wait)
  * sleeper there would block every open, registration and removal of a misc device. The per-GPU node's .open starts the
  * GPU and must enter. As a misc device it has the same problem, so it gets -EAGAIN instead of sleeping. Sleep closes the
  * gate with user tasks frozen; they run while it is closed only when a saved GPU did not come back at the resume
- * (nv_rs_pm_quiesce() in pci_driver.c). The open through the node's own major holds no such lock and waits. */
+ * and is restarted (nv_rs_pm_restart_one() and nv_rs_pm_quiesce() in pci_driver.c). The open through the node's own major holds no such lock and waits. */
 static int nv_rs_rmapi_gpu_open_file_entry(struct inode *inode, struct file *file)
 {
     int result = nv_rs_gate_try_enter();

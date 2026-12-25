@@ -346,6 +346,8 @@ struct Slot {
     /// The GPU's RUSD session ([`rusd_session_begin`]): 0 without a linked buffer. Read without the RM API lock by
     /// the hwmon adapter, so it lives in the slot, which is never freed.
     rusd_session: AtomicU32,
+    /// See [`vid_pte_clears`].
+    vid_pte_clears: AtomicU64,
 }
 
 #[allow(clippy::declare_interior_mutable_const)]
@@ -358,8 +360,22 @@ const EMPTY: Slot = Slot {
     dma_leaked: AtomicBool::new(false),
     pending_hbm_baseline: AtomicU32::new(0),
     rusd_session: AtomicU32::new(0),
+    vid_pte_clears: AtomicU64::new(0),
 };
 static SLOTS: [Slot; MAX_GPUS] = [EMPTY; MAX_GPUS];
+
+/// Counts the PTEs in video memory of `gpu_id` that `nv_rs_uvm_hmm_clear_pte` clears; odd while a clear is under way.
+/// When it changes between the save and the restore of a sleep, the saved tables may still map a page that the kernel
+/// has taken back. Read without the RM API lock.
+pub(crate) fn vid_pte_clears(gpu_id: u32) -> &'static AtomicU64 {
+    static NO_GPU: AtomicU64 = AtomicU64::new(0);
+    SLOTS
+        .iter()
+        .find(|s| {
+            matches!(s.state.load(Ordering::Acquire), ACTIVE | SLEEPING) && s.gpu_id.load(Ordering::Relaxed) == gpu_id
+        })
+        .map_or(&NO_GPU, |s| &s.vid_pte_clears)
+}
 /// The last RUSD session handed out: unique across links and GPUs, so a value read in one never matches another.
 static RUSD_SESSIONS: AtomicU32 = AtomicU32::new(0);
 
@@ -6470,6 +6486,14 @@ pub extern "C" fn nv_rs_ga10x_sleep_end(gpu_id: u32) -> bool {
     // SAFETY: only changes the mappings of the programs' files.
     unsafe { nv_rs_rmapi_pause_user_mappings(gpu_id, false) };
     true
+}
+
+/// Gives the saved state of a GPU up that does not power on; the GPU stays asleep.
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_sleep_discard(gpu_id: u32) {
+    let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
+    crate::ga10x_scrub::sleep_copy::discard(gpu_id);
 }
 
 /// Whether `gpu_id` sleeps with its state saved.
