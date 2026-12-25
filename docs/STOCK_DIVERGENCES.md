@@ -1258,7 +1258,7 @@ a new entry starts at SD-26.
   with the replayable fault service (`uvm_r620_faults`) is not saved either: unless `s2idle_keep_gpu` keeps it powered, it
   is torn down. The entry gate (SD-39) stays closed while a GPU is asleep, and opens before the user tasks run
   again, so that other GPUs do not wait for it. A GPU that does not power on is tried a second time before that. Then its
-  programs' state is given up, calls find no such GPU, and it is tried every 5 s and restarted when it powers on. Before the kernel
+  programs' state is given up, calls find no such GPU, an access to its BARs ends with SIGBUS, and it is tried every 5 s and restarted when it powers on. Before the kernel
   freezes the programs it takes their BAR mappings away and waits up to 5 s until GR0 is quiet for 20 ms, so that no
   running kernel is interrupted, not even one that spins until its program's CPU side writes a flag.
   A restore that fails restarts the GPU without its programs. While an open of the diagnostic node holds the GPU

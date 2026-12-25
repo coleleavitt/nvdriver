@@ -125,5 +125,6 @@ void nv_rs_rmapi_os_release_cap(u64 token);
 int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id, bool external_client);
 void nv_rs_rmapi_kernel_close_gpu(u32 gpu_id, bool external_client);
 void nv_rs_rmapi_pause_user_mappings(u32 gpu_id, bool pause);
+void nv_rs_rmapi_fail_user_mappings(u32 gpu_id);
 
 #endif

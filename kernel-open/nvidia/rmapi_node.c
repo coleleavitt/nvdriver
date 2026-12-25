@@ -11605,7 +11605,9 @@ static void nv_rs_rmapi_plat_io_release_file(struct file *file);
  * Lock order: mmap_lock -> nv_rs_rmapi_io_lock -> (nv_rs_rmapi_alloc_lock | i_mmap_lock_write). */
 static DEFINE_MUTEX(nv_rs_rmapi_io_lock);
 static LIST_HEAD(nv_rs_rmapi_io_files);
-static bool nv_rs_rmapi_io_paused[NV_RS_RMAPI_MAX_GPUS];
+static u8 nv_rs_rmapi_io_paused[NV_RS_RMAPI_MAX_GPUS];
+#define NV_RS_IO_PAUSED 1 /* an access waits */
+#define NV_RS_IO_GONE 2 /* it ends with SIGBUS: the GPU is off and the program's state given up */
 
 static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
 {
@@ -13282,7 +13284,8 @@ static vm_fault_t nv_rs_dyn_bar1_fault(struct vm_fault *vmf)
         return VM_FAULT_SIGBUS;
     mutex_lock(&nv_rs_dyn_bar1_lock);
     if (!map->revoked && READ_ONCE(nv_rs_rmapi_io_paused[map->minor])) {
-        result = VM_FAULT_NOPAGE; /* the access is tried again */
+        if (READ_ONCE(nv_rs_rmapi_io_paused[map->minor]) != NV_RS_IO_GONE)
+            result = VM_FAULT_NOPAGE; /* the access is tried again */
     } else if (!map->revoked && vmf->pgoff >= map->pgoff &&
         nv_rs_rmapi_dyn_bar1_admitted(map->minor, map->generation)) {
         u64 off = (u64)(vmf->pgoff - map->pgoff) << PAGE_SHIFT;
@@ -13661,7 +13664,8 @@ static vm_fault_t nv_rs_rmapi_io_fault(struct vm_fault *vmf)
         vmf->pgoff < context->io_pgoff)
         goto done;
     if (nv_rs_rmapi_io_paused[context->gpu]) {
-        result = VM_FAULT_NOPAGE; /* the access is tried again */
+        if (nv_rs_rmapi_io_paused[context->gpu] != NV_RS_IO_GONE)
+            result = VM_FAULT_NOPAGE; /* the access is tried again */
         goto done;
     }
     off = (u64)(vmf->pgoff - context->io_pgoff) << PAGE_SHIFT;
@@ -13697,14 +13701,8 @@ static void nv_rs_rmapi_io_track(struct nv_rs_rmapi_file *context, struct vm_are
     mutex_unlock(&nv_rs_rmapi_io_lock);
 }
 
-/* Takes the programs' mappings of a GPU's BARs away, or lets them fault back in, as stock's
- * nv_revoke_gpu_mappings_locked() and nv_set_safe_to_mmap_locked() do around a system sleep. Until then an access
- * waits: a doorbell rung while the channels are disabled would be lost, and its work never run. An mmap() that is under
- * way at the pause is not covered; a system sleep pauses again when the programs are frozen. */
-void nv_rs_rmapi_pause_user_mappings(u32 gpu_id, bool pause)
+static int nv_rs_rmapi_minor_of(u32 gpu_id)
 {
-    struct nv_rs_rmapi_file *context;
-    struct nv_rs_dyn_bar1_map *map;
     unsigned long flags;
     int minor;
 
@@ -13713,11 +13711,37 @@ void nv_rs_rmapi_pause_user_mappings(u32 gpu_id, bool pause)
         if (nv_rs_rmapi_gpu_nodes[minor].live && nv_rs_rmapi_gpu_nodes[minor].gpu_id == gpu_id)
             break;
     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    return minor;
+}
+
+/* After a pause: the mappings of a GPU that stays off do not come back. The end of the pause, with the GPU's restart,
+ * ends this too. */
+void nv_rs_rmapi_fail_user_mappings(u32 gpu_id)
+{
+    int minor = nv_rs_rmapi_minor_of(gpu_id);
+
+    if (minor == NV_RS_RMAPI_MAX_GPUS)
+        return;
+    mutex_lock(&nv_rs_rmapi_io_lock);
+    WRITE_ONCE(nv_rs_rmapi_io_paused[minor], NV_RS_IO_GONE);
+    mutex_unlock(&nv_rs_rmapi_io_lock);
+}
+
+/* Takes the programs' mappings of a GPU's BARs away, or lets them fault back in, as stock's
+ * nv_revoke_gpu_mappings_locked() and nv_set_safe_to_mmap_locked() do around a system sleep. Until then an access
+ * waits: a doorbell rung while the channels are disabled would be lost, and its work never run. An mmap() that is under
+ * way at the pause is not covered; a system sleep pauses again when the programs are frozen. */
+void nv_rs_rmapi_pause_user_mappings(u32 gpu_id, bool pause)
+{
+    struct nv_rs_rmapi_file *context;
+    struct nv_rs_dyn_bar1_map *map;
+    int minor = nv_rs_rmapi_minor_of(gpu_id);
+
     if (minor == NV_RS_RMAPI_MAX_GPUS)
         return;
 
     mutex_lock(&nv_rs_rmapi_io_lock);
-    WRITE_ONCE(nv_rs_rmapi_io_paused[minor], pause);
+    WRITE_ONCE(nv_rs_rmapi_io_paused[minor], pause ? NV_RS_IO_PAUSED : 0);
     if (pause) {
         list_for_each_entry(context, &nv_rs_rmapi_io_files, io_link) {
             struct nv_rs_file_map_record mapping;
@@ -14915,7 +14939,7 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
         spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
         generation = nv_rs_rmapi_gpu_nodes[minor].generation;
         nv_rs_rmapi_gpu_nodes[minor].generation = nv_rs_gpu_slot_deactivate((u32)minor);
-        WRITE_ONCE(nv_rs_rmapi_io_paused[minor], false);
+        WRITE_ONCE(nv_rs_rmapi_io_paused[minor], 0);
         release = nv_rs_rmapi_gpu_nodes[minor].release;
         cookie = nv_rs_rmapi_gpu_nodes[minor].cookie;
         nv_rs_rmapi_gpu_nodes[minor].read32 = NULL;

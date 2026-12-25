@@ -990,16 +990,17 @@ static bool nv_rs_pm_saved(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner)
     return error == 0;
 }
 
-/* The counterpart: what was saved returns, or the GPU starts anew without its programs. A GPU that does not power on is
- * left asleep: a teardown now would take it for lost and quarantine it until a reboot. */
-static int nv_rs_pm_wake_saved(struct device *dev, struct pci_dev *pdev, struct nv_rs_gpu_owner *owner)
+static int nv_rs_pm_power_on_saved(struct device *dev, struct pci_dev *pdev, struct nv_rs_gpu_owner *owner)
+{
+    return nv_rs_pm_power_on_and_verify(dev, pdev, owner, nv_rs_gpu_owner_state(owner), nv_rs_pdev_gpu_id(pdev),
+                                        NV_RS_PM_QUARANTINE_NONE, NULL);
+}
+
+/* With the GPU powered on: what was saved returns, or the GPU starts anew without its programs. */
+static int nv_rs_pm_restore_saved(struct device *dev, struct pci_dev *pdev)
 {
     u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
-    int error = nv_rs_pm_power_on_and_verify(dev, pdev, owner, nv_rs_gpu_owner_state(owner), gpu_id,
-                                             NV_RS_PM_QUARANTINE_NONE, NULL);
 
-    if (error)
-        return error;
     if (nv_rs_ga10x_sleep_restore(gpu_id, true) == 0) {
         nv_rs_modeset_notify_resume(gpu_id);
         return 0;
@@ -1010,15 +1011,15 @@ static int nv_rs_pm_wake_saved(struct device *dev, struct pci_dev *pdev, struct 
     return nv_rs_pm_do_resume(dev) ? -EIO : 0;
 }
 
-/* The resume of the saved GPU failed (one GPU at a time is saved). Set and cleared in the callbacks of system sleep. */
-static bool nv_rs_pm_wake_failed;
-
-/* The entry gate opens once the GPU is back. If it is not, nv_rs_pmops_complete() tries again and opens it. */
+/* The counterpart of nv_rs_pm_saved(). A GPU that does not power on is left asleep: a teardown now would take it for lost
+ * and quarantine it until a reboot. The entry gate opens once the GPU is back. If it is not, nv_rs_pmops_complete() tries
+ * again and opens it. */
 static int nv_rs_pm_resume_saved(struct device *dev, struct pci_dev *pdev, struct nv_rs_gpu_owner *owner)
 {
-    int error = nv_rs_pm_wake_saved(dev, pdev, owner);
+    int error = nv_rs_pm_power_on_saved(dev, pdev, owner);
 
-    nv_rs_pm_wake_failed = error != 0;
+    if (!error)
+        error = nv_rs_pm_restore_saved(dev, pdev);
     if (!error)
         nv_rs_gate_open(dev);
     return error;
@@ -1041,12 +1042,12 @@ static void nv_rs_pmops_complete(struct device *dev)
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
     u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
 
-    if (!owner || !nv_rs_pm_wake_failed)
+    if (!owner)
         return;
-    nv_rs_pm_wake_failed = false;
-    if (nv_rs_ga10x_asleep(gpu_id) && nv_rs_pm_wake_saved(dev, pdev, owner) && nv_rs_ga10x_asleep(gpu_id)) {
+    if (nv_rs_ga10x_asleep(gpu_id) && nv_rs_pm_resume_saved(dev, pdev, owner) && nv_rs_ga10x_asleep(gpu_id)) {
         dev_err(dev, "the GPU does not power on: its programs are lost, and it is tried again until it does\n");
         nv_rs_ga10x_sleep_discard(gpu_id);
+        nv_rs_rmapi_fail_user_mappings(gpu_id);
         nv_rs_pm_restart_later();
     }
     nv_rs_gate_open(dev);
@@ -1067,6 +1068,18 @@ static bool nv_rs_pm_restart_blocked(struct device *dev, struct nv_rs_gpu_owner 
     return true;
 }
 
+/* The same for a GPU that did not power on after a sleep. The gate, which all GPUs share, closes only once it does. */
+static bool nv_rs_pm_restart_asleep(struct device *dev, struct pci_dev *pdev, struct nv_rs_gpu_owner *owner)
+{
+    if (nv_rs_pm_power_on_saved(dev, pdev, owner))
+        return false;
+    if (nv_rs_gate_close(dev, NV_RS_GATE_DRAIN_MS)) {
+        nv_rs_pm_return_to_d3hot(pdev, true);
+        return false;
+    }
+    return nv_rs_pm_restore_saved(dev, pdev) == 0;
+}
+
 static int nv_rs_pm_restart_one(struct device *dev, void *blocked)
 {
     struct pci_dev *pdev = to_pci_dev(dev);
@@ -1075,9 +1088,8 @@ static int nv_rs_pm_restart_one(struct device *dev, void *blocked)
     device_lock(dev);
     owner = pci_get_drvdata(pdev);
     if (owner) {
-        if (nv_rs_ga10x_asleep(nv_rs_pdev_gpu_id(pdev)) ?
-                nv_rs_gate_close(dev, NV_RS_GATE_DRAIN_MS) || nv_rs_pm_wake_saved(dev, pdev, owner) :
-                !nv_rs_pm_restart_blocked(dev, owner, false))
+        if (nv_rs_ga10x_asleep(nv_rs_pdev_gpu_id(pdev)) ? !nv_rs_pm_restart_asleep(dev, pdev, owner)
+                                                        : !nv_rs_pm_restart_blocked(dev, owner, false))
             *(bool *)blocked = true;
         nv_rs_gate_open(dev);
     }
@@ -1127,10 +1139,10 @@ static int nv_rs_pm_notify(struct notifier_block *block, unsigned long event, vo
 {
     (void)block;
     (void)data;
-    if (event != PM_SUSPEND_PREPARE && event != PM_POST_SUSPEND)
-        return NOTIFY_DONE;
-    if (event == PM_SUSPEND_PREPARE)
+    if (event == PM_SUSPEND_PREPARE || event == PM_HIBERNATION_PREPARE)
         cancel_delayed_work_sync(&nv_rs_pm_restart_work);
+    if (event != PM_SUSPEND_PREPARE && event != PM_POST_SUSPEND && event != PM_POST_HIBERNATION)
+        return NOTIFY_DONE;
     return notifier_from_errno(driver_for_each_device(&nv_rs_driver.driver, NULL,
                                                       event == PM_SUSPEND_PREPARE ? &nv_rs_driver : NULL,
                                                       nv_rs_pm_quiesce));
@@ -1159,9 +1171,11 @@ static int nv_rs_pm_system_suspend(struct device *dev, u32 action)
         dev_warn(dev, "system sleep refused: it was refused for another GPU\n");
         return -EBUSY;
     }
-    /* It did not power on after the last sleep: still in D3hot, with its configuration saved then. */
+    /* It did not power on after the last sleep and is still off. Without a good copy of its configuration the PCI core
+     * takes one itself. */
     if (owner && nv_rs_ga10x_asleep(nv_rs_pdev_gpu_id(pdev))) {
-        pdev->state_saved = true;
+        if (nv_rs_pci_save_state_master_disabled(pdev))
+            dev_warn(dev, "the PCI configuration of the GPU that is off could not be saved\n");
         return 0;
     }
     /* With its state saved here, the PCI core leaves the device and its bridge in D0. The gate stays closed meanwhile. */

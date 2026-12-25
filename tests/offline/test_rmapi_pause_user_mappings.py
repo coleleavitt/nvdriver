@@ -15,7 +15,7 @@ PRELUDE = r"""
 #include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
-typedef uint32_t u32; typedef uint64_t u64; typedef long long loff_t; typedef int vm_fault_t;
+typedef uint8_t u8; typedef uint32_t u32; typedef uint64_t u64; typedef long long loff_t; typedef int vm_fault_t;
 #define PAGE_SHIFT 12
 #define NV_RS_RMAPI_MAX_GPUS 2
 #define VM_FAULT_SIGBUS 2
@@ -41,7 +41,9 @@ static int nv_rs_rmapi_io_lock, nv_rs_rmapi_alloc_lock, nv_rs_rmapi_gpu_dev_lock
     nv_rs_dyn_bar1_revoke_lock;
 static struct nv_rs_rmapi_file *nv_rs_rmapi_io_files;
 static struct nv_rs_dyn_bar1_map *nv_rs_dyn_bar1_maps;
-static bool nv_rs_rmapi_io_paused[NV_RS_RMAPI_MAX_GPUS];
+static u8 nv_rs_rmapi_io_paused[NV_RS_RMAPI_MAX_GPUS];
+#define NV_RS_IO_PAUSED 1
+#define NV_RS_IO_GONE 2
 static struct { bool live; u32 gpu_id; } nv_rs_rmapi_gpu_nodes[NV_RS_RMAPI_MAX_GPUS] = {{true, 0x100}, {true, 0x200}};
 static struct nv_rs_file_map_record record;
 static u64 inserted; static int zaps; static loff_t zapped_at[4], zapped_len[4];
@@ -78,6 +80,11 @@ int main(void) {
     /* the other GPU goes on */
     assert(nv_rs_rmapi_io_fault(&second_gpu) == VM_FAULT_NOPAGE && inserted == 0xabc);
 
+    /* the GPU stays off: a signal instead of an endless wait, for this GPU only */
+    nv_rs_rmapi_fail_user_mappings(0x100); inserted = 0;
+    assert(nv_rs_rmapi_io_fault(&doorbell) == VM_FAULT_SIGBUS && nv_rs_dyn_bar1_fault(&memory) == VM_FAULT_SIGBUS);
+    assert(inserted == 0 && nv_rs_rmapi_io_fault(&second_gpu) == VM_FAULT_NOPAGE && inserted == 0xabc);
+
     nv_rs_rmapi_pause_user_mappings(0x100, false);
     assert(zaps == 2); inserted = 0;
     assert(nv_rs_rmapi_io_fault(&doorbell) == VM_FAULT_NOPAGE && inserted == 0xabc);
@@ -104,7 +111,7 @@ class PauseUserMappings(unittest.TestCase):
         functions = [
             re.search(rf"^(static )?\w+ {name}\([^;{{]*\)\n\{{.*?^}}\n", source, re.S | re.M).group(0)
             for name in ("nv_rs_io_scatter_phys", "nv_rs_dyn_bar1_fault", "nv_rs_rmapi_io_fault",
-                         "nv_rs_rmapi_pause_user_mappings")
+                         "nv_rs_rmapi_minor_of", "nv_rs_rmapi_fail_user_mappings", "nv_rs_rmapi_pause_user_mappings")
         ]
         with tempfile.TemporaryDirectory() as directory:
             program = Path(directory, "test")
