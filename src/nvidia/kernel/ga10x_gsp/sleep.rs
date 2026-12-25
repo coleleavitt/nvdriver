@@ -182,6 +182,13 @@ impl Ga10xGsp {
         }
     }
 
+    /// After a sleep that kept this GSP-RM: powering the GPU on started a new generation of its DMA (`suspend_gen`). The
+    /// next teardown refuses to turn bus mastering off for another generation than its own, and quarantines the GPU.
+    pub(crate) fn sleep_adopt_dma_generation(&mut self) {
+        // SAFETY: `pci` is the live adapter handle of this transport.
+        self.suspend_gen = unsafe { crate::pci::nv_rs_pci_suspend_dma_gen(self.pci) };
+    }
+
     /// Boots GSP-RM from the save area. It restores its queues and objects itself: no init RPC is sent
     /// (`kgspBootstrap_GH100` with `KGSP_BOOT_MODE_SR_RESUME`).
     #[inline(never)]

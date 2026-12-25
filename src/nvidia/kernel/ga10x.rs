@@ -4650,6 +4650,12 @@ impl Ga10xGpu {
         if stop { gsp.sleep_unload() } else { gsp.sleep_resume() }
     }
 
+    /// The GPU of a kept session was powered on again, or that was tried.
+    pub(crate) fn sleep_powered_on(&mut self) {
+        // SAFETY: the GSP lives as long as `self`; no other reference to it is held here.
+        unsafe { (*self.gsp).sleep_adopt_dma_generation() };
+    }
+
     /// The pages in the kernel side's area that a copy engine changes when its channel leaves the engine: the instance
     /// blocks and USERD of the kernel side's own channels, 0 for none.
     pub(crate) fn sleep_channel_pages(&self) -> [u64; 4] {

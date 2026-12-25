@@ -291,6 +291,7 @@ pub(crate) fn wake(g: &mut Ga10xGpu, powered: bool) -> i32 {
             return EINVAL;
         }
     };
+    g.sleep_powered_on();
     if !powered {
         return EIO;
     }

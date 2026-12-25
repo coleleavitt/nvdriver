@@ -7990,6 +7990,19 @@ fn late_error_log_of_a_printed_rc_keeps_its_text_off_the_xid_lines() {
 
 #[cfg(test)]
 #[test]
+fn a_gsp_that_slept_adopts_the_generation_of_its_power_on() {
+    let mut state = alloc_state().unwrap();
+    let gsp = state.get();
+    gsp.suspend_gen = 1; // the test adapter is in generation 0, as after a power-on
+    // SAFETY: the test adapter takes a null handle.
+    let stale = |gsp: &Ga10xGsp| unsafe { boot_dma_invalidated_for(gsp.pci, gsp.suspend_gen) };
+    assert!(stale(gsp));
+    gsp.sleep_adopt_dma_generation();
+    assert!(!stale(gsp));
+}
+
+#[cfg(test)]
+#[test]
 fn stale_prelaunch_cleanup_retains_programmed_flush_dma() {
     let mut state = alloc_state().unwrap();
     let gsp = state.get();
