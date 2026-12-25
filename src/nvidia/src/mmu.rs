@@ -593,7 +593,9 @@ pub mod gv100_channel;
 pub mod engine_discovery;
 pub mod kepler_big_page;
 pub mod kepler_engine_table;
+pub mod kepler_ltc;
 pub mod kepler_pte;
+pub mod kepler_tlb;
 
 #[path = "mmu/engine_cache.rs"]
 pub mod engine_cache;

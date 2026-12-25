@@ -2371,6 +2371,8 @@ static int nv_rs_ioctl_gem_alloc_nvkms_memory(struct drm_device *dev, void *data
 	}
 
 	ret = drm_gem_handle_create(file_priv, &nv_gem->base, &p->handle);
+	if (ret == 0)
+		p->compressible = nv_gem->kms_mem ? nv_gem->kms_mem->compressible : 0;
 	drm_gem_object_put(&nv_gem->base);
 out_exit:
 	drm_dev_exit(idx);

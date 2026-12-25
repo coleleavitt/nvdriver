@@ -282,7 +282,11 @@ static u32 mock_rm_free_ctx_rc = 0U;
 
 static void kms_zap_mem_bar1_revokers(struct nv_rs_kms_memory *m) { m->bar1_revoked = true; }
 static void kms_release_sysmem_dma(struct nv_rs_kms_mem_entry *e) { (void)e; }
-static void kms_release_sysmem_pages(struct nv_rs_kms_mem_entry *e) { (void)e; }
+static void kms_release_sysmem_pages(struct nv_rs_kms_mem_entry *e) {
+    /* Each entry owns the array; the pages themselves are static. */
+    kvfree(e->mem.pages);
+    e->mem.pages = NULL;
+}
 static void iounmap(void __iomem *p) { (void)p; }
 static void vunmap(void *p) { (void)p; }
 static int kms_attach_sysmem_rm_handle(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) {
@@ -639,6 +643,26 @@ int run_tests(void) {
     mock_rm_free_mem_rc = 0U;
     if (!list_empty(&dev.retained_mem_list)) return 49;
 
+    /* 11. Requesting compressible=1 must report compressible=0 on all 3 uncompressed paths:
+     *     0x0040 RM VIDMEM, nv_rs_modeset_vram_alloc fallback, and sysmem fallback. */
+    dev.caps.window_channel_class = 0xc57eU;
+    mock_vram_off = 0x10000000ULL;
+    mock_static_bar1_limit = 0x06a00000ULL;
+    mock_fail_rm_alloc = false;
+    mem = kms_alloc_memory(&dev, size_1440p, 1, 1, 0);
+    if (!mem || !mem->is_vidmem || mem->compressible != 0) return 50;
+    kms_free_memory(&dev, mem);
+
+    mock_fail_rm_alloc = true;
+    mem = kms_alloc_memory(&dev, 65536ULL, 1, 1, 0);
+    mock_fail_rm_alloc = false;
+    if (!mem || !mem->is_vidmem || mem->vram_token == 0ULL || mem->compressible != 0) return 51;
+    kms_free_memory(&dev, mem);
+
+    mem = kms_alloc_memory(&dev, 65536ULL, 1, 1, 1U /* NO_SCANOUT -> sysmem */);
+    if (!mem || mem->is_vidmem || mem->compressible != 0) return 52;
+    kms_free_memory(&dev, mem);
+
     return 0;
 }
 """
@@ -667,6 +691,19 @@ int run_tests(void) {
                 lib = ctypes.CDLL(str(lib_path))
                 lib.run_tests.restype = ctypes.c_int
                 self.assertEqual(lib.run_tests(), 0, f"failed with {compiler}")
+
+    def test_gem_alloc_nvkms_writes_back_compressible(self) -> None:
+        drm_source = (REPO_ROOT / "kernel-open/nvidia-drm/nvidia_rs_drm.c").read_text(encoding="utf-8")
+        alloc_ioctl = extract_function(
+            drm_source, "static int nv_rs_ioctl_gem_alloc_nvkms_memory("
+        )
+        handle_pos = alloc_ioctl.find("ret = drm_gem_handle_create(file_priv, &nv_gem->base, &p->handle);")
+        writeback_pos = alloc_ioctl.find(
+            "p->compressible = nv_gem->kms_mem ? nv_gem->kms_mem->compressible : 0;"
+        )
+        self.assertGreater(handle_pos, 0)
+        self.assertGreater(writeback_pos, handle_pos)
+        self.assertIn("if (ret == 0)", alloc_ioctl[handle_pos:writeback_pos])
 
 
 if __name__ == "__main__":

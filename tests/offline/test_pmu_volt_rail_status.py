@@ -32,6 +32,7 @@ FUNCTIONS = [
     "runtime_pmu_therm_load",
     "pmu_fan_session_open",
     "pmu_fan_group_set",
+    "runtime_pmu_fan_start",
     "pmu_fan_start_commands",
     "pmu_fan_load_on",
     "teardown_gv100_pmu_fan",
@@ -109,11 +110,25 @@ def extract_production(bringup_path: Path) -> str:
     chunks.append(identity.replace(own, "self.state.transport.as_ptr()"))
     assert "(&raw mut (*place).fan).write(None);" in source
     assert "(&raw mut (*place).therm_loaded).write(false);" in source
-    for marker in ("#[derive(Clone, Copy, Default)]\nstruct Unloaded {", "struct FanSession {"):
+    # A failed fan start raises no clock and skips the runtime. Its error then takes the way of a failed CE set-up.
+    for check in ("if runtime_result.is_err() {\n        return false;\n    }\n    if nvlink_ready {",
+                  "if runtime_result.is_ok() { req_gpc } else { 0 },", "live_volt_uv,\n" + " " * 36 + "runtime_result.is_ok(),",
+                  "if goes_on { init_hbm_snap.ndiv } else { 0 },"):
+        assert source.count(check) == 1, check
+    no_fan = "#[derive(Clone, Copy, Debug, PartialEq, Eq)]\nenum NoFanSession {"
+    for marker in ("#[derive(Clone, Copy, Default)]\nstruct Unloaded {", "struct FanSession {", no_fan):
         start = source.index(marker)
         chunks.append(source[start:source.index("\n}", start) + 2])
     start = source.index("    if field!(io, fan).is_none() {")
     chunks.append("fn startup_end(io: &mut PmuIo<'_, '_>) {\n" + source[start:source.index("    if let Some((mask", start)] + "}")
+
+    # The fan start in the start-up, up to the point where the image is dropped.
+    start = source.index("    if !runtime_pmu_fan_start(io) {")
+    tail = source[start:source.index("    if let Some((mask", start)].replace("unsafe { nv_rs_v100_pmu_power() }", "true")
+    chunks.append(
+        "fn startup_fan(io: &mut PmuIo<'_, '_>, has_ina3221: bool, st: &mut StartP0,\n"
+        "    runtime_result: &mut Result<(), crate::bar1_bringup::RuntimeHoldError>) -> Option<(u32, u16, usize)> {\n" + tail + "power }"
+    )
 
     # Reuse the core's BAR2 model to exercise real map/release/claim state.
     bar2 = (bringup_path.parent.parent / "src/gpu/pmu_bar2_tests.rs").read_text(encoding="utf-8")
@@ -140,6 +155,13 @@ class VoltRailStatusCallerTests(unittest.TestCase):
             "volt_rail_status",
             test_args=("--test-threads=1",),
         )
+
+    def test_fan_parameter_default_and_step_names(self):
+        owner = (Path(__file__).parents[2] / "kernel-open/nvidia/gpu_owner.c").read_text(encoding="utf-8")
+        self.assertIn("static bool v100_fan_control = true;\nmodule_param(v100_fan_control, bool, 0444);", owner)
+        steps = owner[owner.index("void nv_rs_fan_start_log("):].split("steps[] = {", 1)[1].split("}", 1)[0]
+        names = "v100_fan_control=0|no VBIOS tables|unknown fan tables|THERM groups|cooler group|policy group|FAN_LOAD"
+        self.assertEqual(re.findall(r'"(.*?)"', steps), names.split("|"))
 
 
 if __name__ == "__main__":

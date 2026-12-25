@@ -182,6 +182,7 @@ impl Reg {
                 0x0e => 0x0000_0042,
                 _ => 0,
             },
+            fan_cooler::NV_PGC6_SCI_FAN_CFG0 => self.fan_source,
             VID0_PWM_0 => self.pwm0.get(),
             VID0_PWM_1 => self.pwm1.get(),
             other => panic!("unexpected register read {other:#x}"),
@@ -203,6 +204,9 @@ thread_local! {
     static POWER_LOGS: RefCell<Vec<(u32, u32, u32, u32)>> = const { RefCell::new(Vec::new()) };
     static SCALE_LOGS: RefCell<Vec<(u32, u32, u32, u32, u32)>> = const { RefCell::new(Vec::new()) };
     static FORBID_SET: Cell<bool> = const { Cell::new(false) };
+    static FAN_CONTROL: Cell<bool> = const { Cell::new(true) };
+    static FAN_LOGS: RefCell<Vec<(u32, u32, bool)>> = const { RefCell::new(Vec::new()) };
+    static POWER_UPLOADS: Cell<usize> = const { Cell::new(0) };
 }
 
 fn reset_logs() {
@@ -296,6 +300,31 @@ fn surface_address_checks_both_relative_and_absolute_end() {
     assert_eq!(pmu_surface_at(0, u64::MAX, u32::MAX, 1), invalid);
     assert_eq!(pmu_surface_at(u32::MAX, 8, 1, 1), invalid);
     assert_eq!(pmu_surface_at(u32::MAX - 1, 8, 1, 1), invalid);
+}
+
+fn nv_rs_v100_fan_control() -> bool {
+    FAN_CONTROL.get()
+}
+
+fn nv_rs_fan_start_log(_: u32, step: u32, status: u32, open_fails: bool) {
+    FAN_LOGS.with(|v| v.borrow_mut().push((step, status, open_fails)));
+}
+
+fn runtime_pmu_power_upload_groups(_: &mut PmuIo<'_, '_>) -> Option<(u32, u16, usize)> {
+    POWER_UPLOADS.set(POWER_UPLOADS.get() + 1);
+    None
+}
+
+struct StartP0 {
+    touched: bool,
+    pending_pmu_volt: Option<()>,
+}
+
+mod bar1_bringup {
+    #[derive(Debug, PartialEq)]
+    pub enum RuntimeHoldError {
+        Startup(i32),
+    }
 }
 
 fn scale_logs() -> Vec<(u32, u32, u32, u32, u32)> {
@@ -1312,13 +1341,13 @@ fn only_a_board_with_a_usable_fan_gets_a_fan_session() {
     ] {
         with_fan_image(image, |io| {
             io.registers.fan_source = source;
-            assert_eq!(pmu_fan_session_open(io).is_some(), opens, "{name}");
+            assert_eq!(pmu_fan_session_open(io).is_ok(), opens, "{name}");
             assert_eq!((io.registers.fan_reads, io.posts.len()), (reads, 0), "{name}");
             let class = io.state.fan.borrow().as_ref().map(|fan| fan.cooling.vbios(&io.state.transport.borrow(), io));
             assert_eq!(class, opens.then_some(fan_cooler::VbiosCoolingConfig::Active { sci_fan: true }), "{name}");
             // A second open keeps the session and what it posted.
             io.state.fan.borrow_mut().as_mut().map(|fan| fan.posted = true);
-            assert_eq!(pmu_fan_session_open(io).is_some(), opens, "{name}");
+            assert_eq!(pmu_fan_session_open(io).is_ok(), opens, "{name}");
             assert_eq!(io.state.fan.borrow().as_ref().map(|fan| fan.posted), opens.then_some(true), "{name}");
             // The image outlives start-up only for the close of a fan session.
             startup_end(io);
@@ -1578,6 +1607,79 @@ fn a_failed_command_ends_the_fan_start() {
                 assert_eq!(io.state.fan.borrow().as_ref().map(|fan| fan.posted), Some(index >= 2));
             });
         }
+    }
+}
+
+/// The fan start as the start-up runs it: how many commands it sent, its log line, and whether the open fails.
+fn start_fan(io: &mut PmuIo<'_, '_>) -> (usize, Option<(u32, u32, bool)>, bool) {
+    FAN_LOGS.take();
+    POWER_UPLOADS.set(0);
+    let (posts, mut result) = (io.posts.len(), Ok(()));
+    let mut st = StartP0 { touched: false, pending_pmu_volt: Some(()) };
+    assert!(startup_fan(io, true, &mut st, &mut result).is_none());
+    // With the voltage still raised, a failed open keeps the clock and PWM record of the start for the next one.
+    assert_eq!(st.touched, result.is_err());
+    assert!(matches!(result, Ok(()) | Err(bar1_bringup::RuntimeHoldError::Startup(-5))));
+    // A failed open does not wait for the optional power groups.
+    assert_eq!(POWER_UPLOADS.get(), usize::from(result.is_ok()));
+    let logs = FAN_LOGS.take();
+    assert!(logs.len() <= 1);
+    (io.posts.len() - posts, logs.first().copied(), result.is_err())
+}
+
+#[test]
+fn only_0_and_0x56_let_the_open_go_on() {
+    let commands = [(THERM[0], 3), (THERM[1], 3), (FAN_ON, 6)];
+    for (mode, status, fails) in [
+        (Mode::Ack, 0, false),
+        (Mode::Fw(1), 0x56, false),
+        (Mode::Fw(2), 0x1f, true),
+        (Mode::Silent, 0x8000_0065, true),
+        (Mode::Unclean(0, 1, 0), 0x8000_0000, true),
+        (Mode::Unclean(0, 1, 1), 0x8000_0056, true),
+    ] {
+        commands.into_iter().for_each(|(command, step)| with_fan_image(Some(PmuVbios::with_fan()), |io| {
+            let step = if status == 0 { 6 } else { step };
+            io.therm_set_mode = Some((command[2], mode));
+            // Only a failure looks for a halted PMU, so that the close does not wait for it. A SET looks by itself.
+            io.registers.cpuctl.set(if command == FAN_ON { 0x10 } else { 0 });
+            let (_, log, open_fails) = start_fan(io);
+            assert_eq!((log, open_fails), (Some((step, status, fails)), fails), "{command:x?} {mode:?}");
+            assert_eq!(io.state.transport.borrow().is_falcon_halted(), fails && command == FAN_ON, "{command:x?} {mode:?}");
+            // Both the session and the image are there for the close.
+            assert!(io.state.fan.borrow().is_some() && io.state.pmu_vbios.borrow().is_some());
+        }));
+    }
+}
+
+#[test]
+fn without_a_fan_session_no_command_is_sent_and_all_but_a_passive_board_log_it() {
+    let mut passive = PmuVbios::with_fan();
+    (passive.0[0x204], passive.0[0x304], passive.0[0x37c]) = (0, 0, 0xff);
+    let mut unknown = PmuVbios::with_fan();
+    unknown.0[0x204] = 2;
+    let fan = 0x1900_03e8;
+    for (name, image, source, control, log) in [
+        ("passive", Some(passive), Some(fan), true, None),
+        ("unknown", Some(unknown), Some(fan), true, Some((2, 0x56, false))),
+        ("fan, failed register read", Some(PmuVbios::with_fan()), None, true, Some((2, 0x56, false))),
+        ("fan, controller off", Some(PmuVbios::with_fan()), Some(0), true, Some((2, 0x56, false))),
+        ("no image, fan controller off", None, Some(0x0100_00d8), true, Some((1, 0x56, false))),
+        ("no image, fan controller on", None, Some(fan), true, Some((1, 0x40, true))),
+        ("no image, register fault", None, Some(0xbad0_0100), true, Some((1, 0x40, true))),
+        ("no image, failed read", None, None, true, Some((1, 0x40, true))),
+        ("no image, parameter off", None, Some(fan), false, Some((0, 0x56, false))),
+        ("fan, parameter off", Some(PmuVbios::with_fan()), Some(fan), false, Some((0, 0x56, false))),
+    ] {
+        with_fan_image(image, |io| {
+            io.registers.fan_source = source.unwrap_or(0);
+            io.registers.fail_read = source.is_none().then_some(fan_cooler::NV_PGC6_SCI_FAN_CFG0);
+            FAN_CONTROL.set(control);
+            let got = start_fan(io);
+            FAN_CONTROL.set(true);
+            assert_eq!(got, (0, log, log.is_some_and(|line: (_, _, bool)| line.2)), "{name}");
+            assert!(io.state.fan.borrow().is_none() && io.state.pmu_vbios.borrow().is_none(), "{name}");
+        });
     }
 }
 

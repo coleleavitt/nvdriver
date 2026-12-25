@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 from desktop_profile_sandbox import profile_registry_binds
-from test_uninstall_unbind_order import sandbox_works
+from test_uninstall_unbind_order import sandbox_empty_dir_args, sandbox_works
 
 ROOT = Path(__file__).resolve().parents[2]
 RELEASE = "615.71.09"
@@ -69,7 +69,7 @@ def run_reload(published_arguments, bridge=b"", core=b"", tools=(), hooks=HOOKS 
              "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
              "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run",
              "--ro-bind-try", "/etc/alternatives", "/etc/alternatives",
-             "--tmpfs", "/usr/local/sbin",
+             *sandbox_empty_dir_args(("/usr/local/sbin",)),
              "--dir", "/run/systemd/system",
              "--bind", tmp, "/work", *profile_registry_binds(), "--bind", str(work / "boot"), "/boot",
              "--ro-bind", str(work / "lockdown"), "/sys/kernel/security/lockdown",

@@ -7,6 +7,7 @@ use crate::inventory::{CardInventory, InventoryCard};
 use crate::rmapi::client::{
     AttachedGpu, HostCpuInfo, IdFlags, ProbedGpu, SystemView, INVALID_ID, MAX_GPUS,
 };
+use crate::rmapi::clock_log::ClockLog;
 use crate::rmapi::gpu::{GpuFacts, SystemProps};
 use crate::rmapi::server::Caller;
 use nv_rs_abi::{CardInfo, NvStatus};
@@ -73,6 +74,8 @@ pub struct GpuTable {
     /// (`apply_live_inforom_retired_pages`), which `0x2080_1322` serializes. Kept outside
     /// `GpuFacts` (as `short_names` is) and dropped when the GPU is removed.
     pbl_entries: [PblEntries; MAX_GPUS],
+    /// Per-GPU clock changes since the last activation (`0x20809040`).
+    clock_logs: [ClockLog; MAX_GPUS],
     /// `NVreg_ImexChannelCount` where IMEX channels exist; 0 otherwise.
     pub imex_channels: u32,
     /// Configurable PCIe P2P override (`force_p2p`, default `0x11`; `0x211` opts into Atomics).
@@ -99,6 +102,7 @@ impl GpuTable {
             next_instance_gen: 1,
             kernel_clients: [0; MAX_GPUS],
             pbl_entries: [PblEntries::EMPTY; MAX_GPUS],
+            clock_logs: [const { ClockLog::EMPTY }; MAX_GPUS],
             imex_channels: 0,
             force_p2p: crate::rmapi::client::FORCE_P2P_DEFAULT,
             props: SystemProps::new(),
@@ -132,6 +136,7 @@ impl GpuTable {
         self.instance_gens[slot] = instance_gen;
         self.kernel_clients[slot] = 0;
         self.pbl_entries[slot].clear();
+        self.clock_logs[slot].clear();
         Ok(position)
     }
     /// The GPU at `index` in probe order.
@@ -158,6 +163,7 @@ impl GpuTable {
         self.kernel_clients[slot] = 0;
         // The GPU is gone: its PBL entries must not answer for a GPU later reusing the slot.
         self.pbl_entries[slot].clear();
+        self.clock_logs[slot].clear();
         let position = self
             .order
             .iter()
@@ -501,6 +507,13 @@ impl GpuTable {
     pub fn pbl_status(&self, gpu_id: u32) -> NvStatus {
         self.slot_of_gpu(gpu_id)
             .map_or(PblEntries::NOT_READ, |slot| self.pbl_entries[slot].status)
+    }
+    pub fn clock_log(&self, gpu_id: u32) -> Option<&ClockLog> {
+        Some(&self.clock_logs[self.slot_of_gpu(gpu_id)?])
+    }
+    pub fn clock_log_mut(&mut self, gpu_id: u32) -> Option<&mut ClockLog> {
+        let slot = self.slot_of_gpu(gpu_id)?;
+        Some(&mut self.clock_logs[slot])
     }
     fn slot_of_gpu(&self, gpu_id: u32) -> Option<usize> {
         self.gpus

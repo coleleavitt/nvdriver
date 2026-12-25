@@ -34,6 +34,36 @@ impl<const N: usize> Default for State<N> {
         }
     }
 }
+/// Bytes of the VBIOS load record, `OBJVBIOS+0xfdc..+0x124c` in 580.178.04.
+pub const LOAD_RECORD_BYTES: usize = 0x270;
+/// The final VBIOS load record of one GPU: what `0x2080880a` (`_nv057392rm`) copies out of
+/// `OBJVBIOS+0xfdc`. Byte 0 is the source that was used (3 supplied, 4 cache, 6 ACPI, 7 PROM, ...);
+/// eight 0x58-byte source records follow at 4, each with its status in the first byte (0x34 until
+/// stock tries that source). The eighth starts at 0x26c, where only its first four bytes fit: that
+/// byte is the descriptor-parse diagnostic `OBJVBIOS+0x1248`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoadRecord([u8; LOAD_RECORD_BYTES]);
+impl LoadRecord {
+    pub const EMPTY: Self = Self([0; LOAD_RECORD_BYTES]);
+    /// Keeps the block a finished acquisition left in `state`, in place. `+0x1248` is kept in
+    /// `tail.descriptor_diagnostic_1248`, which the PROM and ACPI stages update and
+    /// `diagnostics[0x26c]` does not follow, so that byte is taken from there.
+    pub fn capture<const N: usize>(&mut self, state: &State<N>) {
+        crate::le::idx::copy(&mut self.0, &state.diagnostics);
+        self.0[0x26c] = state.tail.descriptor_diagnostic_1248;
+    }
+    pub const fn bytes(&self) -> &[u8; LOAD_RECORD_BYTES] {
+        &self.0
+    }
+    /// `_nv057392rm`'s copy into the 624-byte control parameters; `NV_OK`.
+    pub fn reply(&self, params: &mut [u8]) -> NvStatus {
+        let Some(out) = params.get_mut(..LOAD_RECORD_BYTES) else {
+            return crate::rmapi::status::INVALID_PARAM_STRUCT;
+        };
+        crate::le::idx::copy(out, &self.0);
+        NvStatus::OK
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Next {
     RegistryBlob,
@@ -1216,6 +1246,141 @@ mod tests {
         data.iter().fold(0xcbf29ce484222325, |s, v| {
             (s ^ u64::from(*v)).wrapping_mul(0x100000001b3)
         })
+    }
+    /// Runs the constructor's source sequence without a supplied image: cache miss, then PROM
+    /// (`prom` image kind), then ACPI (`image(2)`) while a source is still needed. Returns the
+    /// final decision and the 624 bytes `0x2080880a` replies with.
+    fn load_record_after(prom: u32) -> (Decision, std::vec::Vec<u8>) {
+        use super::super::rom_acpi::acpi_time;
+        let selection = super::super::rom::PromSelection::select(
+            0x14,
+            0,
+            super::super::RuntimeVariant::PfMonolithic,
+        )
+        .unwrap();
+        let mut state = State::<4> {
+            source: rom_source::State {
+                initialized_1728: true,
+                gpu_929: 0,
+            },
+            ..Default::default()
+        };
+        let stats = Rc::new(RefCell::new(Stats::default()));
+        let mut attempt = supplied(
+            binding(),
+            factory(),
+            Policy {
+                packed_pci: 0x1db510de,
+                ..Default::default()
+            },
+            &mut state,
+            None,
+            Memory {
+                stats: stats.clone(),
+                fail: 0,
+            },
+            &mut Boot(0),
+            None::<rom_source::Display<'_, Boot>>,
+        );
+        let cache = super::super::rom_cache::Cache::new(Memory {
+            stats: stats.clone(),
+            fail: 0,
+        });
+        assert_eq!(
+            attempt.resume_cache(&mut state, &cache, 999),
+            Ok(Decision::Need(Next::Prom))
+        );
+        let mut rom = image(prom).unwrap();
+        rom.resize(ACQUISITION_BYTES, 0);
+        let mut io = PromIo {
+            data: rom,
+            trace: Vec::new(),
+        };
+        attempt
+            .resume_prom(&mut state, selection, false, &mut io)
+            .unwrap();
+        if let Decision::Need(Next::Acpi { .. }) = attempt.decision() {
+            let mut acpi = image(2).unwrap();
+            acpi.resize(0x100000, 0);
+            let mut source = HistoryAcpi {
+                data: acpi,
+                failure: false,
+                reads: 0,
+            };
+            attempt
+                .resume_acpi(
+                    &mut state,
+                    &mut source,
+                    &mut acpi_time::session(false),
+                    &mut acpi_time::NoClockPolicy { reset: false },
+                )
+                .unwrap();
+        }
+        let mut record = LoadRecord::EMPTY;
+        record.capture(&state);
+        let mut params = vec![0xa5; LOAD_RECORD_BYTES];
+        assert_eq!(record.reply(&mut params), NvStatus::OK);
+        assert_eq!(&params[..], &record.bytes()[..]);
+        (attempt.decision(), params)
+    }
+    /// The block every acquisition starts from (`_nv059933rm`): zeros, and 0x34 in the status byte
+    /// of each of the eight source records, the eighth being `OBJVBIOS+0x1248`.
+    fn untried_record() -> std::vec::Vec<u8> {
+        let mut r = vec![0; LOAD_RECORD_BYTES];
+        for i in 0..8 {
+            r[4 + i * 0x58] = 0x34;
+        }
+        r
+    }
+    #[test]
+    fn load_record_of_a_prom_selection_is_the_whole_stock_block() {
+        let (decision, record) = load_record_after(2);
+        assert_eq!(decision, Decision::Selected);
+        let mut expected = untried_record();
+        // PROM was used; the cache lookup found no owner (0x57 -> 0x30).
+        expected[0] = 7;
+        expected[0x5c] = 0x30;
+        // PROM record (0x10c): accepted, one image, last, at offset 0, next image 1 block on,
+        // first image 1 block long.
+        expected[0x10c] = 0;
+        expected[0x10c + 1] = 1;
+        expected[0x10c + 2] = 1;
+        expected[0x10c + 0x2c] = 1;
+        expected[0x10c + 0x4c] = 1;
+        assert_eq!(record, expected);
+    }
+    #[test]
+    fn load_record_carries_a_failed_prom_into_the_acpi_selection() {
+        let (decision, record) = load_record_after(6);
+        assert_eq!(decision, Decision::Selected);
+        // Both halves come from the separate stock oracle runs of each stage.
+        let prom = PROM_CASES
+            .iter()
+            .find(|c| c.spec == [6, 0, 0, 0, 0])
+            .unwrap();
+        let acpi = ACPI_HISTORY_CASES
+            .iter()
+            .find(|c| c.spec == [6, 0, 0, 0, 0])
+            .unwrap();
+        assert_eq!((prom.decision, acpi.decision, acpi.source), (2, 1, 6));
+        let mut expected = untried_record();
+        expected[0] = acpi.source;
+        expected[0x5c] = 0x30;
+        expected[0x10c..0x164].copy_from_slice(&prom.diag);
+        expected[0x164..0x1bc].copy_from_slice(&acpi.diag);
+        // The failed PROM descriptor parse left its diagnostic at OBJVBIOS+0x1248 (0x24, not 0x34).
+        expected[0x26c] = prom.descriptor_diag;
+        assert_eq!(prom.descriptor_diag, 0x24);
+        assert_eq!(record, expected);
+    }
+    #[test]
+    fn load_record_reply_refuses_a_short_buffer() {
+        let mut short = vec![0xa5; LOAD_RECORD_BYTES - 1];
+        assert_eq!(
+            LoadRecord::EMPTY.reply(&mut short),
+            crate::rmapi::status::INVALID_PARAM_STRUCT
+        );
+        assert!(short.iter().all(|b| *b == 0xa5));
     }
     #[test]
     fn full_original_supplied_prefix_priority_status_mutation_and_ownership_match() {

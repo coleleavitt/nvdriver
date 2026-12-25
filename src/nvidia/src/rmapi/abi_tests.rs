@@ -496,10 +496,14 @@ fn gpu_id_info_mobile_flag_of_a_gsp_gpu() {
 
 #[test]
 fn profile_620_and_621_control_diffs_and_guards() {
-    use crate::profile::{self, v620_85_02, v621_73_03};
+    use crate::profile::{self, v620_73_04, v620_85_02, v621_73_03};
     use crate::rmapi::cache::ControlCache;
 
-    for prof in [&v620_85_02::PROFILE, &v621_73_03::PROFILE] {
+    for prof in [
+        &v620_73_04::PROFILE,
+        &v620_85_02::PROFILE,
+        &v621_73_03::PROFILE,
+    ] {
         assert_eq!(prof.open_items, 0, "{}", prof.version);
         assert!(prof.major() >= 620, "{}", prof.version);
         profile::set_thread_override(Some(Some(prof)));

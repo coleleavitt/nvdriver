@@ -193,7 +193,9 @@ pub const CMD_VGPU_SET_FLAG_400B: u32 = 0x2080_400b;
 // THERM (`0x208085xx`) & BIOS (`0x208088xx`)
 /// `_nv058645rm` (4 B): writes `0u32`, returns `OK`.
 pub const CMD_THERM_GET_ZERO_8524: u32 = 0x2080_8524;
-/// `_nv057392rm` (624 B): copies 624 bytes from `vbios+0xfdc` (zero on GV100), returns `OK`.
+/// `_nv057392rm` (624 B, flags 0x48: ROUTE_TO_PHYSICAL): copies the VBIOS load record at
+/// `OBJVBIOS+0xfdc` and returns `OK`, or `NOT_SUPPORTED` without an OBJVBIOS
+/// (`rom_acquire::LoadRecord`). GSP-RM answers it on a GSP GPU.
 pub const CMD_BIOS_GET_TABLE_880A: u32 = 0x2080_880a;
 /// `_nv057405rm` (49 B): `vbios+0x12ce == 0` on GV100 -> `NOT_SUPPORTED`.
 pub const CMD_BIOS_GET_BOARD_880F: u32 = 0x2080_880f;
@@ -729,6 +731,7 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
 
         // ---- Subdevice: THERM (`0x208085xx`) & BIOS (`0x208088xx`) ----
         CMD_THERM_GET_ZERO_8524 => zero_and_return(params, 4, status::OK),
+        // No load record kept for this GPU (`GpuFacts::vbios_load_record`): stock divergence SD-167.
         CMD_BIOS_GET_TABLE_880A => zero_and_return(params, 624, status::OK),
         CMD_BIOS_GET_BOARD_880F => status::NOT_SUPPORTED,
 

@@ -190,7 +190,7 @@ pub(super) unsafe fn gp100_inforom_release_slot(gpu_id: u32, slot: usize) {
     }
 }
 
-/// Reads the Tesla P40 VBIOS clock tables into the slot shared with this registration's
+/// Reads the Tesla P40 and P4 VBIOS clock tables into the slot shared with this registration's
 /// InfoROM, and publishes them. After a failed read nothing is published, also when an earlier
 /// activation had published the clocks, and the slot is released unless it holds this card's
 /// InfoROM record.
@@ -206,7 +206,7 @@ pub(super) unsafe fn activate_tesla_clocks(
     try_rd: impl FnMut(u64) -> Option<u32>,
 ) {
     facts.vbios_tesla_clocks = None;
-    if !facts.is_tesla_p40() {
+    if !facts.has_tesla_clocks() {
         return;
     }
     let Some(function) = function else {
@@ -1223,6 +1223,10 @@ mod gp100_inforom_lifetime_tests {
             le32(&mut rom, 0x208, Self::CLOCKS);
             le32(&mut rom, Self::PERF_TOKEN, Self::PSTATES);
             le32(&mut rom, Self::PERF_TOKEN + 0x38, Self::VPSTATES);
+            // The voltage rail table: one rail.
+            le32(&mut rom, Self::PERF_TOKEN + 0x68, 0xb00);
+            // hygiene-allow: test fixture
+            rom[0xb00..0xb05].copy_from_slice(&[0x10, 5, 11, 1, 0]);
 
             rom[Self::CLOCKS..Self::CLOCKS + 7].copy_from_slice(&[0x10, 7, 9, 9, 2, 0xe8, 3]);
             for (i, usage) in [1u8, 2, 1, 2, 2, 0, 0, 1, 2].into_iter().enumerate() {
@@ -1281,7 +1285,7 @@ mod gp100_inforom_lifetime_tests {
         unsafe {
             let _node_guard = RmapiNodeLockGuard::acquire();
             let facts = (*test_node.node).gpus.facts_mut(gpu_id).unwrap();
-            assert!(facts.is_tesla_p40());
+            assert!(facts.has_tesla_clocks());
             activate_tesla_clocks(facts, gpu_id, Some(0), |_| None);
             assert!(facts.vbios_tesla_clocks.is_none());
             assert!(!(&*ptr::addr_of!(GP100_INFOROM_OWNER)).contains(&gpu_id));

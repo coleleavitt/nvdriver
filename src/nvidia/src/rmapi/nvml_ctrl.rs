@@ -338,14 +338,15 @@ pub fn read_gv100_ecc_units(
     }
 }
 
-/// What `0x20800133` answers: the configured ECC mode (pending in NVML) and the default mode, or the status.
-pub type EccModes = Result<(bool, bool), NvStatus>;
+/// What `0x20800133` answers: the configured ECC mode (pending in NVML) and the default mode, or the status. The
+/// default is `None` when its byte could not be read: `0x20800133` then refuses, and `0x20800157` does not ask for it.
+pub type EccModes = Result<(bool, Option<bool>), NvStatus>;
 
 /// Reads the [`EccModes`] from flash. Stock `_nv057868rm` takes the first word from `EEN` (`_nv037256rm`), the second
 /// from bit 3 of OBJVBIOS+0x534, which `_nv037435rm` fills at `0x26347b` from slot 20 of the BIT `'i'` token: data byte
 /// `0x25` in every format that has it. Without a valid `EEN` the answer is NOT_SUPPORTED, and `_nv037353rm` loads `EEN`
 /// only with the gate set and its bit set. The last token handled has more than `0x43` bytes, so it also filled +0x534
-/// [D]. Also NOT_SUPPORTED: a failed read, all ones or a PRI error at either byte (stock divergence SD-113).
+/// [D]. Also NOT_SUPPORTED: a failed read, all ones or a PRI error at the gate byte (stock divergence SD-113).
 #[inline(never)]
 pub fn read_ecc_modes(
     inforom: Option<&crate::gpu::gp100_inforom::Gp100InfoRom>,
@@ -355,14 +356,13 @@ pub fn read_ecc_modes(
     let een_on = een_on.ok_or(status::NOT_SUPPORTED)?;
     let (mut prom, mut gate_word, mut data) = (PromReadStatus::default(), 0, 0);
     let gate = read_prom_vbios_ecc_gate(prom.reader(&mut rd32), &mut gate_word, &mut data);
-    let at = data + 0x25;
-    let word = prom.reader(&mut rd32)(PROM_BASE + u64::from(at & !3));
-    let default_on = prom_u8(&mut |_| word, at) & 8 != 0;
-    let known = |word| !crate::gpu::bar0_poll::is_pri_fault_word(word);
-    match prom.finish(gate) {
-        Some(true) if known(gate_word) && known(word) => Ok((een_on, default_on)),
-        _ => Err(status::NOT_SUPPORTED),
+    let known = |word: &u32| !crate::gpu::bar0_poll::is_pri_fault_word(*word);
+    if prom.finish(gate) != Some(true) || !known(&gate_word) {
+        return Err(status::NOT_SUPPORTED);
     }
+    let at = data + 0x25;
+    let word = rd32(PROM_BASE + u64::from(at & !3)).filter(known);
+    Ok((een_on, word.map(|word| prom_u8(&mut |_| word, at) & 8 != 0)))
 }
 
 /// The chip SKU in the VBIOS: the first three characters of the 12-byte string at BIT `'i'`
@@ -926,12 +926,19 @@ fn vpstate_v20_has_distinct_cuda_max(
 /// `_ROM` cache never let an unreadable optional Factory OC pointer/page discard valid
 /// baseline P0 clocks, Maxwell VPSTATE 1.0 ratings, or ECC capability reads.
 #[inline(never)]
-pub fn read_prom_vbios_factory_oc(
-    mut rd32: impl FnMut(u64) -> u32,
-) -> Option<VbiosFactoryOcOverlay> {
+pub fn read_prom_vbios_factory_oc(rd32: impl FnMut(u64) -> u32) -> Option<VbiosFactoryOcOverlay> {
+    prom_factory_oc(rd32).flatten()
+}
+
+/// [`read_prom_vbios_factory_oc`] that tells its two `None` apart. `Some(None)`: the ROM has no
+/// table, or every entry of its table is unused (flag 0 or 1, value 0; the Tesla P4, P40 and
+/// P100 images are like this). `None`: the answer is not known, for example because a table is
+/// there and this decoder cannot use it.
+#[inline(never)]
+fn prom_factory_oc(mut rd32: impl FnMut(u64) -> u32) -> Option<Option<VbiosFactoryOcOverlay>> {
     let tables = prom_perf_tables(&mut rd32, 0x9c)?;
     if tables.perf_token_size < 0x9c {
-        return None;
+        return Some(None);
     }
     // Only P-state 5.0 boards use BIT 'P'+0x98 Factory OC v1.0; reject Maxwell P-state 4.0
     // before touching +0x98 so an ACPI-only Maxwell ROM never fetches an unused page.
@@ -942,9 +949,12 @@ pub fn read_prom_vbios_factory_oc(
     )
     .is_some_and(|pptr| prom_u8(&mut rd32, pptr) == 0x50);
     if !pstate50 {
-        return None;
+        return Some(None);
     }
     let factory_oc_raw = prom_u32(&mut rd32, tables.perf_token_ptr + 0x98);
+    if factory_oc_raw == 0 {
+        return Some(None);
+    }
     let optr = adjust_prom_ptr(factory_oc_raw, tables.image0_end, tables.expansion_delta)?;
     // Validate the version byte before reading the rest of the 6-byte header so an
     // unsupported table straddling a page boundary cannot trigger an unnecessary page fetch.
@@ -970,6 +980,17 @@ pub fn read_prom_vbios_factory_oc(
     let s2_bytes = s2_cnt.checked_mul(s2_esz)?;
     if s2_start.checked_add(s2_bytes)? > PROM_BYTES {
         return None;
+    }
+    let unused = [(s1_start, s1_cnt, s1_esz), (s2_start, s2_cnt, s2_esz)]
+        .into_iter()
+        .all(|(start, count, size)| {
+            (0..count).all(|i| {
+                let at = start + i * size;
+                prom_u8(&mut rd32, at) <= 1 && prom_u32(&mut rd32, at + 1) == 0
+            })
+        });
+    if unused {
+        return Some(None);
     }
 
     let (cptr, gpc_idx, gpc_div2, mclk_idx) = prom_clocks_domain_map(
@@ -1048,7 +1069,7 @@ pub fn read_prom_vbios_factory_oc(
             gpc_div2,
         );
     }
-    Some(out)
+    Some(Some(out))
 }
 
 /// Applies validated `BIT 'P'` `+0x98` Factory OC overrides onto decoded P0/VPSTATE clocks;
@@ -1678,7 +1699,9 @@ pub fn gpu_query_ecc_configuration(modes: EccModes, params: &mut [u8]) -> NvStat
         return status::INVALID_PARAM_STRUCT;
     }
     let (configured, default_on) = match modes {
-        Ok(modes) => modes,
+        Ok((configured, Some(default_on))) => (configured, default_on),
+        // stock divergence SD-113: stock has the VBIOS in memory, so the default is always known there.
+        Ok((_, None)) => return status::NOT_SUPPORTED,
         Err(st) => return st,
     };
     put(params, 0, u32::from(configured));
@@ -4753,13 +4776,13 @@ pub fn perf_pstates20_boost(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
-/// `0x20809001` on a Tesla P40 (ALL, PROGRAMMABLE_ONLY), which `0x20809019` and `0x2080a060`
-/// repeat [O].
+/// `0x20809001` on a Tesla P40 (ALL, PROGRAMMABLE_ONLY) [O]. `0x20809019` and `0x2080a060`
+/// repeat them, also on a Tesla P4 [O].
 pub const TESLA_CLK_DOMAINS_ALL: u32 = 0x2d_d030;
 /// See [`TESLA_CLK_DOMAINS_ALL`].
 pub const TESLA_CLK_DOMAINS_PROGRAMMABLE: u32 = 0x29_d010;
 
-/// `0x2080a060` on a Tesla P40: stock's words [O], with the programmable domain mask of
+/// `0x2080a060` on a Tesla P40 and P4: stock's words [O], with the programmable domain mask of
 /// `0x20809019` at 0x10.
 #[inline(never)]
 pub fn perf_pstates20_boost_tesla(params: &mut [u8]) -> NvStatus {
@@ -4800,24 +4823,28 @@ const TESLA_CLK_DOMAINS_WORDS: [(usize, u32); 55] = [
     (0xae4, 0x200),
 ];
 
-/// `0x20809019` on a Tesla P40. The tables also describe a Tesla P4, but two words below have no
-/// rule.
+/// `0x20809019` on a Tesla P40 and P4. The word at 0x38 is the mask of active GPCs
+/// (`_nv020497rm` -> `_nv018499rm`), the row word at +0x18 the mask of voltage rails
+/// (`_nv012596rm`).
 #[inline(never)]
-pub fn clk_domains_info_tesla(clocks: &VbiosTeslaClocks, params: &mut [u8]) -> NvStatus {
+pub fn clk_domains_info_tesla(
+    clocks: &VbiosTeslaClocks,
+    gpc_mask: u32,
+    params: &mut [u8],
+) -> NvStatus {
     if params.len() < 10800 {
         return status::INVALID_PARAM_STRUCT;
     }
     zero_slice(params);
     apply_words(params, &TESLA_CLK_DOMAINS_WORDS);
-    // No rule is known for 0x38 and the row word at +0x18: the P40 capture's values [O].
-    put(params, 0x38, 0x3f);
+    put(params, 0x38, gpc_mask);
     for (row, &programming) in clocks.programming.iter().enumerate() {
         let entry = 0x30 + 0x150 * row;
         // Rows 5 and 6 are the fixed NVDCLK and PWRCLK.
         if row == 5 || row == 6 {
             continue;
         }
-        put(params, entry + 0x18, 1);
+        put(params, entry + 0x18, clocks.rail_mask);
         put(params, entry + 0x1c, u32::from(programming));
     }
     for (row, &mhz) in [5usize, 6].iter().zip(&clocks.fixed_mhz) {
@@ -4874,7 +4901,7 @@ fn put_vpstate<const N: usize>(
     }
 }
 
-/// `0x2080a0a7` on a Tesla P40 (14988 bytes): P8 in slot 0 and P0 in slot 3 (stride
+/// `0x2080a0a7` on a Tesla P40 and P4 (14988 bytes): P8 in slot 0 and P0 in slot 3 (stride
 /// 0x1d4 from 0x0c), per domain from +0x14 (stride 0x1c) flags and min, max, nominal, each
 /// twice.
 #[inline(never)]
@@ -4903,7 +4930,7 @@ pub fn perf_pstates_info_tesla(clocks: &VbiosTeslaClocks, params: &mut [u8]) -> 
     status::OK
 }
 
-/// `0x2080a0a8` on a Tesla P40 (19724 bytes): the same clocks (stride 0x268 from 0x0c,
+/// `0x2080a0a8` on a Tesla P40 and P4 (19724 bytes): the same clocks (stride 0x268 from 0x0c,
 /// rows from +8), the second of each pair 0 for a fixed clock.
 #[inline(never)]
 pub fn perf_pstates_status_tesla(clocks: &VbiosTeslaClocks, params: &mut [u8]) -> NvStatus {
@@ -4934,7 +4961,7 @@ pub fn perf_pstates_status_tesla(clocks: &VbiosTeslaClocks, params: &mut [u8]) -
     status::OK
 }
 
-/// `0x2080a0a4` on a Tesla P40 (67396 bytes): the VBIOS's four virtual P-states from 0x4c
+/// `0x2080a0a4` on a Tesla P40 and P4 (67396 bytes): the VBIOS's four virtual P-states from 0x4c
 /// (stride 0x108), per domain four u16 MHz from byte 6. The words at 0x38 and 0x3c are the
 /// table's header bytes 9, 10 and 8, 6, 7, 11. The P40 capture stops at byte 65536; the rest is
 /// zero, as `perf_vpstates_info` answers.
@@ -4962,7 +4989,7 @@ pub fn perf_vpstates_info_tesla(clocks: &VbiosTeslaClocks, params: &mut [u8]) ->
     status::OK
 }
 
-/// `0x2080a0a6` on a Tesla P40 (34720 bytes): as `perf_vpstates_info_tesla` from 0x28
+/// `0x2080a0a6` on a Tesla P40 and P4 (34720 bytes): as `perf_vpstates_info_tesla` from 0x28
 /// (stride 0x88) with two values per domain; word 0 is 0xff with the input's default flag at
 /// 0x24 set, the flag kept.
 #[inline(never)]
@@ -5439,6 +5466,8 @@ pub struct VbiosTeslaClocks {
     pub vpstates: [[u16; 9]; 4],
     /// Virtual P-state Table 2.0 header bytes 6..=11 (entry indices).
     pub vpstate_selectors: [u8; 6],
+    /// The voltage rails stock builds from the rail table, one bit per rail.
+    pub rail_mask: u32,
 }
 
 impl VbiosTeslaClocks {
@@ -5450,6 +5479,7 @@ impl VbiosTeslaClocks {
         fixed_mhz: [0; 2],
         vpstates: [[0; 9]; 4],
         vpstate_selectors: [0; 6],
+        rail_mask: 0,
     };
 
     /// Clears every field in place. A bulk assignment would become a `memset`, which the
@@ -5477,14 +5507,16 @@ impl VbiosTeslaClocks {
         for value in &mut self.vpstate_selectors {
             *value = core::hint::black_box(0);
         }
+        self.rail_mask = 0;
     }
 }
 
 /// Reads [`VbiosTeslaClocks`] into `out`, in place: the kernel build cannot link the `memcpy`
 /// that returning a record of this size takes. `out.read` stays clear for any table layout other
 /// than the one the two captured boards have, for an unusable value, for a failed read (`None` or
-/// a priv error word), and for a board with a factory OC override (the stock captures have none,
-/// so how it enters these replies is unknown).
+/// a priv error word), and for a board with a factory OC override or a factory OC table that this
+/// driver cannot decode (the stock captures have no override, so how one enters these replies is
+/// unknown).
 #[inline(never)]
 pub fn read_prom_vbios_tesla_clocks(
     mut try_rd32: impl FnMut(u64) -> Option<u32>,
@@ -5502,7 +5534,7 @@ pub fn read_prom_vbios_tesla_clocks(
     };
     // `None` below is a rejected table.
     let mut fill = || -> Option<()> {
-        if read_prom_vbios_factory_oc(&mut rd32).is_some() {
+        if prom_factory_oc(&mut rd32) != Some(None) {
             return None;
         }
         let tables = prom_perf_tables(&mut rd32, 4)?;
@@ -5607,6 +5639,17 @@ pub fn read_prom_vbios_tesla_clocks(
                 return None;
             }
         }
+
+        // Voltage rail table: BIT 'P' v2 dword 26.
+        if tables.perf_token_size < 0x6c {
+            return None;
+        }
+        let token = (
+            tables.perf_token_ptr,
+            tables.image0_end,
+            tables.expansion_delta,
+        );
+        out.rail_mask = PerfGroupTable::at_slot(&mut rd32, token, 0x68)??.rail_mask()?;
         Some(())
     };
     let filled = fill().is_some();
@@ -6089,6 +6132,21 @@ impl PerfGroupTable {
             .checked_add(self.header_size)?
             .checked_add(self.entry_size)?;
         (end <= PROM_BYTES).then_some(true)
+    }
+
+    /// One bit per rail that stock builds: `_nv060958rm` admits entry 0 for HAL 0, and entries 0
+    /// and 1 for HAL 1. `None` also when no rail is built or one of them lies outside the PROM
+    /// window.
+    fn rail_mask(&self) -> Option<u32> {
+        if !self.rails_built()? {
+            return None;
+        }
+        let rails = self.count.min(u32::from(self.byte4) + 1);
+        let end = self
+            .ptr
+            .checked_add(self.header_size)?
+            .checked_add(rails.checked_mul(self.entry_size)?)?;
+        (end <= PROM_BYTES).then_some((1 << rails) - 1)
     }
 
     /// `_nv000275rm`: version `0x1x` only, header of 4 bytes or more, entry size `0x18` or more
@@ -6875,9 +6933,9 @@ mod tests {
         let closed = (b'i', 2, 0x60, 0x500); // the gate is open at 0x400 and closed at 0x500
         let (least, short) = ((b'i', 2, 0x44, 0x400), |v, size| (b'i', v, size, 0x500));
         for (tokens, want) in [
-            (&[short(2, 0x43), least][..], Ok((true, true))),
-            (&[closed, OPEN], Ok((true, true))),
-            (&[OPEN, short(3, 0x60)], Ok((true, true))),
+            (&[short(2, 0x43), least][..], Ok((true, Some(true)))),
+            (&[closed, OPEN], Ok((true, Some(true)))),
+            (&[OPEN, short(3, 0x60)], Ok((true, Some(true)))),
             (&[OPEN, closed], NONE),
             (&[OPEN, short(2, 0x25)], NONE),
             (&[(b'i', 2, 0x43, 0x400)], NONE),
@@ -6889,15 +6947,16 @@ mod tests {
         // A failed read, all ones or a PRI error word where one of the two bytes is, here 0x427 and 0x445.
         let mut good = prom(&[(b'i', 2, 0x60, 0x402)], 0);
         (good[0x427], good[0x445]) = (8, 1);
-        assert_eq!(modes(Some(&on), &good), Ok((true, true)));
-        for at in [0x424, 0x444] {
+        assert_eq!(modes(Some(&on), &good), Ok((true, Some(true))));
+        // Without the first, `EEN` and the gate are still known, but not the default.
+        for (at, want) in [(0x424, Ok((true, None))), (0x444, NONE)] {
             for word in [u32::MAX, 0xbadf_1100] {
                 let mut bad = good;
                 bad[at..at + 4].copy_from_slice(&word.to_le_bytes());
-                assert_eq!(modes(Some(&on), &bad), NONE, "{at:#x} {word:#x}");
+                assert_eq!(modes(Some(&on), &bad), want, "{at:#x} {word:#x}");
             }
             let failing = |a| (a != PROM_BASE + at as u64).then(|| prom_reader(&good)(a));
-            assert_eq!(read_ecc_modes(Some(&on), failing), NONE);
+            assert_eq!(read_ecc_modes(Some(&on), failing), want);
         }
     }
 

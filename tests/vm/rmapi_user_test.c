@@ -144,9 +144,9 @@ static int reap(pid_t *child)
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 static void on_alarm(int number) { (void)number; }
-/* The entry gate (entry_gate.h): while it is closed an open of the GPU node, an ioctl and a close sleep, a signal ends
- * an ioctl with EINTR, and all of them go through once it opens. An open of the control node does not wait. Not counted
- * in `checks`: the recorded results keep their number. */
+/* The entry gate (entry_gate.h): while it is closed an ioctl and a close sleep, a signal ends an ioctl with EINTR, and
+ * all of them go through once it opens. An open of the GPU's misc node does not sleep but gets EAGAIN, and an open of
+ * the control node does not wait. Not counted in `checks`: the recorded results keep their number. */
 static int gate_checks(int fd)
 {
     struct sigaction interrupt = { .sa_handler = on_alarm }; /* no SA_RESTART */
@@ -165,7 +165,8 @@ static int gate_checks(int fd)
     error = errno;
     CHECK(setitimer(ITIMER_REAL, &off, NULL) == 0);
     CHECK(result == -1 && error == EINTR);
-    for (int what = 0; what < 3; what++) {
+    CHECK(open(GPU_NODE, O_RDWR | O_CLOEXEC) == -1 && errno == EAGAIN);
+    for (int what = 0; what < 2; what++) {
         int ready[2];
         char byte;
         CHECK(pipe(ready) == 0);
@@ -174,13 +175,11 @@ static int gate_checks(int fd)
         if (!pid) {
             /* one byte right before the call and one when it returned */
             int own = -1, ok = 0;
-            if (what == 2 && (own = open(NODE, O_RDWR | O_CLOEXEC)) < 0) /* the gate is closed: must not wait */
+            if (what == 1 && (own = open(NODE, O_RDWR | O_CLOEXEC)) < 0) /* the gate is closed: must not wait */
                 _exit(1);
             if (write(ready[1], "", 1) != 1)
                 _exit(1);
             if (what == 0)
-                ok = open(GPU_NODE, O_RDWR | O_CLOEXEC) >= 0;
-            else if (what == 1)
                 ok = ioctl(fd, ESC(0xd2, sizeof v), &v) == 0;
             else
                 ok = close(own) == 0;

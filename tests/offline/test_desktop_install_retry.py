@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 from desktop_profile_sandbox import profile_registry_binds
-from test_uninstall_unbind_order import sandbox_works
+from test_uninstall_unbind_order import sandbox_bind_usr_local_sbin_args, sandbox_works
 
 ROOT = Path(__file__).resolve().parents[2]
 RELEASE = "615.71.09"
@@ -174,7 +174,7 @@ class DesktopInstallRetryTests(unittest.TestCase):
                  "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
                  "--bind", tmp, "/work", *profile_registry_binds(), "--bind", str(work / "etc"), "/etc",
                  "--ro-bind-try", "/etc/alternatives", "/etc/alternatives",
-                 "--bind", str(work / "sbin"), "/usr/local/sbin",
+                 *sandbox_bind_usr_local_sbin_args(work / "sbin"),
                  "--bind", str(work / "modules"), "/usr/lib/modules",
                  "--bind", str(work / "boot"), "/boot", "--dir", "/run/systemd/system",
                  "--ro-bind", str(work / "lockdown"), "/sys/kernel/security/lockdown",

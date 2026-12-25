@@ -131,6 +131,8 @@ unsafe extern "C" {
     fn nv_rs_v100_p0_gpc_ndiv_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_v100_p0_volt_uv() -> u32;
     fn nv_rs_v100_pmu_volt() -> bool;
+    fn nv_rs_v100_fan_control() -> bool;
+    fn nv_rs_fan_start_log(gpu_id: u32, step: u32, status: u32, open_fails: bool);
     fn nv_rs_idle_pstate() -> bool;
     fn nv_rs_idle_pstate_delay_s() -> u32;
     fn nv_rs_idle_pstate_gpc_khz() -> u32;
@@ -3065,6 +3067,7 @@ fn run_runtime_engines(
                                         startup_volt_uv,
                                         ina3221_loc.is_some(),
                                         &mut p0_state,
+                                        runtime_result,
                                     );
                                 // Gate the initial boost above `boot_volt_cap` on the verified
                                 // live voltage meeting `req_gpc`'s full V/F requirement, matching
@@ -3075,7 +3078,8 @@ fn run_runtime_engines(
                                 let mut p0_boost_khz = None;
                                 let gpc_step = runtime_startup_p0_boost(
                                     io.registers,
-                                    req_gpc,
+                                    // 0 writes no clock: a failed fan start ends in the teardown.
+                                    if runtime_result.is_ok() { req_gpc } else { 0 },
                                     startup_volt_supports_req,
                                     boot_volt_cap,
                                     &mut p0_state,
@@ -3104,6 +3108,7 @@ fn run_runtime_engines(
                                     xve_id,
                                     gpc_step.applied,
                                     live_volt_uv,
+                                    runtime_result.is_ok(),
                                 );
                                 // SAFETY: `Persist.tick_aux` was initialized by
                                 // `runtime_init_tick_aux` above and is accessed exclusively
@@ -4952,8 +4957,9 @@ fn runtime_init_tick_aux(
     xve_id: u32,
     applied_gpc_ndiv: u16,
     live_volt_uv: Option<u32>,
+    goes_on: bool,
 ) {
-    let (hbm_session, hbm_write_tracker) = runtime_hbm_startup(io.registers);
+    let (hbm_session, hbm_write_tracker) = runtime_hbm_startup(io.registers, goes_on);
     let init_power_mw = ina3221_loc
         .and_then(|(port, addr)| runtime_ina3221_poll(io.registers, port, addr))
         .or_else(|| pmu_power_read(io));
@@ -5027,6 +5033,7 @@ fn runtime_startup_pmu_volt_and_pmgr(
     startup_volt_uv: u32,
     has_ina3221: bool,
     st: &mut RuntimeP0State,
+    runtime_result: &mut Result<(), crate::bar1_bringup::RuntimeHoldError>,
 ) -> (bool, Option<u32>) {
     let result = if startup_volt_uv != 0
         && st.baseline.is_some()
@@ -5067,8 +5074,15 @@ fn runtime_startup_pmu_volt_and_pmgr(
         // Nothing was asked of the PMU: hwmon shows what the rail PWM is set to.
         (false, None)
     };
+    // Before the optional power groups: their polls take seconds, and their failure must not cost the fan.
+    if !runtime_pmu_fan_start(io) {
+        *runtime_result = Err(crate::bar1_bringup::RuntimeHoldError::Startup(-5));
+        // No boost will mark it: if the voltage stays up, the next open needs the PWM from before.
+        st.touched |= st.pending_pmu_volt.is_some();
+    }
     let mut power = None;
-    if unsafe { nv_rs_v100_pmu_power() } || !has_ina3221 {
+    // SAFETY: the parameter getter takes no arguments and only reads a flag.
+    if runtime_result.is_ok() && (unsafe { nv_rs_v100_pmu_power() } || !has_ina3221) {
         power = runtime_pmu_power_upload_groups(io);
     }
     // stock divergence SD-135: the fan close stages its groups from the image again.
@@ -5089,6 +5103,10 @@ fn runtime_prepare_ce_and_video(
     skip_nvdec: bool,
     runtime_result: &mut Result<(), crate::bar1_bringup::RuntimeHoldError>,
 ) -> bool {
+    // A failed fan start: only the teardown is left.
+    if runtime_result.is_err() {
+        return false;
+    }
     if nvlink_ready {
         // Program the bring-up PCE2LCE map (record [0], as stock does
         // before NVLink training has found a peer). Training selects
@@ -5313,14 +5331,15 @@ fn runtime_startup_p0_boost(
 #[inline(never)]
 fn runtime_hbm_startup(
     registers: &mut LockedGpuRegisters,
+    goes_on: bool,
 ) -> (
     nv_rs_core::gpu::hbm_clock::HbmSession,
     nv_rs_core::gpu::hbm_clock::HbmWriteTracker,
 ) {
     let init_hbm_snap = effective_v100_hbm_ndiv(registers.pci_token());
-    let (hbm_session, init_hbm_st) = nv_rs_core::gpu::hbm_clock::HbmSession::begin(
+    let (mut hbm_session, init_hbm_st) = nv_rs_core::gpu::hbm_clock::HbmSession::begin(
         registers,
-        init_hbm_snap.ndiv,
+        if goes_on { init_hbm_snap.ndiv } else { 0 },
         |us| unsafe { nv_rs_os_busy_us(us) },
     );
     if let nv_rs_core::gpu::hbm_clock::HbmUnlockStatus::Unlocked {
@@ -5338,13 +5357,20 @@ fn runtime_hbm_startup(
                 lock_us,
             );
         }
-    } else {
+    } else if goes_on {
         // Every other start outcome used to be silent (#399).
         log_hbm_outcome(
             &hbm_session,
             hbm_session.outcome(init_hbm_st),
             init_hbm_snap.ndiv,
         );
+    }
+    // SAFETY: the locked GPU registers provide the live PCI token.
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(registers.pci_token()) };
+    if !goes_on && !crate::rmapi_node::hbm_clock_unknown(gpu_id) {
+        // This open wrote no memory clock, so its teardown must not write one either. If an
+        // earlier runtime left the clock unknown, the teardown still restores and checks it.
+        hbm_session.baseline = None;
     }
     let hbm_write_tracker = nv_rs_core::gpu::hbm_clock::HbmWriteTracker::new(init_hbm_snap);
     (hbm_session, hbm_write_tracker)
@@ -6815,6 +6841,8 @@ fn runtime_pmu_power_poll_status(io: &mut PmuIo<'_, '_>, mask: u32, count: u16, 
     log(7, k, mw, 0);
 }
 
+/// Has no caller, and must not get one while the PMU has no clock groups: the first evaluation
+/// after LOAD would end in the PMU's error exit (stock divergence SD-189).
 #[cfg(not(nv_rs_edu_guest))]
 #[allow(dead_code)]
 #[inline(never)]
@@ -7254,40 +7282,92 @@ struct FanSession {
     coolers: bool,
 }
 
-/// Starts the fan session of a board with a fan that we can drive, before the first
-/// fan command. `None`: a passive or unknown board, which gets no fan command. The
-/// registers are read only when the ROM tables alone do not rule a session out.
+/// Why a GV100 gets no fan session, and so no fan command.
 #[cfg(not(nv_rs_edu_guest))]
-#[allow(dead_code)] // Nothing turns the fan on yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoFanSession {
+    /// The ROM says that the board has no fan.
+    Passive,
+    /// The ROM tables or the fan registers are not ones that we can use (SD-144).
+    Unknown,
+    /// Nothing is known: no ROM tables in memory, or a transport that is not ours.
+    Missing,
+}
+
+/// Starts the fan session of a board with a fan that we can drive, before the first
+/// fan command. The registers are read only when the ROM tables alone do not rule a
+/// session out.
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn pmu_fan_session_open(io: &mut PmuIo<'_, '_>) -> Option<()> {
+fn pmu_fan_session_open(io: &mut PmuIo<'_, '_>) -> Result<(), NoFanSession> {
+    use NoFanSession::{Missing, Passive, Unknown};
+    use fan_cooler::VbiosCoolingConfig::{self, Active, ConfirmedPassive};
     use gv100_pmu_tables::{Gv100FanCoolerWords, Vbios};
     let usable = |vb: &Vbios<'_>, mut words: Gv100FanCoolerWords| {
         let summary = vb.gv100_fan_table_summary(&mut words);
-        let class = fan_cooler::VbiosCoolingConfig::from_summary(summary);
-        (class == fan_cooler::VbiosCoolingConfig::Active { sci_fan: true }).then_some((words, summary))
+        match VbiosCoolingConfig::from_summary(summary) {
+            Active { sci_fan: true } => Ok((words, summary)),
+            ConfirmedPassive => Err(Passive),
+            _ => Err(Unknown),
+        }
     };
     // A second open must not forget what the first one posted.
     if field!(io, fan).is_some() {
-        return Some(());
+        return Ok(());
     }
     let image = field!(io, pmu_vbios);
-    let vb = image.as_ref().and_then(PmuVbios::tables)?;
+    let vb = image.as_ref().and_then(PmuVbios::tables).ok_or(Missing)?;
     usable(&vb, Gv100FanCoolerWords::ASSUMED)?;
-    let words = vb.read_gv100_fan_cooler_words(io.registers)??;
+    let words = vb.read_gv100_fan_cooler_words(io.registers).flatten().ok_or(Unknown)?;
     let (words, summary) = usable(&vb, words)?;
     let transport = field!(io, transport);
-    let mut cooling = fan_cooler::Gv100CoolingSession::new(transport, io)?;
-    cooling.set_vbios(transport, io, summary).ok()?;
+    let mut cooling = fan_cooler::Gv100CoolingSession::new(transport, io).ok_or(Missing)?;
+    cooling.set_vbios(transport, io, summary).map_err(|_| Missing)?;
     *field!(io, fan) = Some(FanSession { cooling, words, posted: false, coolers: false });
-    Some(())
+    Ok(())
+}
+
+/// Turns the fan control of the PMU on and logs the result. False: the first open has to
+/// fail: any status but 0 and 0x56 (stock's rule, `0x5dc4d8`; for THERM see SD-185), or a timeout.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn runtime_pmu_fan_start(io: &mut PmuIo<'_, '_>) -> bool {
+    // SAFETY: the locked GPU registers provide the live PCI token.
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+    let session = pmu_fan_session_open(io);
+    if session == Err(NoFanSession::Passive) {
+        return true;
+    }
+    // SAFETY: the parameter getter takes no arguments and only reads a flag.
+    let wanted = unsafe { nv_rs_v100_fan_control() };
+    let (step, status) = match session {
+        _ if !wanted => {
+            *field!(io, fan) = None;
+            (0, pmu_fbq::NOT_SUPPORTED.0)
+        }
+        Ok(()) => pmu_fan_start_commands(io, gpu_id),
+        // stock divergence SD-185: without the tables only a card whose own devinit left the fan
+        // controller off goes on. A failed read counts as on.
+        Err(NoFanSession::Missing) => {
+            let source = io.registers.read32(fan_cooler::NV_PGC6_SCI_FAN_CFG0).unwrap_or(u32::MAX);
+            let on = source & fan_cooler::SCI_FAN_CFG0_ENABLE != 0;
+            (1, if on { pmu_fbq::INVALID_STATE.0 } else { pmu_fbq::NOT_SUPPORTED.0 })
+        }
+        Err(_) => (2, pmu_fbq::NOT_SUPPORTED.0),
+    };
+    let goes_on = status == 0 || status == pmu_fbq::NOT_SUPPORTED.0;
+    if !goes_on {
+        pmu_handle_if_halted(io, gpu_id);
+    }
+    // SAFETY: the logger consumes only scalar values.
+    unsafe { nv_rs_fan_start_log(gpu_id, step, status, !goes_on) };
+    goes_on
 }
 
 /// The commands of `_nv027073rm` in its order, up to the first that fails: coolers, policies,
 /// FAN_LOAD(1). The THERM groups come first, because a policy names a THERM channel. Returns
 /// the last step tried (3 to 6) and its status.
 #[cfg(not(nv_rs_edu_guest))]
-#[allow(dead_code)] // The next change calls it.
 #[inline(never)]
 fn pmu_fan_start_commands(io: &mut PmuIo<'_, '_>, gpu_id: u32) -> (u32, u32) {
     // The voltage load sent them, unless it is off or ended early.

@@ -7066,6 +7066,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         facts.gr_fs = Some(crate::rmapi::gpu::GrFloorsweeping::from_registers(
             &fs_words,
         ));
+        facts.gpc_mask_read = !crate::gpu::bar0_poll::is_pri_fault_word(fs_words[0])
+            && !crate::gpu::bar0_poll::is_pri_fault_word(fs_words[2]);
         facts.ecc_enabled = (values[22] >> 20) != 0xbad && (values[22] & 1) != 0;
         let mut active_nvlink_mask = 0u32;
         for (link, &val) in values[23..29].iter().enumerate() {

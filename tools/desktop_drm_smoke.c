@@ -2276,11 +2276,11 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 			MS_FAIL(76);
 	}
 
-	/* 11. Mux (54,55), Vblank Sync/Notify/ClearUnicast (56..58,34),
-	 * FlipLock (59), Vblank Sem (60..62), Cmd 63 & 64, FBCON_DISABLED (65). */
+	/* 11. Mux (54,55), VRR export (56), Vblank Sync/Notify/ClearUnicast (57..59,34),
+	 * FlipLock (60), Vblank Sem (61..63), VRR signal (64), FBCON_DISABLED (65). */
 	{
-		uint8_t swm[24], gm[16], evbs[12], dvbs[20], nvb[20], cue[8];
-		uint8_t flg[20], evsem[328], dvsem[32], avsem[16], c63[16], c64[12], fbcon[8];
+		uint8_t swm[24], gm[16], vrr_exp[12], evbs[20], dvbs[20], nvb[20], cue[8];
+		uint8_t flg[328], evsem[32], dvsem[16], avsem[16], vrr_sig[12], fbcon[8];
 		uint32_t head = 0, target = 2u, mstate = 0, grp = 1u, idx = 7u, hmask = 1u;
 		struct pollfd pfd;
 
@@ -2302,87 +2302,83 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		if (mstate != 2u) /* NV_KMS_MUX_STATE_DISCRETE */
 			MS_FAIL(79);
 
+		memset(vrr_exp, 0, sizeof(vrr_exp));
+		memcpy(vrr_exp + 0, &dev_h, 4);
+		if (nvkms_call(ms_fd, 56, vrr_exp, sizeof(vrr_exp)) == 0 || errno != EINVAL)
+			MS_FAIL(80);
+
 		memset(evbs, 0, sizeof(evbs));
 		memcpy(evbs + 0, &dev_h, 4);
 		memcpy(evbs + 4, &disp_h, 4);
 		memcpy(evbs + 8, &head, 4);
-		if (nvkms_call(ms_fd, 56, evbs, sizeof(evbs)) == 0 || errno != ENODEV)
-			MS_FAIL(80);
-
-		ev_fd = open(r->modeset_path, O_RDWR | O_CLOEXEC);
-		if (ev_fd < 0)
-			MS_FAIL(82);
-		memset(nvb, 0, sizeof(nvb));
-		memcpy(nvb + 0, &dev_h, 4);
-		memcpy(nvb + 4, &disp_h, 4);
-		memcpy(nvb + 8, &head, 4);
-		memcpy(nvb + 12, &ev_fd, 4);
-		if (nvkms_call(ms_fd, 58, nvb, sizeof(nvb)) != 0)
-			MS_FAIL(83);
-
-		/* One-shot NOTIFY_VBLANK must deliver asynchronously on the next vblank. */
-		pfd.fd = ev_fd;
-		pfd.events = POLLIN;
-		pfd.revents = 0;
-		if (poll(&pfd, 1, 500) <= 0 || !(pfd.revents & POLLIN))
-			MS_FAIL(84);
-
-		memset(cue, 0, sizeof(cue));
-		memcpy(cue + 0, &ev_fd, 4);
-		if (nvkms_call(ms_fd, 34, cue, sizeof(cue)) != 0)
-			MS_FAIL(85);
+		if (nvkms_call(ms_fd, 57, evbs, sizeof(evbs)) == 0 || errno != EINVAL)
+			MS_FAIL(81);
 
 		memset(dvbs, 0, sizeof(dvbs));
 		memcpy(dvbs + 0, &dev_h, 4);
 		memcpy(dvbs + 4, &disp_h, 4);
 		memcpy(dvbs + 8, &head, 4);
 		memcpy(dvbs + 12, &vbsync_h, 4);
-		if (nvkms_call(ms_fd, 57, dvbs, sizeof(dvbs)) == 0 || errno != ENODEV)
+		if (nvkms_call(ms_fd, 58, dvbs, sizeof(dvbs)) == 0 || errno != EINVAL)
+			MS_FAIL(82);
+
+		ev_fd = open(r->modeset_path, O_RDWR | O_CLOEXEC);
+		if (ev_fd < 0)
+			MS_FAIL(83);
+		memset(nvb, 0, sizeof(nvb));
+		memcpy(nvb + 0, &dev_h, 4);
+		memcpy(nvb + 4, &disp_h, 4);
+		memcpy(nvb + 8, &head, 4);
+		memcpy(nvb + 12, &ev_fd, 4);
+		if (nvkms_call(ms_fd, 59, nvb, sizeof(nvb)) != 0)
+			MS_FAIL(84);
+
+		/* One-shot NOTIFY_VBLANK must deliver asynchronously on the next vblank. */
+		pfd.fd = ev_fd;
+		pfd.events = POLLIN;
+		pfd.revents = 0;
+		if (poll(&pfd, 1, 500) <= 0 || !(pfd.revents & POLLIN))
+			MS_FAIL(85);
+
+		memset(cue, 0, sizeof(cue));
+		memcpy(cue + 0, &ev_fd, 4);
+		if (nvkms_call(ms_fd, 34, cue, sizeof(cue)) != 0)
 			MS_FAIL(86);
 
-		/* FlipLock state-machine succeeds; VblankSem controls report honest ENODEV without HW. */
+		/* This checks rejection only: FlipLock returns EINVAL for every size (SD-15). */
 		memset(flg, 0, sizeof(flg));
 		memcpy(flg + 0, &dev_h, 4);
 		memcpy(flg + 4, &disp_h, 4);
 		memcpy(flg + 8, &head, 4);
 		memcpy(flg + 12, &grp, 4);
-		if (nvkms_call(ms_fd, 59, flg, sizeof(flg)) != 0)
+		if (nvkms_call(ms_fd, 60, flg, sizeof(flg)) == 0 || errno != EINVAL)
 			MS_FAIL(87);
 
+		/* VblankSem controls: no RM surface / unknown handle -> EINVAL; accel succeeds for owner. */
 		memset(evsem, 0, sizeof(evsem));
 		memcpy(evsem + 0, &dev_h, 4);
 		memcpy(evsem + 4, &disp_h, 4);
-		memcpy(evsem + 8, &head, 4);
-		if (nvkms_call(ms_fd, 60, evsem, sizeof(evsem)) == 0 || errno != ENODEV)
+		if (nvkms_call(ms_fd, 61, evsem, sizeof(evsem)) == 0 || errno != EINVAL)
 			MS_FAIL(88);
+
+		memset(dvsem, 0, sizeof(dvsem));
+		memcpy(dvsem + 0, &dev_h, 4);
+		memcpy(dvsem + 4, &disp_h, 4);
+		memcpy(dvsem + 8, &vbsem_h, 4);
+		if (nvkms_call(ms_fd, 62, dvsem, sizeof(dvsem)) == 0 || errno != EINVAL)
+			MS_FAIL(90);
 
 		memset(avsem, 0, sizeof(avsem));
 		memcpy(avsem + 0, &dev_h, 4);
 		memcpy(avsem + 4, &disp_h, 4);
 		memcpy(avsem + 8, &hmask, 4);
-		if (nvkms_call(ms_fd, 62, avsem, sizeof(avsem)) == 0 || errno != ENODEV)
-			MS_FAIL(90);
-
-		memset(dvsem, 0, sizeof(dvsem));
-		memcpy(dvsem + 0, &dev_h, 4);
-		memcpy(dvsem + 4, &disp_h, 4);
-		memcpy(dvsem + 8, &head, 4);
-		memcpy(dvsem + 12, &vbsem_h, 4);
-		if (nvkms_call(ms_fd, 61, dvsem, sizeof(dvsem)) == 0 || errno != ENODEV)
+		if (nvkms_call(ms_fd, 63, avsem, sizeof(avsem)) != 0)
 			MS_FAIL(91);
 
-		memset(c63, 0, sizeof(c63));
-		memcpy(c63 + 0, &dev_h, 4);
-		memcpy(c63 + 4, &disp_h, 4);
-		memcpy(c63 + 8, &hmask, 4);
-		if (nvkms_call(ms_fd, 63, c63, sizeof(c63)) != 0 ||
-		    c63[12] != 0 || c63[13] != 0 || c63[14] != 0 || c63[15] != 0)
-			MS_FAIL(92);
-
-		memset(c64, 0, sizeof(c64));
-		memcpy(c64 + 0, &dev_h, 4);
-		memcpy(c64 + 4, &idx, 4);
-		if (nvkms_call(ms_fd, 64, c64, sizeof(c64)) != 0)
+		memset(vrr_sig, 0, sizeof(vrr_sig));
+		memcpy(vrr_sig + 0, &dev_h, 4);
+		memcpy(vrr_sig + 4, &idx, 4);
+		if (nvkms_call(ms_fd, 64, vrr_sig, sizeof(vrr_sig)) != 0)
 			MS_FAIL(93);
 
 		/* Cmd 65 (FBCON_DISABLED) is kernel-client-only in stock 580 -> EPERM. */

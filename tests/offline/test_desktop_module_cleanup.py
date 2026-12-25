@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 import unittest
 
-from test_uninstall_unbind_order import sandbox_works
+from test_uninstall_unbind_order import sandbox_bind_usr_local_sbin_args, sandbox_works
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -79,7 +79,7 @@ class DesktopUninstallTests(unittest.TestCase):
                  "--cap-drop", "ALL", "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
                  "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
                  "--dev", "/dev", "--bind", str(work / "etc"), "/etc",
-                 "--bind", str(work / "sbin"), "/usr/local/sbin",
+                 *sandbox_bind_usr_local_sbin_args(work / "sbin"),
                  "--dir", "/run/systemd/system",
                  "--bind", tmp, "/work", "--bind", str(work / "modules"), "/usr/lib/modules",
                  "--ro-bind", str(work / "grub.cfg"), "/boot/grub/grub.cfg", "--clearenv",

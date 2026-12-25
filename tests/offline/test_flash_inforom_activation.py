@@ -64,6 +64,12 @@ class FlashInfoRomActivationTests(unittest.TestCase):
             ["run_without_node_lock", "activate_gp100_inforom"],
         )
 
+    def test_both_paths_clear_the_clock_log(self):
+        source = (KERNEL / "rmapi_node.rs").read_text(encoding="utf-8")
+        for name in ("finish_runtime_activation", "activate_legacy_runtime"):
+            body = re.search(rf"unsafe fn {name}\(.*?^}}$", source, re.M | re.S)[0]
+            self.assertRegex(body, r"\n +log\.clear\(\);", name)
+
     def test_every_pascal_board_reads_the_list_of_retired_pages(self):
         code = " ".join((KERNEL / "rmapi_node.rs").read_text(encoding="utf-8").split())
         self.assertIn("|f| (f.ecc_enabled, f.has_flash_page_list()));", code)

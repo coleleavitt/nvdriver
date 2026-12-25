@@ -46,6 +46,11 @@ uses `libasan6`/`libubsan6` and reports `libasan.so.6`). A version mismatch
 leaves the same failure: without a matching runtime the `test_file_cleanup` step
 stops with `libasan.so.8: cannot open shared object file`.
 
+On Fedora/Nobara, running the QEMU EDU and sandboxed offline steps in
+`tools/validate_all.sh --offline` also requires `glibc-static` (otherwise
+`guest_build` fails linking `rmapi_user_test` with `cannot find -lc`),
+`busybox`, `qemu-system-x86-core`, and `bubblewrap`.
+
 ### NixOS
 
 NixOS does not populate `/lib/modules/$(uname -r)/build` or writable `/lib/modules` / `/etc/modprobe.d` paths like conventional FHS distributions. Enter a build shell that includes the matching kernel development tree (replace `linuxPackages` with your configured `boot.kernelPackages` attribute, e.g. `linuxPackages_latest`):

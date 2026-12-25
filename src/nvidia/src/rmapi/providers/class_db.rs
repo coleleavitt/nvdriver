@@ -265,7 +265,7 @@ pub fn engine_class_list_for_arch(
     write_class_list(records, capacity, list)
 }
 
-fn write_class_list(
+pub fn write_class_list(
     records: impl Iterator<Item = (u32, u32)>,
     capacity: u32,
     mut list: Option<&mut [u8]>,
