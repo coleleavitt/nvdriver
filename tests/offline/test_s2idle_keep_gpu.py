@@ -50,6 +50,9 @@ static bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *o) { (void)o;
 static int power_supply_is_system_supplied(void) { return supplied; }
 static u32 nv_rs_pdev_gpu_id(struct pci_dev *p) { (void)p; return 0x100; }
 static bool sleep_save_vram;
+static int system_freezable_wq, nv_rs_pm_restart_work, queued;
+#define msecs_to_jiffies(ms) (ms)
+#define queue_delayed_work(q, w, d) ((void)(q), (void)(w), (void)(d), ++queued)
 static bool nv_rs_uvm_gpu_in_use(u32 id) { assert(id == 0x100 && (gate_closed || sleep_save_vram)); return in_use; }
 static int nv_rs_gpu_pm_verify_alive(void *g) { (void)g; return lost ? -EIO : 0; }
 static bool nv_rs_ga10x_gsp_alive(u32 id) { assert(id == 0x100); return !stopped; }
@@ -178,9 +181,16 @@ int main(void) {
     assert(nv_rs_pm_quiesce(&pdev.dev, &pdev) == 0 && quiesces == 2 && !mappings_away);
     /* channels left off by a failed restore: torn down once the diagnostic open is gone, not while it is there */
     for (int i = 0; i < 2; ++i) {
-        reset(); channels_off = mappings_away = true; diagnostic_held = i;
+        reset(); channels_off = mappings_away = true; diagnostic_held = i; queued = 0;
         assert(nv_rs_pm_quiesce(&pdev.dev, NULL) == 0 && teardowns == !i && resumes == !i && mappings_away == i && !gate_closed);
+        assert(queued == i);
     }
+    /* the work tries again while the teardown is refused, and restarts the GPU when it is not */
+    bool blocked = false;
+    teardown_error = -EIO;
+    assert(nv_rs_pm_restart_one(&pdev.dev, &blocked) == 0 && blocked && resumes == 0 && mappings_away && !gate_closed);
+    teardown_error = 0; blocked = false;
+    assert(nv_rs_pm_restart_one(&pdev.dev, &blocked) == 0 && !blocked && resumes == 1 && !mappings_away && !gate_closed);
     channels_off = diagnostic_held = mappings_away = false;
     /* neither the saved state nor a teardown: no success */
     reset(); sleep_save_vram = true; supplied = 0;
@@ -206,7 +216,8 @@ class S2idleKeepGpu(unittest.TestCase):
             re.search(rf"^static \w+ {name}\(.*?^}}\n", source, re.S | re.M).group(0)
             for name in (
                 "nv_rs_pm_session_alive", "nv_rs_pm_stays_on", "nv_rs_pm_can_save", "nv_rs_pm_saved",
-                "nv_rs_pm_wake_saved", "nv_rs_pm_resume_saved", "nv_rs_pm_quiesce", "nv_rs_pm_system_suspend", "nv_rs_pm_system_resume",
+                "nv_rs_pm_wake_saved", "nv_rs_pm_resume_saved",
+                "nv_rs_pm_restart_blocked", "nv_rs_pm_restart_one", "nv_rs_pm_quiesce", "nv_rs_pm_system_suspend", "nv_rs_pm_system_resume",
                 "nv_rs_pmops_suspend", "nv_rs_pmops_resume")
         ]
         with tempfile.TemporaryDirectory() as directory:

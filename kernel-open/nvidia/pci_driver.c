@@ -1020,6 +1020,49 @@ static int nv_rs_pm_resume_saved(struct device *dev, struct pci_dev *pdev, struc
     return error;
 }
 
+static void nv_rs_pm_restart_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(nv_rs_pm_restart_work, nv_rs_pm_restart_fn);
+
+/* Restarts a GPU whose channels a failed restore left off, because an open of the diagnostic node held it and its teardown
+ * was refused. False when the GPU is still held. The caller holds the device's lock and opens the gate afterwards. */
+static bool nv_rs_pm_restart_blocked(struct device *dev, struct nv_rs_gpu_owner *owner, bool wait)
+{
+    if (nv_rs_ga10x_sleep_end(nv_rs_pdev_gpu_id(to_pci_dev(dev))))
+        return true;
+    if ((wait && !nv_rs_gpu_owner_wait_diagnostic_open(owner, 5000)) || nv_rs_gate_close(dev, NV_RS_GATE_DRAIN_MS) ||
+        nv_rs_pm_do_suspend(dev, NV_RS_PM_ACTION_STANDBY))
+        return false;
+    if (nv_rs_pm_do_resume(dev))
+        dev_err(dev, "the GPU did not start again after the sleep\n");
+    return true;
+}
+
+static int nv_rs_pm_restart_one(struct device *dev, void *blocked)
+{
+    struct pci_dev *pdev = to_pci_dev(dev);
+    struct nv_rs_gpu_owner *owner;
+
+    device_lock(dev);
+    owner = pci_get_drvdata(pdev);
+    if (owner && !nv_rs_ga10x_asleep(nv_rs_pdev_gpu_id(pdev))) {
+        if (!nv_rs_pm_restart_blocked(dev, owner, false))
+            *(bool *)blocked = true;
+        nv_rs_gate_open(dev);
+    }
+    device_unlock(dev);
+    return 0;
+}
+
+/* Tries until no GPU is held any more. The next sleep cancels it before it prepares the GPUs. */
+static void nv_rs_pm_restart_fn(struct work_struct *work)
+{
+    bool blocked = false;
+
+    (void)work;
+    if (driver_for_each_device(&nv_rs_driver.driver, NULL, &blocked, nv_rs_pm_restart_one) || blocked)
+        queue_delayed_work(system_freezable_wq, &nv_rs_pm_restart_work, msecs_to_jiffies(5000));
+}
+
 /* Around a suspend, while the programs are not frozen: before it, lets their GPU work end; after it, gives them the GPU
  * back in case the suspend stopped before the GPU's turn. The kernel does not tell yet which suspend it will be, so this
  * also runs before one that leaves the GPU powered (s2idle_keep_gpu). */
@@ -1034,12 +1077,10 @@ static int nv_rs_pm_quiesce(struct device *dev, void *prepare)
     if (owner && !prepare) {
         if (nv_rs_ga10x_asleep(gpu_id))
             (void)nv_rs_pm_wake_saved(dev, pdev, owner, true);
-        /* A failed restore whose teardown was refused, because a diagnostic open held the GPU: once more after that. If it
-         * is refused again, the next sleep tears the GPU down. */
-        if (!nv_rs_ga10x_sleep_end(gpu_id) &&
-            (nv_rs_gate_close(dev, NV_RS_GATE_DRAIN_MS) || !nv_rs_gpu_owner_wait_diagnostic_open(owner, 5000) ||
-             nv_rs_pm_do_suspend(dev, NV_RS_PM_ACTION_STANDBY) || nv_rs_pm_do_resume(dev)))
-            dev_err(dev, "the GPU was not restarted: the programs that use it stay blocked\n");
+        if (!nv_rs_pm_restart_blocked(dev, owner, true)) {
+            dev_err(dev, "the GPU is not restarted yet: the programs that use it stay blocked meanwhile\n");
+            queue_delayed_work(system_freezable_wq, &nv_rs_pm_restart_work, msecs_to_jiffies(5000));
+        }
     } else if (owner && nv_rs_pm_can_save(pdev, owner) && !nv_rs_ga10x_sleep_quiesce(gpu_id)) {
         dev_warn(dev, "the GPU did not get idle: a sleep that powers it off ends the programs that use it\n");
     }
@@ -1055,6 +1096,8 @@ static int nv_rs_pm_notify(struct notifier_block *block, unsigned long event, vo
     (void)data;
     if (event != PM_SUSPEND_PREPARE && event != PM_POST_SUSPEND)
         return NOTIFY_DONE;
+    if (event == PM_SUSPEND_PREPARE)
+        cancel_delayed_work_sync(&nv_rs_pm_restart_work);
     return notifier_from_errno(driver_for_each_device(&nv_rs_driver.driver, NULL,
                                                       event == PM_SUSPEND_PREPARE ? &nv_rs_driver : NULL,
                                                       nv_rs_pm_quiesce));
@@ -1636,6 +1679,7 @@ void nv_rs_pci_driver_unregister(void)
 {
 #ifdef CONFIG_PM
     (void)unregister_pm_notifier(&nv_rs_pm_notifier);
+    cancel_delayed_work_sync(&nv_rs_pm_restart_work);
 #endif
     nv_rs_rmapi_stop_backing_reclaim();
     nv_rs_platform_driver_unregister();
