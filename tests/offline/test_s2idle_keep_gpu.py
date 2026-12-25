@@ -101,6 +101,7 @@ static int power_failures; /* how many tries fail before one works */
 static int nv_rs_pm_power_on_and_verify(struct device *d, struct pci_dev *p, struct nv_rs_gpu_owner *o, void *g, u32 id,
                                         u32 q, bool *r)
 { (void)d; (void)o; (void)g; (void)id; assert(q == 0 && !r && p->state_saved);
+  if (nv_rs_pm_image_made) assert(gate_closed);
   return power_failures > 0 ? --power_failures, -EIO : power_error; }
 static int config_saves, returned_to_d3;
 static int nv_rs_pci_save_state_master_disabled(struct pci_dev *p) { p->state_saved = true; ++config_saves; return 0; }
@@ -303,6 +304,7 @@ int main(void) {
     assert(nv_rs_pmops_freeze(&pdev.dev) == 0 && nv_rs_pmops_thaw(&pdev.dev) == 0);
     power_failures = 1;
     assert(nv_rs_pm_quiesce(&pdev.dev, NULL) == 0 && !asleep && !gone && !mappings_away && teardowns == 0 && queued == 0);
+    assert(!gate_closed && power_failures == 0);
     nv_rs_pm_image_made = false;
     /* without the option a hibernation tears the GPU down as before */
     reset();
