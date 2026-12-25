@@ -78,7 +78,7 @@ static int nv_rs_ga10x_sleep_restore(u32 id, bool powered)
 {
     int error = !powered ? -EIO : kept ? restore_error : -EBUSY;
 
-    (void)id; asleep = false;
+    (void)id; asleep = kept = false; /* what was saved is used up, also when the restore fails */
     if (!error) channels_off = mappings_away = false;
     return error;
 }
@@ -178,7 +178,7 @@ int main(void) {
         assert(nv_rs_pmops_resume(&pdev.dev) == -EIO && asleep && kept && teardowns == 0 && gate_closed);
         if (i) power_error = 0;
         nv_rs_pmops_complete(&pdev.dev);
-        assert(asleep == !i && kept == i && mappings_away == !i && teardowns == 0 && queued == !i && gone == !i && !gate_closed);
+        assert(asleep == !i && !kept && mappings_away == !i && teardowns == 0 && queued == !i && gone == !i && !gate_closed);
     }
     /* never torn down while it is off, also in the next sleep, and restarted without its programs when it powers on */
     {
