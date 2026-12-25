@@ -4592,9 +4592,11 @@ impl Ga10xGpu {
         // SAFETY: the GSP lives as long as `self`; no other reference to it is held across these calls.
         let gsp = unsafe { &mut *self.gsp };
         gsp.sleep_prepare(heap_end, comptag_bytes)?;
-        let registered = gsp.sleep_register_heap(client, subdevice, object)?;
-        if registered != 0 {
-            return Err(EIO);
+        let registered = gsp.sleep_register_heap(client, subdevice, object);
+        if registered != Ok(0) {
+            // the reply may be what was lost
+            let _ = self.rm_free(client, subdevice, object);
+            return Err(registered.err().unwrap_or(EIO));
         }
         let mut params = gsp_sleep::fbsr_init_params(client, object, false, gsp.sleep_meta());
         let init = self.rm_control(client, subdevice, gsp_sleep::CMD_FBSR_INIT, &mut params);

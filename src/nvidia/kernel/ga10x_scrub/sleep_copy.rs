@@ -115,7 +115,7 @@ struct Saved {
     client: SleepBuffer,
     /// The kernel side's area.
     area: SleepBuffer,
-    /// [`crate::uvm_node::VID_PTE_CLEARS`] before the copy.
+    /// [`crate::uvm_node::vid_pte_clears`] before the copy.
     pte_clears: u64,
 }
 
@@ -145,7 +145,7 @@ fn save(g: &mut Ga10xGpu) -> Result<Saved, i32> {
         let _ = g.pause_user_channels(false);
         return Err(e);
     }
-    let pte_clears = pte_clears();
+    let pte_clears = pte_clears(g.gpu_id);
     if pte_clears & 1 != 0 {
         // a PTE is being cleared right now: the copy could miss it, and the count would not change again
         let _ = g.pause_user_channels(false);
@@ -247,14 +247,14 @@ fn restore(g: &mut Ga10xGpu, mut saved: Saved) -> Result<(), i32> {
         (t2 - t1) / 1000,
         (t3 - t2) / 1000,
     );
-    if saved.pte_clears != pte_clears() {
+    if saved.pte_clears != pte_clears(g.gpu_id) {
         return Err(crate::pci::ESTALE); // a restored table may map a page that the kernel has taken back
     }
     g.pause_user_channels(false)
 }
 
-fn pte_clears() -> u64 {
-    crate::uvm_node::VID_PTE_CLEARS.load(core::sync::atomic::Ordering::SeqCst)
+fn pte_clears(gpu_id: u32) -> u64 {
+    crate::uvm_node::vid_pte_clears(gpu_id).load(core::sync::atomic::Ordering::SeqCst)
 }
 
 /// Before a system sleep: [`save`], kept for [`wake`]. Returns 0 or a negative errno. The caller holds the RM API node's
