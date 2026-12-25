@@ -97,9 +97,11 @@ static bool nv_rs_gpu_owner_wait_diagnostic_open(struct nv_rs_gpu_owner *o, unsi
 { (void)o; assert(ms); return !diagnostic_held; }
 static int nv_rs_pm_enter_d3hot(struct pci_dev *p, bool runtime)
 { assert(!runtime); p->state_saved = true; return d3_error; }
+static int power_failures; /* how many tries fail before one works */
 static int nv_rs_pm_power_on_and_verify(struct device *d, struct pci_dev *p, struct nv_rs_gpu_owner *o, void *g, u32 id,
                                         u32 q, bool *r)
-{ (void)d; (void)o; (void)g; (void)id; assert(q == 0 && !r && p->state_saved); return power_error; }
+{ (void)d; (void)o; (void)g; (void)id; assert(q == 0 && !r && p->state_saved);
+  return power_failures > 0 ? --power_failures, -EIO : power_error; }
 static int config_saves, returned_to_d3;
 static int nv_rs_pci_save_state_master_disabled(struct pci_dev *p) { p->state_saved = true; ++config_saves; return 0; }
 static void nv_rs_pm_return_to_d3hot(struct pci_dev *p, bool disable) { (void)p; assert(disable); ++returned_to_d3; }
@@ -296,6 +298,12 @@ int main(void) {
         assert(!kept && !reserved && teardowns == 0 && !gate_closed);
         nv_rs_pm_image_made = false; /* as the notifier does after all devices */
     }
+    /* there it gets a second try too */
+    reset(); sleep_save_vram = true; queued = 0;
+    assert(nv_rs_pmops_freeze(&pdev.dev) == 0 && nv_rs_pmops_thaw(&pdev.dev) == 0);
+    power_failures = 1;
+    assert(nv_rs_pm_quiesce(&pdev.dev, NULL) == 0 && !asleep && !gone && !mappings_away && teardowns == 0 && queued == 0);
+    nv_rs_pm_image_made = false;
     /* without the option a hibernation tears the GPU down as before */
     reset();
     assert(nv_rs_pmops_freeze(&pdev.dev) == 0 && !asleep && teardowns == 1);

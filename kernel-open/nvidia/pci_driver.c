@@ -1174,10 +1174,13 @@ static int nv_rs_pm_quiesce(struct device *dev, void *prepare)
     device_lock(dev);
     owner = pci_get_drvdata(pdev);
     if (owner && !prepare) {
-        if (nv_rs_pm_image_made && nv_rs_ga10x_asleep(gpu_id))
-            nv_rs_pm_resume_last(dev, pdev, owner);
-        else if (nv_rs_ga10x_asleep(gpu_id))
-            nv_rs_pm_restart_later();
+        if (nv_rs_ga10x_asleep(gpu_id)) {
+            /* neither .restore nor .complete has tried it after an image was made: two tries here */
+            if (!nv_rs_pm_image_made)
+                nv_rs_pm_restart_later();
+            else if (nv_rs_pm_resume_saved(dev, pdev, owner) && nv_rs_ga10x_asleep(gpu_id))
+                nv_rs_pm_resume_last(dev, pdev, owner);
+        }
         nv_rs_ga10x_sleep_reserve(gpu_id, false);
         /* A failed restore whose teardown was refused, because a diagnostic open held the GPU: once more after that. */
         if (!nv_rs_ga10x_asleep(gpu_id) && !nv_rs_pm_restart_blocked(dev, owner, true)) {
