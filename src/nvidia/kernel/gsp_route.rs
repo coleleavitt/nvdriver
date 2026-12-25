@@ -13742,12 +13742,14 @@ pub(crate) fn ga10x_page_directory_target(client: u32, vas: u32) -> Option<(u32,
     Some((m.gpu, device))
 }
 
+#[cfg(not(test))]
 pub(crate) use crate::ga10x_mem::PtWindow;
 
 /// A zeroed 4 KiB UVM page table in `gpu`'s kernel-side video memory ([`nv_rs_core::uvm::mmu_v2::uvm_pt_in_vidmem`]),
 /// the [`uvm_pt_generation`] of the allocator it came from, and the BAR1 window the tree writes it through
 /// ([`uvm_pt_wr64`], also under `.mmap` without this lock). `None`: `option_sys`, not a GA10x GPU, no BAR1
 /// write-combined window or no free page in it, or past half the area. The caller holds the RM API node's lock.
+#[cfg(not(test))]
 pub(crate) fn uvm_pt_alloc(gpu: u32, option_sys: bool) -> Option<(u64, u32, PtWindow)> {
     let g = ga10x::get(gpu)?;
     let area = g.mem.int_top - g.mem.int_floor;
@@ -13760,12 +13762,14 @@ pub(crate) fn uvm_pt_alloc(gpu: u32, option_sys: bool) -> Option<(u64, u32, PtWi
 
 /// The generation of `gpu`'s kernel-side video memory allocator; `None`: it has none now. The caller holds the RM
 /// API node's lock (a GA10x GPU is freed only under it).
+#[cfg(not(test))]
 pub(crate) fn uvm_pt_generation(gpu: u32) -> Option<u32> {
     ga10x::get(gpu).map(|g| g.mem.generation)
 }
 
 /// Returns a table of [`uvm_pt_alloc`] to the allocator of the current [`uvm_pt_generation`]. The caller holds the RM
 /// API node's lock.
+#[cfg(not(test))]
 pub(crate) fn uvm_pt_free(gpu: u32, pa: u64) {
     if let Some(g) = ga10x::get(gpu) {
         g.mem.free(pa, 0x1000);
@@ -13776,22 +13780,26 @@ pub(crate) fn uvm_pt_free(gpu: u32, pa: u64) {
 /// lock and the window is still mapped: the tree has not lost its video memory (`uvm_node::nv_rs_uvm_vid_area_lost`
 /// runs under that lock before the allocator's `fini`). False: not written (`pa` outside the window, or the write
 /// failed).
+#[cfg(not(test))]
 pub(crate) fn uvm_pt_wr64(window: &PtWindow, pa: u64, v: u64) -> bool {
     window.wr64(pa, v)
 }
 
 /// Contiguous 64-bit entries written through `window` with one trailing WC flush.
+#[cfg(not(test))]
 pub(crate) fn uvm_pt_wr64_batch(window: &PtWindow, pa: u64, vals: &[u64]) -> bool {
     window.wr64_batch(pa, vals)
 }
 
 /// Contiguous 64-bit entries cleared through `window` with one trailing WC flush.
+#[cfg(not(test))]
 pub(crate) fn uvm_pt_zero64_batch(window: &PtWindow, pa: u64, count: u32) -> bool {
     window.zero64_batch(pa, count)
 }
 
 /// One entry of a table of [`uvm_pt_alloc`] through `window`, the read beside [`uvm_pt_wr64`]. `None`: `pa` is
 /// outside the window, or the BAR1 read failed. A failed read is not a zero entry.
+#[cfg(not(test))]
 pub(crate) fn uvm_pt_rd64(window: &PtWindow, pa: u64) -> Option<u64> {
     window.rd64(pa)
 }
@@ -21708,7 +21716,7 @@ mod tests {
                 let r = control_through_pre(&mut node, (client, owner), flagged, 0x0080_1812, &mut p, &mut []);
                 assert_eq!(r, (Some(0), 0));
                 assert_eq!(ask(&mut node, asked[3].0, asked[3].1), 0x400_0000);
-                let mut set = |node: &mut Node, device: u32| {
+                let set = |node: &mut Node, device: u32| {
                     let mut p = 0x90f1_0002u32.to_le_bytes();
                     control_through_pre(node, (client, owner), device, 0x0080_1812, &mut p, &mut []).1
                 };

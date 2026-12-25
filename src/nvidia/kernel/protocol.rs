@@ -252,9 +252,9 @@ pub fn nested_copy_error(command: u32, bytes: &mut [u8], output: bool) -> i32 {
         (0x2b, 48) => 40,
         _ => return EINVAL,
     };
-    let status = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+    let status = nv_rs_core::le::idx::u32(bytes, offset);
     if !output || status == 0 {
-        bytes[offset..offset + 4].copy_from_slice(&0x1eu32.to_le_bytes());
+        nv_rs_core::le::idx::put_u32(bytes, offset, 0x1e);
     }
     0
 }

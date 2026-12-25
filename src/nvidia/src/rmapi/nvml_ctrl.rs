@@ -5526,7 +5526,8 @@ pub struct VbiosVoltPwmV50 {
 impl VbiosVoltPwmV50 {
     /// Reads live core voltage (uV) from `NV_THERM_VID0_PWM` (`0x2_0340`, period bits `[11:0]`)
     /// and `NV_THERM_VID1_PWM` (`0x2_0344`, duty bits `[11:0]`), matching 580.178.04
-    /// `_nv059252rm` (`edx == 4`) and `_nv000251rm` (`0x2a7630..0x2a7669`).
+    /// `_nv059252rm` (`edx == 4`) and `_nv000251rm` (`0x2a7630..0x2a7669`). 0 while a valid new duty
+    /// has not taken effect: bit 31, which `_nv059252rm` returns inverted (`0xa884e0..0xa884e5`).
     #[inline(never)]
     pub fn live_volt_uv(&self, mut rd32: impl FnMut(u64) -> u32) -> Option<u32> {
         let raw_period = rd32(0x2_0340);
@@ -5555,7 +5556,10 @@ impl VbiosVoltPwmV50 {
             return None;
         }
         let uv = u32::try_from(uv).ok()?;
-        (500_000..=1_500_000).contains(&uv).then_some(uv)
+        let pending = raw_duty & crate::gpu::gv100_p0_boost::VID_PWM_TRIGGER != 0;
+        (500_000..=1_500_000)
+            .contains(&uv)
+            .then_some(if pending { 0 } else { uv })
     }
 }
 

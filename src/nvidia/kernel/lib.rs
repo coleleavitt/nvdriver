@@ -19,6 +19,10 @@ mod device_software;
 mod devinit_bringup;
 #[allow(dead_code)]
 mod dma;
+#[cfg(not(nv_rs_edu_guest))]
+mod gp100_devinit;
+#[cfg(not(nv_rs_edu_guest))]
+mod gp100_pmu_reset;
 #[allow(dead_code)]
 mod fault_bar2;
 #[allow(dead_code)]

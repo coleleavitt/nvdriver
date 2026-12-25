@@ -288,6 +288,7 @@ test-host-adapters:
 	cd $(ROOT) && sh tools/test_file_cleanup.sh
 	cd $(ROOT) && sh tools/test_native_compute.sh
 	cd $(ROOT) && src/nvidia/kernel/run-host-fixtures.sh
+	cd $(ROOT) && sh tools/test_entry_gate.sh
 	cd $(ROOT) && tools/test_dma_bridge.sh
 	cd $(ROOT) && tools/test_system_memory_bridge.sh
 	cd $(ROOT) && sh tools/test_rom_capture_bridge.sh

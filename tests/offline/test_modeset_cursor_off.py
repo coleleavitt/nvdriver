@@ -10,14 +10,17 @@ under commit_lock + nv_rs_kms_lock, so:
 """
 
 from pathlib import Path
-import os
-import shlex
 import subprocess
+import sys
 import tempfile
 import unittest
 
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT / "tests/vm") not in sys.path:
+    sys.path.insert(0, str(ROOT / "tests/vm"))
+from cc_helper import cc_cmd, run_probe  # noqa: E402
 
-MODESET_SOURCE = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
+MODESET_SOURCE = ROOT / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
 
 
 def extract_function(source: str, signature_prefix: str) -> str:
@@ -44,10 +47,6 @@ def extract_function(source: str, signature_prefix: str) -> str:
             end = source.index("\n}\n", close_paren) + 3
             return source[start:end]
         pos = close_paren + 1
-
-
-def cc_cmd() -> list[str]:
-    return shlex.split(os.environ.get("CC", "cc")) or ["cc"]
 
 
 HARNESS_PREFIX = r"""
@@ -292,12 +291,12 @@ class TestModesetCursorOff(unittest.TestCase):
                 0,
                 f"compile failed:\nSTDOUT:\n{compile_res.stdout}\nSTDERR:\n{compile_res.stderr}",
             )
-            run_res = subprocess.run([str(bin_path)], capture_output=True, text=True)
-            self.assertEqual(
-                run_res.returncode,
-                0,
-                f"test binary failed:\nSTDOUT:\n{run_res.stdout}\nSTDERR:\n{run_res.stderr}",
-            )
+            try:
+                run_probe(bin_path, "modeset_cursor_off", cwd=tmpdir, capture_output=True, text=True)
+            except subprocess.CalledProcessError as exc:
+                self.fail(
+                    f"test binary failed (rc={exc.returncode}):\nSTDOUT:\n{exc.stdout}\nSTDERR:\n{exc.stderr}"
+                )
 
 
 if __name__ == "__main__":

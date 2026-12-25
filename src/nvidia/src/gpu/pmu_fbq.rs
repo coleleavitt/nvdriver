@@ -292,6 +292,17 @@ pub enum PmuFanLoadReply {
     Uncertain(u32),
 }
 
+impl PmuFanLoadReply {
+    /// 0 for an accepted command, else the code of the failure.
+    #[must_use]
+    pub const fn status(self) -> u32 {
+        match self {
+            Self::AckOk => 0,
+            Self::Rejected(st) | Self::Uncertain(st) => st,
+        }
+    }
+}
+
 /// Classifies one `RM_PMU_RPC_ID_FAN_LOAD` or board object group SET
 /// [`ExecuteOutcome`] under fail-closed replacement policy (stock divergences
 /// SD-28 and SD-142).

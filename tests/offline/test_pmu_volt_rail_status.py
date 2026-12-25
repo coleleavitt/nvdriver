@@ -31,15 +31,24 @@ FUNCTIONS = [
     "runtime_pmu_therm_load",
     "pmu_fan_session_open",
     "pmu_fan_group_set",
+    "pmu_fan_start_commands",
+    "pmu_fan_load_on",
     "teardown_gv100_pmu_fan",
     "pmu_surface_at",
     "pmu_read_claimed_surface",
     "runtime_pmu_volt_rail_status",
     "pmu_transport_unavailable",
+    "pmu_volt_transport_state",
+    "pmu_volt_transport_is_clean",
+    "pmu_volt_transport_clean",
+    "pmu_volt_transport_flags",
+    "pmu_volt_entry_debt_if_usable",
     "pmu_volt_raw_status",
     "pmu_exec_volt_rpc_strict",
     "pmu_exec_volt_set_strict",
     "runtime_pmu_volt_get_live_uv_status",
+    "pmu_volt_cached_uv_eligible",
+    "runtime_pmu_volt_ensure_for_ndiv",
     "runtime_pmu_volt_step_live",
     "runtime_pmu_volt_ask",
     "runtime_pmu_volt_load",
@@ -72,6 +81,17 @@ def extract_production(bringup_path: Path) -> str:
         )
         body = re.sub(r"unsafe \{\s*(nv_rs_[^}]*?);\s*\};", r"\1;", body, flags=re.S)
         body = re.sub(r"unsafe \{\s*(nv_rs_[^}]*?)\s*\}", r"\1", body, flags=re.S)
+        if name in ("pmu_volt_cached_uv_eligible", "runtime_pmu_volt_ensure_for_ndiv"):
+            body = body.replace("parts_ptr: *mut Parts<'_>", "parts_ptr: &State")
+        if name == "runtime_pmu_volt_ensure_for_ndiv":
+            # The host fixture owns the session IO. Replace the kernel projection
+            # while exercising the caller's cache and retained-voltage decisions.
+            body = body.replace("regs: &mut LockedGpuRegisters", "io: &mut PmuIo<'_, '_>")
+            body = body.replace("crate::gpu::", "gpu::")
+            start_io = body.index("let mut pio = PmuIo {")
+            end_io = body.index("\n        };", start_io) + len("\n        };")
+            body = body[:start_io] + "let pio = io;" + body[end_io:]
+            body = body.replace("runtime_pmu_volt_step_live(&mut pio,", "runtime_pmu_volt_step_live(pio,")
         chunks.append(body)
     start = source.index("fn pmu_unload_step(")
     start = source.index("    let mut io = PmuIo { registers, parts };\n", start)
@@ -85,6 +105,7 @@ def extract_production(bringup_path: Path) -> str:
     own = "unsafe { &raw const (*self.parts.persist.as_ptr()).transport }"
     chunks.append(identity.replace(own, "self.state.transport.as_ptr()"))
     assert "(&raw mut (*place).fan).write(None);" in source
+    assert "(&raw mut (*place).therm_loaded).write(false);" in source
     for marker in ("#[derive(Clone, Copy, Default)]\nstruct Unloaded {", "struct FanSession {"):
         start = source.index(marker)
         chunks.append(source[start:source.index("\n}", start) + 2])

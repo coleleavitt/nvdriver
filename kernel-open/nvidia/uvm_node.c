@@ -5,6 +5,7 @@
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
+#include <linux/errno.h>
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/fs_struct.h>
@@ -41,6 +42,7 @@
 #include "gpu_bridge.h"
 #include "gpu_owner.h"
 #include "dmabuf_p2p.h"
+#include "entry_gate.h"
 #include "nv_rs_vm_flags.h"
 #include "nv_rs_wq.h"
 #include "rmapi_node.h"
@@ -49,6 +51,11 @@
 
 #define NV_RS_UVM_MAP_EXTERNAL_ALLOCATION 0x21
 #define NV_RS_UVM_MIGRATE 0x33u
+/* nv_rs_uvm_file_ioctl's return for a UVM_MIGRATE over pageable memory (uvm_api_migrate's UVM_API_RANGE_TYPE_CDMM):
+ * the checks under the locks passed, and the migration, to the CPU or to the GPU, runs after them
+ * (nv_rs_uvm_hmm_migrate_api); the same values as uvm_node.rs's PAGEABLE_MIGRATE_CPU / _GPU */
+#define NV_RS_UVM_PAGEABLE_MIGRATE_CPU 2
+#define NV_RS_UVM_PAGEABLE_MIGRATE_GPU 3
 struct nv_rs_external_map_diagnostic {
     const char *stage;
     s32 gpu_minor;
@@ -72,6 +79,8 @@ extern int nv_rs_uvm_file_ioctl(void *file, u32 command, u8 *block, size_t lengt
                                 bool mm_same, void *mm_other, bool mm_live,
                                 struct nv_rs_external_map_diagnostic *diagnostic, bool rm_lock_held);
 extern int nv_rs_uvm_file_tools_copy(void *file, u32 command, u8 *block, size_t length);
+extern u64 nv_rs_uvm_file_semaphore_serial(void *file, u64 addr);
+extern u32 nv_rs_uvm_file_semaphore_release(void *file, u64 addr, u32 payload, u64 serial);
 extern bool nv_rs_uvm_file_mm_enabled(void *file);
 extern bool nv_rs_uvm_file_pageable_access(void *file);
 extern bool nv_rs_uvm_file_is_mm(void *file);
@@ -94,6 +103,8 @@ extern void nv_rs_uvm_retire_gpu_page_trees(struct device *dev);
 extern void nv_rs_uvm_vid_area_lost(u32 gpu_id);
 extern bool nv_rs_uvm_gpu_has_va_space(u32 gpu_id);
 extern bool nv_rs_uvm_drain_deferred_frees(void);
+/* the R620 replayable buffers whose pushes need no BAR0 window, without the RM API node lock (uvm_r620.rs) */
+extern u32 nv_rs_uvm_service_r620(bool uvm_held);
 extern u32 nv_rs_uvm_service_replayable_faults(bool legacy, u32 *pages_mapped_out,
                                                u32 *replays_out,
                                                u32 *cancelled_gpu_id_out,
@@ -262,6 +273,23 @@ static DEFINE_MUTEX(nv_rs_uvm_fault_poll_mutex);
  * that saw the reason set is still in flight when the stop returns (stock nvidia-uvm.ko may own the ring next). */
 static DEFINE_MUTEX(nv_rs_uvm_fault_legacy_mutex);
 static u32 nv_rs_uvm_fault_poll_r620_count;
+/* The R620 fault service mutex (the core's Lock::FaultService, stock's per-GPU ISR lock, UVM_LOCK_ORDER_ISR): below
+ * the RM API node lock and nv_rs_uvm_lock, above the UVM kernel channel's producer mutex. uvm_r620.rs publishes what
+ * the servicer needs of a GPU under it and runs every pass under it, so the worker's R620 pass needs no RM API node
+ * lock. Nothing that holds it waits for the worker or makes an RPC. */
+static DEFINE_MUTEX(nv_rs_uvm_r620_fault_mutex);
+void nv_rs_uvm_r620_fault_lock(void);
+void nv_rs_uvm_r620_fault_unlock(void);
+
+void nv_rs_uvm_r620_fault_lock(void)
+{
+    mutex_lock(&nv_rs_uvm_r620_fault_mutex);
+}
+
+void nv_rs_uvm_r620_fault_unlock(void)
+{
+    mutex_unlock(&nv_rs_uvm_r620_fault_mutex);
+}
 /* Set at module exit: the worker is never queued again, whatever is unregistered after. */
 static bool nv_rs_uvm_fault_poll_closed;
 static void nv_rs_uvm_fault_work_fn(struct work_struct *work);
@@ -383,6 +411,18 @@ static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
         }
         if (!has_cancelled)
             break;
+    }
+    /* The R620 buffers whose pushes need no BAR0 window, with the RM API node lock dropped: a pass may wait for its
+     * pushes (4 s each at most) without holding up RM API callers. nv_rs_uvm_lock is only tried, for a GPU in mode 3,
+     * which is left for a later round without it (stock divergence SD-175). */
+    if (atomic_read(&nv_rs_uvm_fault_poll_active) & NV_RS_UVM_FAULT_POLL_R620) {
+        bool uvm_held = mutex_trylock(&nv_rs_uvm_lock);
+        u32 raw = nv_rs_uvm_service_r620(uvm_held);
+
+        if (uvm_held)
+            mutex_unlock(&nv_rs_uvm_lock);
+        if (raw > 0)
+            pr_info("nvidia_rs: UVM replayable fault batch serviced: raw=%u mapped=0 replays=0\n", raw);
     }
     if (atomic_read(&nv_rs_uvm_fault_poll_active))
         nv_rs_uvm_hmm_pass();
@@ -1892,6 +1932,8 @@ struct nv_rs_uvm_deferred {
     u64 va_space;
     u64 addr;
     bool write;
+    /* the VA space lets its pageable memory move: no UVM_INIT_FLAGS_DISABLE_PAGEABLE_MIGRATIONS */
+    bool migrations;
     /* 0: pfn and seq hold the page; -EBUSY: queued again; other: the page fails */
     int err;
     u64 pfn;
@@ -1911,7 +1953,8 @@ struct nv_rs_uvm_deferred {
 #define NV_RS_UVM_HMM_PASS_MAX 64
 static struct nv_rs_uvm_deferred nv_rs_uvm_hmm_work[NV_RS_UVM_HMM_PASS_MAX];
 
-extern bool nv_rs_uvm_hmm_next(void **state, u32 *gpu_id, u64 *va_space, u64 *address, bool *write);
+extern bool nv_rs_uvm_hmm_next(void **state, u32 *gpu_id, u64 *va_space, u64 *address, bool *write,
+                               bool *migrations);
 /* uvm_node.rs: HMM_NOT_MAPPED, HMM_MAPPED, or HMM_WRITTEN (the PTE is in the table, its TLB invalidate not
  * confirmed) */
 #define NV_RS_HMM_NOT_MAPPED 0u
@@ -1934,7 +1977,7 @@ static u32 nv_rs_uvm_hmm_collect(void)
         void *state = NULL;
 
         memset(d, 0, sizeof(*d));
-        if (!nv_rs_uvm_hmm_next(&state, &d->gpu_id, &d->va_space, &d->addr, &d->write))
+        if (!nv_rs_uvm_hmm_next(&state, &d->gpu_id, &d->va_space, &d->addr, &d->write, &d->migrations))
             break;
         list_for_each_entry(handle, &nv_rs_uvm_handles, link) {
             if (handle->state == state) {
@@ -1970,8 +2013,51 @@ static struct {
 } nv_rs_uvm_devmem[NV_RS_UVM_DEVMEM_GPUS];
 static DEFINE_MUTEX(nv_rs_uvm_devmem_mutex);
 
-/* The device memory of `gpu_id`, set up on first use over its client heap. Sleeps; called without the UVM lock and
- * mmap_lock. NULL when it cannot be set up now (the RM API lock busy, no heap, no device-private support). */
+/* Slot i's empty roots go back to the RM video allocator, a retired device's too: after a suspend its GPU and their
+ * RM objects are still there, and after a removal the objects went with the GPU, so giving them back finds nothing. A
+ * retired device of a GPU whose DMA is quarantined keeps its roots (nv_rs_uvm_hmm_vram_roots_held): their RM objects
+ * were kept reserved, and go once its stop is confirmed. A retired device without roots goes back to the ranges kept
+ * for reuse and frees its slot. Under the RM API node lock and the device mutex. */
+static void nv_rs_uvm_hmm_slot_release(u32 i)
+{
+    struct nv_rs_hmm_devmem *devmem = nv_rs_uvm_devmem[i].devmem;
+    u64 offset;
+    u32 handle;
+    bool dead;
+
+    if (!devmem)
+        return;
+    dead = nv_rs_hmm_devmem_dead(devmem);
+    if (dead && nv_rs_uvm_hmm_vram_roots_held(nv_rs_uvm_devmem[i].gpu_id))
+        return;
+    while (nv_rs_hmm_devmem_take_empty_root(devmem, &offset, &handle))
+        nv_rs_uvm_hmm_vram_root_free(nv_rs_uvm_devmem[i].gpu_id, handle);
+    if (dead && !nv_rs_hmm_devmem_has_roots(devmem)) {
+        nv_rs_hmm_devmem_put(devmem);
+        nv_rs_uvm_devmem[i].devmem = NULL;
+    }
+}
+
+/* Before video memory of `gpu_id` is taken for HMM again (a new device after a suspend, or a new root): the emptied
+ * roots of its retired devices go back first, so that a root whose last device page went back to system memory only
+ * after the GPU's end (the CPU access to a page that could not move then) does not keep its video memory from the
+ * GPU's new device until a VA space ends. `keep`, the device a caller still uses, stays. Under the RM API node lock
+ * and the device mutex. */
+static void nv_rs_uvm_hmm_dead_roots_release(u32 gpu_id, const struct nv_rs_hmm_devmem *keep)
+{
+    u32 i;
+
+    for (i = 0; i < NV_RS_UVM_DEVMEM_GPUS; i++) {
+        if (nv_rs_uvm_devmem[i].devmem && nv_rs_uvm_devmem[i].devmem != keep &&
+            nv_rs_uvm_devmem[i].gpu_id == gpu_id && nv_rs_hmm_devmem_dead(nv_rs_uvm_devmem[i].devmem))
+            nv_rs_uvm_hmm_slot_release(i);
+    }
+}
+
+/* The device memory of `gpu_id`, set up on first use over its client heap, after its retired devices' empty roots
+ * went back (nv_rs_uvm_hmm_dead_roots_release). Sleeps; called without the UVM lock and mmap_lock. NULL when it cannot
+ * be set up now (the RM API lock busy, no heap, no device-private support). The RM API node lock comes before the
+ * device mutex, so it is only tried here. */
 static struct nv_rs_hmm_devmem *nv_rs_uvm_devmem_get(u32 gpu_id)
 {
     struct nv_rs_hmm_devmem *devmem = NULL;
@@ -1985,12 +2071,15 @@ static struct nv_rs_hmm_devmem *nv_rs_uvm_devmem_get(u32 gpu_id)
             devmem = nv_rs_uvm_devmem[i].devmem;
             goto out;
         }
-        if (!nv_rs_uvm_devmem[i].devmem && free_slot == NV_RS_UVM_DEVMEM_GPUS)
+    }
+    if (!nv_rs_rmapi_node_trylock())
+        goto out;
+    nv_rs_uvm_hmm_dead_roots_release(gpu_id, NULL);
+    for (i = 0; i < NV_RS_UVM_DEVMEM_GPUS && free_slot == NV_RS_UVM_DEVMEM_GPUS; i++) {
+        if (!nv_rs_uvm_devmem[i].devmem)
             free_slot = i;
     }
-    if (free_slot == NV_RS_UVM_DEVMEM_GPUS || !nv_rs_rmapi_node_trylock())
-        goto out;
-    bytes = nv_rs_uvm_hmm_vram_bytes(gpu_id);
+    bytes = free_slot == NV_RS_UVM_DEVMEM_GPUS ? 0 : nv_rs_uvm_hmm_vram_bytes(gpu_id);
     nv_rs_rmapi_node_unlock();
     if (!bytes || nv_rs_hmm_devmem_get(gpu_id, bytes, &devmem)) {
         devmem = NULL;
@@ -2082,36 +2171,17 @@ static bool nv_rs_uvm_hmm_gpu_evictable(void *block, u64 hmm_pfn, void *ctx)
     return block && !nv_rs_uvm_hmm_page_busy(block, hmm_pfn);
 }
 
-/* Empty roots go back to the RM video allocator, a retired device's too: after a suspend its GPU and their RM objects
- * are still there, and after a removal the objects went with the GPU, so giving them back finds nothing. A retired
- * device of a GPU whose DMA is quarantined keeps its roots (nv_rs_uvm_hmm_vram_roots_held): their RM objects were kept
- * reserved, and go once its stop is confirmed. A retired device without roots goes back to the ranges kept for
- * reuse. The RM API node lock comes before the device mutex, so the device mutex is never held while waiting for the
- * node lock: a GPU teardown holding that lock can wait for the fault worker, which may wait for the device mutex in
- * nv_rs_uvm_devmem_get. Called with no lock held. */
+/* Every device's empty roots go back (nv_rs_uvm_hmm_slot_release). The RM API node lock comes before the device mutex,
+ * so the device mutex is never held while waiting for the node lock: a GPU teardown holding that lock can wait for the
+ * fault worker, which may wait for the device mutex in nv_rs_uvm_devmem_get. Called with no lock held. */
 static void nv_rs_uvm_hmm_roots_release(void)
 {
-    u64 offset;
-    u32 i, handle;
+    u32 i;
 
     nv_rs_rmapi_node_lock();
     mutex_lock(&nv_rs_uvm_devmem_mutex);
-    for (i = 0; i < NV_RS_UVM_DEVMEM_GPUS; i++) {
-        struct nv_rs_hmm_devmem *devmem = nv_rs_uvm_devmem[i].devmem;
-        bool dead;
-
-        if (!devmem)
-            continue;
-        dead = nv_rs_hmm_devmem_dead(devmem);
-        if (dead && nv_rs_uvm_hmm_vram_roots_held(nv_rs_uvm_devmem[i].gpu_id))
-            continue;
-        while (nv_rs_hmm_devmem_take_empty_root(devmem, &offset, &handle))
-            nv_rs_uvm_hmm_vram_root_free(nv_rs_uvm_devmem[i].gpu_id, handle);
-        if (dead && !nv_rs_hmm_devmem_has_roots(devmem)) {
-            nv_rs_hmm_devmem_put(devmem);
-            nv_rs_uvm_devmem[i].devmem = NULL;
-        }
-    }
+    for (i = 0; i < NV_RS_UVM_DEVMEM_GPUS; i++)
+        nv_rs_uvm_hmm_slot_release(i);
     mutex_unlock(&nv_rs_uvm_devmem_mutex);
     nv_rs_rmapi_node_unlock();
 }
@@ -2230,9 +2300,10 @@ static void nv_rs_uvm_hmm_devmem_release(void)
 
 /* Before mmap_lock: the GPU's device memory and a free page of it (uvm_va_block_populate_pages_gpu: stock pre-allocates
  * the destination before migrate_vma_setup locks the source). A new 2 MiB root comes from the RM video allocator when
- * every root is full: its record is allocated first, so that once the video memory is, the root joins the device or
- * goes back under the same hold of the RM API lock, which also sees whether the GPU went meanwhile. Nothing held on
- * failure: the page keeps H3's path. */
+ * every root is full, after the emptied roots of the GPU's retired devices went back
+ * (nv_rs_uvm_hmm_dead_roots_release): its record is allocated first, so that once the video memory is, the root joins
+ * the device or goes back under the same hold of the RM API lock, which also sees whether the GPU went meanwhile.
+ * Nothing held on failure: the page keeps H3's path. */
 static void nv_rs_uvm_hmm_prealloc(struct nv_rs_uvm_deferred *d)
 {
     struct nv_rs_hmm_root *root;
@@ -2254,6 +2325,9 @@ static void nv_rs_uvm_hmm_prealloc(struct nv_rs_uvm_deferred *d)
             nv_rs_hmm_root_free(root);
             return;
         }
+        mutex_lock(&nv_rs_uvm_devmem_mutex);
+        nv_rs_uvm_hmm_dead_roots_release(d->gpu_id, d->devmem);
+        mutex_unlock(&nv_rs_uvm_devmem_mutex);
         err = nv_rs_hmm_devmem_dead(d->devmem) ? -ENODEV : nv_rs_uvm_hmm_vram_root_alloc(d->gpu_id, &offset, &handle);
         if (!err && nv_rs_hmm_devmem_add_root(d->devmem, root, offset, handle)) {
             nv_rs_uvm_hmm_vram_root_free(d->gpu_id, handle);
@@ -2308,17 +2382,17 @@ static bool nv_rs_uvm_hmm_retire_others(const struct nv_rs_hmm_block *block, u64
     return confirmed;
 }
 
-/* uvm_hmm_va_block_service_locked for the page, under mmap_lock: a page this block's GPU maps already stays in system
- * memory and H3 answers it; otherwise every other block's translation of it retired and confirmed
- * (nv_rs_uvm_hmm_retire_others; one that is not keeps the page in system memory, held there), the copy to the
- * pre-allocated device page, migrate_vma_pages, the device page linked to the block whether or not the GPU maps it,
- * the video page mapped on the GPU (nv_rs_uvm_hmm_resolved, which also
- * invalidates the TLB, so a system page H3 had mapped is no longer reached), and only then migrate_vma_finalize
- * (uvm_hmm_gpu_fault_finalize_and_map), so no GPU maps a released page. The RM API and UVM locks come before
- * mmap_lock, so they are only tried here (reports/hmm-rea §13.2): busy, the page is queued again. Nothing isolated, a
- * GPU that went (nv_rs_hmm_devmem_dead) or a failed copy leaves the page to H3's system mapping; a copy the GPU may
- * still complete keeps its source page and its destination's video memory (nv_rs_hmm_migrate_keep). Sets d->migrated
- * when the page was answered here. */
+/* uvm_hmm_va_block_service_locked for the page, under mmap_lock: a system page this block's GPU maps already stays in
+ * system memory and H3 answers it, while a device page of this block's (_SAME) is mapped again where it is; otherwise
+ * every other block's translation of it retired and confirmed (nv_rs_uvm_hmm_retire_others; one that is not keeps the
+ * page in system memory, held there), the copy to the pre-allocated device page, migrate_vma_pages, the device page
+ * linked to the block whether or not the GPU maps it, the video page mapped on the GPU (nv_rs_uvm_hmm_resolved, which
+ * also invalidates the TLB, so a system page H3 had mapped is no longer reached), and only then migrate_vma_finalize
+ * (uvm_hmm_gpu_fault_finalize_and_map), so no GPU maps a released page. The RM API and UVM locks come before mmap_lock,
+ * so they are only tried here (reports/hmm-rea §13.2): busy, the page is queued again. Nothing isolated, a GPU that
+ * went (nv_rs_hmm_devmem_dead) or a failed copy leaves the page to H3's system mapping; a copy the GPU may still
+ * complete keeps its source page and its destination's video memory (nv_rs_hmm_migrate_keep). Sets d->migrated when the
+ * page was answered here. */
 static void nv_rs_uvm_hmm_migrate(struct nv_rs_uvm_deferred *d, bool writable)
 {
     struct nv_rs_hmm_block *block = d->block;
@@ -2374,9 +2448,13 @@ static void nv_rs_uvm_hmm_migrate(struct nv_rs_uvm_deferred *d, bool writable)
     /* A translation that is not confirmed gone may still take a GPU write the copy would miss: the page stays in system
      * memory. This block's own GPU mapping of the system page (H3, perhaps with an invalidate still unconfirmed) is
      * not retired here: an unconfirmed retire would hold the page, and H3 does not map a held page, so the fault
-     * would fail; H3 answers it instead, mapping the page where it is. Another block's that is not confirmed is held
+     * would fail; H3 answers it instead, mapping the page where it is. A device page of this block (_SAME) is not
+     * copied: its own mapping (a video PTE, perhaps with an invalidate still unconfirmed) is written again below, as
+     * fill_dst_pfn's same_devmem case leaves the page where it is (uvm_hmm.c:2141-2149 [OGKM 615]); H3's
+     * hmm_range_fault would move it back to system memory instead. Another block's that is not confirmed is held
      * (not -EBUSY: a kept tree's never confirms). */
-    if (test_bit(page, block->mapped) || !nv_rs_uvm_hmm_retire_others(block, d->addr)) {
+    if ((what == NV_RS_HMM_MIGRATE_COPY && test_bit(page, block->mapped)) ||
+        !nv_rs_uvm_hmm_retire_others(block, d->addr)) {
         nv_rs_hmm_unlock();
         mutex_unlock(&nv_rs_uvm_lock);
         nv_rs_rmapi_node_unlock();
@@ -2499,7 +2577,10 @@ static void nv_rs_uvm_hmm_fault(struct nv_rs_uvm_deferred *d)
             return;
         }
     }
-    if (nv_rs_uvm_hmm_migration)
+    /* pageable.migrations_enabled: the module switch (stock's uvm_disable_sam_migration) and the VA space's opt-out
+     * (uvm_va_space_init_pageable_migrations_enabled); without it the page stays in system memory
+     * (uvm_hmm_must_use_sysmem, uvm_hmm.c:4027-4028) */
+    if (nv_rs_uvm_hmm_migration && d->migrations)
         nv_rs_uvm_hmm_prealloc(d);
     if (!mmap_read_trylock(d->mm)) {
         d->err = -EBUSY;
@@ -2873,6 +2954,124 @@ out:
  * faults), 0x4e (stock uvm_va_range_device_p2p.c:515 calls RM), 0x50 (flags == 1), and 0x52..0x55 (dma-buf) —
  * always acquire nv_rs_rmapi_node_lock up front.
  */
+/* errno_to_nv_status (uvm_common.c:81-147 [OGKM 615]) */
+static u32 nv_rs_uvm_errno_status(int err)
+{
+    switch (err < 0 ? -err : err) {
+    case 0:
+        return 0x00u; /* NV_OK */
+    case E2BIG:
+    case EINVAL:
+        return 0x1fu; /* NV_ERR_INVALID_ARGUMENT */
+    case EACCES:
+        return 0x1du; /* NV_ERR_INVALID_ACCESS_TYPE */
+    case EADDRINUSE:
+    case EADDRNOTAVAIL:
+        return 0x68u; /* NV_ERR_UVM_ADDRESS_IN_USE */
+    case EFAULT:
+        return 0x1eu; /* NV_ERR_INVALID_ADDRESS */
+    case EOVERFLOW:
+        return 0x5bu; /* NV_ERR_OUT_OF_RANGE */
+    case EINTR:
+    case EBUSY:
+    case EAGAIN:
+        return 0x03u; /* NV_ERR_BUSY_RETRY */
+    case ENXIO:
+    case ENODEV:
+        return 0x4bu; /* NV_ERR_MODULE_LOAD_FAILED */
+    case ENOMEM:
+        return 0x51u; /* NV_ERR_NO_MEMORY */
+    case EPERM:
+        return 0x1bu; /* NV_ERR_INSUFFICIENT_PERMISSIONS */
+    case ESRCH:
+        return 0x5eu; /* NV_ERR_PID_NOT_FOUND */
+    case ETIMEDOUT:
+        return 0x65u; /* NV_ERR_TIMEOUT */
+    case EEXIST:
+        return 0x17u; /* NV_ERR_IN_USE */
+    case ENOSYS:
+    case EOPNOTSUPP:
+        return 0x56u; /* NV_ERR_NOT_SUPPORTED */
+    case ENOENT:
+        return 0x53u; /* NV_ERR_NO_VALID_PATH */
+    case EIO:
+        return 0x60u; /* NV_ERR_RC_ERROR */
+    case ENODATA:
+        return 0x57u; /* NV_ERR_OBJECT_NOT_FOUND */
+    default:
+        return 0xffffu; /* NV_ERR_GENERIC */
+    }
+}
+
+/* UVM_MIGRATE_PARAMS (ioctl.rs route 0x33: 0x50 bytes, rmStatus at 0x48) */
+#define NV_RS_UVM_MIGRATE_PARAMS_SIZE 0x50
+#define NV_RS_UVM_MIGRATE_STATUS 0x48
+
+/* HMM H4f-1: the rest of uvm_api_migrate for a UVM_API_RANGE_TYPE_CDMM range (uvm_migrate.c:991-1031 [OGKM 615]), with
+ * neither the RM API node lock nor nv_rs_uvm_lock held: the mmap_lock comes first (uvm_va_space_mm.h's lock order),
+ * and a device page's migrate_to_ram takes the RM API node lock. The VA space's mm is retained as
+ * uvm_va_space_mm_or_current_retain_lock does it; then the type check's VMA half (uvm_is_valid_vma_range), and the
+ * migration (uvm_migrate's single HMM pass, uvm_hmm_migrate_ranges): to the CPU when the destination is the CPU or
+ * pageable migrations are off (uvm_migrate.c:992-995; nvidia_rs's pageable.migrations_enabled is uvm_hmm_migration).
+ * A GPU destination with migration on is not moved here yet: its VMAs get the same checks, without a page populated
+ * (a page already in the GPU's memory stays there), and its pages move at their first GPU fault until H4f-2 (stock
+ * divergence SD-172, which also lists what may change between the checks and this, and that the semaphore then
+ * signals the accepted request, not GPU residency). HMM migration is synchronous (uvm_hmm.c:3316-3318), so the
+ * semaphore of an asynchronous one is released after it, if it went well (uvm_migrate.c:1024-1031), and only in the
+ * pool allocation the ioctl checked (sema_serial, read before its locks went): a pool freed since gives
+ * NV_ERR_INVALID_ADDRESS, also when another one took its place. The status replaces the one the ioctl wrote. */
+static int nv_rs_uvm_hmm_migrate_api(struct nv_rs_uvm_handle *handle, u8 *buf, size_t size, bool to_gpu,
+                                     u64 sema_serial)
+{
+    struct mm_struct *mm;
+    u64 base, length, sema;
+    u32 flags, payload, st;
+    int err;
+
+    if (size < NV_RS_UVM_MIGRATE_PARAMS_SIZE)
+        return -EINVAL;
+    memcpy(&base, buf, sizeof(base));
+    memcpy(&length, buf + 8, sizeof(length));
+    memcpy(&flags, buf + 32, sizeof(flags));
+    memcpy(&sema, buf + 40, sizeof(sema));
+    memcpy(&payload, buf + 48, sizeof(payload));
+    mm = nv_rs_uvm_mm_retain(handle);
+    if (!mm) {
+        err = -EFAULT;
+    } else {
+        mmap_read_lock(mm);
+        if (!nv_rs_hmm_vma_range_valid(mm, base, length))
+            err = -EFAULT;
+        else if (!to_gpu || !nv_rs_uvm_hmm_migration)
+            err = nv_rs_hmm_make_resident_cpu(mm, base, length);
+        else
+            err = nv_rs_hmm_vma_eligible_range(mm, base, length);
+        mmap_read_unlock(mm);
+        nv_rs_uvm_mm_release(handle);
+    }
+    st = nv_rs_uvm_errno_status(err);
+    /* UVM_MIGRATE_FLAG_ASYNC is bit 0 */
+    if (st == 0 && (flags & 1) && sema) {
+        mutex_lock(&nv_rs_uvm_lock);
+        st = nv_rs_uvm_file_semaphore_release(handle->state, sema, payload, sema_serial);
+        mutex_unlock(&nv_rs_uvm_lock);
+    }
+    memcpy(buf + NV_RS_UVM_MIGRATE_STATUS, &st, sizeof(st));
+    return 0;
+}
+
+/* Under nv_rs_uvm_lock, before the ioctl drops it: which pool allocation holds the semaphore (semaphoreAddress at 0x28)
+ * of a deferred pageable UVM_MIGRATE, for nv_rs_uvm_hmm_migrate_api's release; 0 without one. */
+static u64 nv_rs_uvm_hmm_migrate_serial(struct nv_rs_uvm_handle *handle, const u8 *buf, size_t size)
+{
+    u64 sema;
+
+    if (size < NV_RS_UVM_MIGRATE_PARAMS_SIZE)
+        return 0;
+    memcpy(&sema, buf + 40, sizeof(sema));
+    return sema ? nv_rs_uvm_file_semaphore_serial(handle->state, sema) : 0;
+}
+
 static bool nv_rs_uvm_cmd_needs_rm_lock(unsigned int cmd, const u8 *buf, size_t size)
 {
     switch (cmd) {
@@ -2977,6 +3176,7 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
     u8 stack_buf[128];
     u8 *buf = NULL;
     int route, rc = 0;
+    u64 sema_serial = 0;
     struct nv_rs_external_map_diagnostic diagnostic = { 0 };
 
     if (!handle)
@@ -3062,6 +3262,9 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
         handle->mm = current->mm;
         register_mm = nv_rs_uvm_file_pageable_access(handle->state) ? current->mm : NULL;
     }
+    /* the pool allocation a deferred pageable UVM_MIGRATE checked its semaphore in */
+    if (rc == NV_RS_UVM_PAGEABLE_MIGRATE_CPU || rc == NV_RS_UVM_PAGEABLE_MIGRATE_GPU)
+        sema_serial = nv_rs_uvm_hmm_migrate_serial(handle, buf, size);
     /* Resolve the per-file layout under the lock, then read the final status after tools copy. */
     log_runtime = nv_rs_runtime_engines();
     if (log_runtime)
@@ -3090,6 +3293,9 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
     /* the tools commands that move data through user memory finish here, outside both locks */
     if (rc == 0)
         rc = nv_rs_uvm_file_tools_copy(handle->state, cmd, buf, size);
+    /* and a UVM_MIGRATE over pageable memory, which takes the mmap_lock */
+    if (rc == NV_RS_UVM_PAGEABLE_MIGRATE_CPU || rc == NV_RS_UVM_PAGEABLE_MIGRATE_GPU)
+        rc = nv_rs_uvm_hmm_migrate_api(handle, buf, size, rc == NV_RS_UVM_PAGEABLE_MIGRATE_GPU, sema_serial);
     if (log_runtime) {
         u32 rm_st = 0;
         if (have_status)
@@ -3132,10 +3338,23 @@ out_interrupted:
     return -ERESTARTSYS;
 }
 
+/* Enters the gate (entry_gate.h) around the ioctl; .release below does the same. .mmap runs under mmap_lock and .open
+ * under misc_mtx, where nobody may sleep for the gate; .open sets up host memory only. */
+static long nv_rs_uvm_ioctl_entry(struct file *file, unsigned int cmd, unsigned long arg)
+{
+    long result = nv_rs_gate_enter();
+
+    if (result)
+        return result;
+    result = nv_rs_uvm_ioctl(file, cmd, arg);
+    nv_rs_gate_exit();
+    return result;
+}
+
 #ifdef CONFIG_COMPAT
 static long nv_rs_uvm_compat_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
-    return nv_rs_uvm_ioctl(file, cmd, (unsigned long)compat_ptr(arg));
+    return nv_rs_uvm_ioctl_entry(file, cmd, (unsigned long)compat_ptr(arg));
 }
 #endif
 
@@ -3513,12 +3732,22 @@ static int nv_rs_uvm_mmap(struct file *file, struct vm_area_struct *vma)
     return rc;
 }
 
+static int nv_rs_uvm_release_entry(struct inode *inode, struct file *file)
+{
+    int result;
+
+    nv_rs_gate_enter_release();
+    result = nv_rs_uvm_release(inode, file);
+    nv_rs_gate_exit();
+    return result;
+}
+
 static const struct file_operations nv_rs_uvm_fops = {
     .owner = THIS_MODULE,
     .open = nv_rs_uvm_open,
-    .release = nv_rs_uvm_release,
+    .release = nv_rs_uvm_release_entry,
     .mmap = nv_rs_uvm_mmap,
-    .unlocked_ioctl = nv_rs_uvm_ioctl,
+    .unlocked_ioctl = nv_rs_uvm_ioctl_entry,
 #ifdef CONFIG_COMPAT
     .compat_ioctl = nv_rs_uvm_compat_ioctl,
 #endif

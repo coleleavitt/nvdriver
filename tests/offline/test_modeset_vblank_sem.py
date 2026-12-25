@@ -2,10 +2,15 @@
 
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT / "tests/vm") not in sys.path:
+    sys.path.insert(0, str(ROOT / "tests/vm"))
+from cc_helper import cc_cmd, run_probe  # noqa: E402
+
 MODESET_C = ROOT / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
 
 
@@ -71,8 +76,8 @@ int main(void)
 """
         with tempfile.TemporaryDirectory() as tmp:
             exe = str(Path(tmp) / "t")
-            subprocess.run(["cc", "-Wall", "-Werror", "-x", "c", "-", "-o", exe], input=code, text=True, check=True)
-            subprocess.run([exe], check=True)
+            subprocess.run([*cc_cmd(), "-Wall", "-Werror", "-x", "c", "-", "-o", exe], input=code, text=True, check=True)
+            run_probe(exe, "vblank_sem_sysmem_prot", cwd=tmp)
 
     def test_enable_disable_handle_ownership_and_stock_validate(self) -> None:
         source = MODESET_C.read_text(encoding="utf-8")
@@ -609,12 +614,12 @@ int main(void)
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "test_vblank_sem"
             subprocess.run(
-                ["cc", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
+                [*cc_cmd(), "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
                 input=harness,
                 text=True,
                 check=True,
             )
-            subprocess.run([str(exe)], check=True)
+            run_probe(exe, "vblank_sem_lifecycle", cwd=tmp)
 
 
 if __name__ == "__main__":

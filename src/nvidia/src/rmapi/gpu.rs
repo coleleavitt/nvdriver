@@ -2964,9 +2964,6 @@ pub struct GpuProps {
     pub rc_clean_err_hist: [u8; 2],
     /// `perf+0x337`: stateful perf flag (`0x2080a030` `_nv058385rm` / `0x2080a031` `_nv058522rm`).
     pub perf_flag_337: bool,
-    /// Latest Xid 31 MMU fault status (`_nv041130rm` -> `0x83de030c` `mmuFaultInfo`).
-    pub last_mmu_fault_valid: bool,
-    pub last_mmu_fault_info: u32,
     /// Per-GPU HWPM & SM debugger (`0x83de`/`0x83df`/`0xb0cc`) state.
     pub hwpm: crate::gpu::hwpm::HwpmState,
     /// Compact live InfoROM cache populated from SPI/PROM (`inforom_spi`).
@@ -3013,8 +3010,6 @@ impl GpuProps {
             unlock_nvenc_sessions: true,
             rc_clean_err_hist: [0; 2],
             perf_flag_337: false,
-            last_mmu_fault_valid: false,
-            last_mmu_fault_info: 0,
             hwpm: crate::gpu::hwpm::HwpmState::new(),
             inforom_valid: false,
             inforom_obd_valid: false,
@@ -3416,12 +3411,32 @@ impl GpuFacts {
         )?;
         (!profile.id.is_kepler()).then_some(profile)
     }
-    /// The voltage a GV100's settled rail PWM is set to, 0 (hwmon shows none) without one.
-    pub fn gv100_rail_pwm_uv(&self, rd: impl Fn(u64) -> u32) -> Option<u32> {
-        let scale = crate::gpu::pmu_volt::PwmVoltScale::STANDARD;
-        let settled = || scale.decode_sample(rd(0x2_0340), rd(0x2_0344)).settled();
-        self.is_gv100()
-            .then(|| settled().map_or(0, |pwm| pwm.rail_uv))
+    /// Stores the rail voltage: the one the PMU confirmed, else what the rail PWM is set to.
+    /// GV100 images have no table for `vbios_volt_pwm`, and its PWM needs none. A chip without a
+    /// PWM to read keeps its value.
+    ///
+    /// Without a settled PWM it stores 0, unknown, which leaves the voltage out of the hwmon
+    /// sample. Returns whether the PWM gave no valid setting at all; hwmon then has to drop its
+    /// older reading at once. While a new setting is only pending, the rail is still at the older
+    /// one, which may stay readable until it expires.
+    #[must_use]
+    pub fn update_live_volt_uv(&mut self, confirmed: Option<u32>, rd: impl Fn(u64) -> u32) -> bool {
+        use crate::gpu::pmu_volt::{PwmVoltScale, VidPwmSample};
+        let uv = if let Some(uv) = confirmed.filter(|uv| (500_000..=1_500_000).contains(uv)) {
+            Some(uv)
+        } else if let Some(vp) = self.vbios_volt_pwm {
+            vp.live_volt_uv(rd)
+        } else if self.is_gv100() {
+            match PwmVoltScale::STANDARD.decode_sample(rd(0x2_0340), rd(0x2_0344)) {
+                VidPwmSample::Settled(pwm) => Some(pwm.rail_uv),
+                VidPwmSample::Pending(_) => Some(0),
+                VidPwmSample::Invalid => None,
+            }
+        } else {
+            return false;
+        };
+        self.live_volt_uv = uv.unwrap_or(0);
+        uv.is_none()
     }
     /// The chip the commands of this module were established for (`GV100`, `0x140:0`).
     pub fn is_gv100(&self) -> bool {
@@ -3595,8 +3610,9 @@ impl GpuFacts {
     fn gv100_fb_ecc_on(&self) -> Option<bool> {
         (self.is_physical() && self.is_gv100()).then(|| self.ecc_units_enabled() == Some(true))
     }
-    /// What stock answers to `0x2080b402` on a GV100 for a unit, a location and a sublocation [D], for units 0 to 31 also
-    /// [O]. `_nv057610rm` picks the handler by the unit. The two ECC tests come before the test of the place.
+    /// What stock answers to `0x2080b402` on a GV100 for a unit, a location and a sublocation [D], for units 0 to 39 also
+    /// [O]. `_nv057610rm` picks the handler by the unit. The two ECC tests come before the test of the place. Without an
+    /// Nvlink object stock faults for units 0x20 to 0x23 (stock divergence SD-159).
     fn gv100_ecc_place(&self, fb_ecc_on: bool, unit: u32, loc: u32, subloc: u32) -> NvStatus {
         let exists = match unit {
             // `_nv044862rm`: the L2 slices of each LTC, and the two halves of each enabled FBPA. Past the last FBPA
@@ -3708,6 +3724,19 @@ impl GpuFacts {
     /// for pre-GSP GPUs whose `DisplayFuse` confirmed display hardware is present.
     pub fn allows_display_rm_objects(&self) -> bool {
         self.uses_gsp_rm() || self.display_fuse.is_some_and(|fuse| fuse.display_present())
+    }
+    /// Whether stock gives this board virtual heads in place of a display engine (`_nv030928rm`). It decides by a list of
+    /// PCI ids (`_nv030279rm`), here the GV100 part: Tesla V100 boards, but no TITAN V and no Quadro GV100. The display
+    /// fuse must say that there is no display engine; one that was not read, or reads as a fault, says nothing.
+    fn has_virtual_heads(&self) -> bool {
+        let device = self.pci_device_id >> 16;
+        let subsystem = self.pci_subsystem_id >> 16;
+        self.is_gv100()
+            && self.display_fuse.is_some_and(|fuse| {
+                !crate::gpu::bar0_poll::is_pri_fault_word(fuse.fuse) && fuse.fuse & 1 != 0
+            })
+            && (matches!(device, 0x1db1 | 0x1db3..=0x1db6)
+                || (device, subsystem) == (0x1df6, 0x13d6))
     }
     /// Architecture `DisplayProfile` for this GPU, when `boot0` resolves to a known family.
     pub fn display_profile(&self) -> Option<crate::gpu::display::DisplayProfile> {
@@ -6164,7 +6193,8 @@ pub struct Entry {
     /// The selected default VA space has the geometry of `VaSpace::DEVICE_DEFAULT`.
     /// Retrying page-table allocations in system memory changes placement only.
     pub default_va_geometry: bool,
-    /// `0x2` (`NV01_CONTEXT_DMA`) byte offset and limit within the backing memory object.
+    /// `0x2` (`NV01_CONTEXT_DMA`) byte offset and limit within the backing memory object. A debugger
+    /// session (0x83de) keeps the `channel::Object::serial` of its target in `dma_offset`, 0 for none.
     pub dma_offset: u64,
     pub dma_limit: u64,
     /// Device default VA space root page directory (for split-VAS GSP-RM `hVASpace == 0`).
@@ -12563,8 +12593,22 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 st
             }
+            // `ksmdbgssnConstruct_IMPL`: `hAppClient` (+4, 0 = the caller's client), `hClass3dObject` (+8).
+            CLASS_DEBUGGER => {
+                let app = match crate::le::u32(params, 4) {
+                    0 => object.client,
+                    app => app,
+                };
+                let target = self.classes.channels.object(app, crate::le::u32(params, 8));
+                let st = self.child(object, Kind::BinaryApi);
+                if st == status::OK
+                    && let Some(entry) = self.classes.find_mut(object.client, object.handle)
+                {
+                    entry.dma_offset = target.map_or(0, |target| target.serial);
+                }
+                st
+            }
             CLASS_BINARY_API
-            | CLASS_DEBUGGER
             | CLASS_DEBUGGER_V2
             | CLASS_GF100_PROFILER
             | CLASS_MAXWELL_PROFILER
@@ -14332,16 +14376,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     return status::OK;
                 }
                 clear(&mut params[8..0x12c8]);
-                if gpu.props.last_mmu_fault_valid {
-                    let info = gpu.props.last_mmu_fault_info;
-                    put(params, 0x12c8, info);
-                    put(params, 0x12cc, 1);
-                    put(params, 0x12d0, info);
-                } else {
-                    put(params, 0x12c8, 0);
-                    put(params, 0x12cc, 0);
-                    put(params, 0x12d0, 0);
-                }
+                // Stock keeps the MMU fault in the graphics context of the debugged object
+                // (`_nv041130rm`), so a fault of another context is not reported here. It ends the
+                // session with that object (`dbgSessionRemoveDependency_IMPL`): no fault after that.
+                let group = self.classes.channels.group_of_object(entry.dma_offset);
+                let fault = group.and_then(|group| group.mmu_fault);
+                let info = fault.unwrap_or(0);
+                put(params, 0x12c8, info);
+                put(params, 0x12cc, u32::from(fault.is_some()));
+                put(params, 0x12d0, info);
                 status::OK
             }
             CMD_GPU_ECC_STATUS => {
@@ -14395,6 +14438,19 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     }
                 }
                 status::OK
+            }
+            // 0x20803050 `_nv057753rm`: the error counters of the links. 580 layout only.
+            ctrl_ext3::CMD_NVLINK_3050
+                if entry.kind == Kind::Subdevice
+                    && gpu.is_gv100()
+                    && params.len() == crate::rmapi::providers::nvlink::COUNTERS_PARAMS =>
+            {
+                let links = gpu.nvlink_links;
+                crate::rmapi::providers::nvlink::counters_gv100(
+                    |link| links.get(link).is_some_and(|l| l.active),
+                    |register| self.engine.read_bar0(entry.gpu_id, register),
+                    params,
+                )
             }
             // 0x20803001 `_nv057428rm` -> Subdevice+0x1d0 (`_nv057429rm` on PF_MONOLITHIC,
             // `_nv006046rm`) -> `_nv047202rm` [A]: no KernelNvlink child, no link masks.
@@ -15759,6 +15815,12 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     super::dispatch_extended(method_id, params).unwrap_or(status::NOT_SUPPORTED)
                 }
             },
+            // `_nv057526rm`: the clock steps behind `nvidia-smi -q -d SUPPORTED_CLOCKS`.
+            ctrl_ext7::CMD_SUBDEV_901A if gpu.is_gv100() => {
+                super::gv100_clock_steps::reply(gpu.vbios_clocks, params)
+            }
+            // `nvidia-smi -ac`: nothing here applies such a clock (stock divergence SD-158).
+            ctrl_ext2::CMD_PERF_E0_E0A6 if gpu.is_gv100() => status::NOT_SUPPORTED,
             // `_nv058407rm` (`0x2080a034`, 20 bytes): the VBIOS PERF TEST SPEC record.
             ctrl_ext::CMD_PERF_GET_INFO_A034 => {
                 ctrl_ext::perf_get_info_a034(params, gpu.perf_test_spec.as_ref())
@@ -16134,6 +16196,16 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 gpu.vbios_volt3x_built,
                 gpu.volt_legacy_block.as_ref(),
             ),
+            // `_nv017863rm` and `_nv017864rm`: is a virtual head active, and is there one. Only a vGPU makes a head
+            // active, and nvdriver runs none.
+            ctrl_ext8::CMD_SUBBIN_0110 if gpu.has_virtual_heads() && params.len() == 1 => {
+                params[0] = 0;
+                status::OK
+            }
+            ctrl_ext8::CMD_SUBBIN_0111 if gpu.has_virtual_heads() && params.len() == 4 => {
+                put(params, 0, 1);
+                status::OK
+            }
             // `_nv058610rm` (`0x2080a709`, 8 bytes): GPU+0x6b40 as the HAL sets it at PreInit.
             ctrl_ext::CMD_LPWR_GET_FEATURE_A709 => {
                 let [architecture, implementation, _] = gpu.arch();

@@ -5,6 +5,11 @@ import subprocess
 import tempfile
 import unittest
 
+if __package__:
+    from .cc_helper import cc_cmd, run_probe
+else:
+    from cc_helper import cc_cmd, run_probe
+
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURE = r'''
 #include <assert.h>
@@ -338,9 +343,9 @@ class DesktopOutputRouteTests(unittest.TestCase):
     def test_selects_connected_encoder_crtc_and_primary_plane(self):
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "probe"
-            subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o", probe],
+            subprocess.run([*cc_cmd(), "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o", str(probe)],
                            input=FIXTURE, text=True, cwd=ROOT, check=True)
-            subprocess.run([probe], cwd=tmp, check=True, capture_output=True, text=True)
+            run_probe(probe, "desktop_output_route", cwd=tmp, capture_output=True, text=True)
 
 
 if __name__ == "__main__":

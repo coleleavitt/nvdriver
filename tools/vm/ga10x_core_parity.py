@@ -9,7 +9,8 @@ run_vfio_guest.py guests default to the guest's /usr/lib/x86_64-linux-gnu and /u
 and checks, against whichever driver owns the GPU:
 
   nvml_*      NVML identity/PCI/PCIe/memory/clocks/pstate/util/fan/thermal/power
-              telemetry plus SetPowerManagementLimit round trip (original restored)
+              telemetry plus SetPowerManagementLimit round trip (original restored;
+              opt-in via --allow-power-limit-test or GA10X_ALLOW_POWER_LIMIT_TEST=1)
   cuda_*      vec_add + FP64/INT32 + warp shuffle, pinned memory + multi-stream +
               events, stream-ordered alloc, managed memory + advise + prefetch,
               CUDA graph capture/replay/update, VMM, cross-process IPC (memory + event)
@@ -23,7 +24,8 @@ Prints GA10X_CORE_PARITY_PASS and exits 0 only if no non-optional check FAILs an
 requested lane ran: the power-limit opt-in (flag or GA10X_ALLOW_POWER_LIMIT_TEST=1) needs a power PASS.
 Suspend/resume lanes (pm_test, rtcwake, RAM staging) were removed from this suite and live on a separate branch.
 SKIP means a check did not run: the capability is absent (NOT_SUPPORTED, missing symbol) or
-an opt-in is off (the power-limit round trip needs GA10X_ALLOW_POWER_LIMIT_TEST=1). A SKIP is not a PASS.
+an opt-in is off (the power-limit round trip needs --allow-power-limit-test or
+GA10X_ALLOW_POWER_LIMIT_TEST=1). A SKIP is not a PASS.
 """
 import argparse
 import array
@@ -467,7 +469,7 @@ def check_streams_pinned(g):
         return f"{S} streams, event_ms={ms.value:.3f}"
     finally:
         cleanup_errors = []
-        for st in ([final] if final is not None else []) + streams:
+        for st in ([final] if final is not None and final.value else []) + streams:
             _cleanup_cuda(cleanup_errors, c, "cuStreamSynchronize", st)
             _cleanup_cuda(cleanup_errors, c, "cuStreamDestroy_v2", st)
         for ev in evs:
@@ -662,7 +664,7 @@ def check_graph(g):
         return note
     finally:
         errs = []
-        if st is not None:
+        if st is not None and st.value:
             _cleanup_cuda(errs, c, "cuStreamSynchronize", st)
         if ex is not None and ex.value:
             _cleanup_cuda(errs, c, "cuGraphExecDestroy", ex)

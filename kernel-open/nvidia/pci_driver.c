@@ -18,6 +18,7 @@
 #include "dmabuf_p2p.h"
 #include "pci_adapter.h"
 #include "pci_driver.h"
+#include "entry_gate.h"
 #include "platform_driver.h"
 #include "sriov_reveal.h"
 #include "gpu_owner.h"
@@ -347,6 +348,9 @@ static void nv_rs_sriov_disable_work_fn(struct work_struct *work)
 static void nv_rs_remove(struct pci_dev *pdev)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
+
+    /* A GPU unplugged during system sleep gets no resume callback: without this its closed gate would never open. */
+    nv_rs_gate_open(&pdev->dev);
     if (!owner) return;
 #ifdef CONFIG_PM
     if (nv_rs_rtd3_active()) {
@@ -901,6 +905,9 @@ static int nv_rs_pm_do_resume(struct device *dev)
     return 0;
 }
 
+/* nv_rs_gate_timeouts() when the devices were prepared for the current sleep attempt. */
+static unsigned int nv_rs_pm_gate_timeouts;
+
 #ifdef CONFIG_PM_SLEEP
 static int nv_rs_pmops_prepare(struct device *dev)
 {
@@ -908,6 +915,8 @@ static int nv_rs_pmops_prepare(struct device *dev)
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
     void *gpu;
 
+    /* every device is prepared, one after another, before the first one suspends */
+    nv_rs_pm_gate_timeouts = nv_rs_gate_timeouts();
     if (!owner)
         return 1;
     gpu = nv_rs_gpu_owner_state(owner);
@@ -999,6 +1008,17 @@ static int nv_rs_pm_wake_saved(struct device *dev, struct pci_dev *pdev, struct 
     return nv_rs_pm_do_resume(dev) ? -EIO : 0;
 }
 
+/* The entry gate opens once the GPU is back. If it is not, the gate stays closed until nv_rs_pm_quiesce() has tried again:
+ * calls wait for that instead of finding no GPU. */
+static int nv_rs_pm_resume_saved(struct device *dev, struct pci_dev *pdev, struct nv_rs_gpu_owner *owner)
+{
+    int error = nv_rs_pm_wake_saved(dev, pdev, owner, false);
+
+    if (!error)
+        nv_rs_gate_open(dev);
+    return error;
+}
+
 /* Around a suspend, while the programs are not frozen: before it, lets their GPU work end; after it, gives them the GPU
  * back in case the suspend stopped before the GPU's turn. The kernel does not tell yet which suspend it will be, so this
  * also runs before one that leaves the GPU powered (s2idle_keep_gpu). */
@@ -1016,12 +1036,14 @@ static int nv_rs_pm_quiesce(struct device *dev, void *prepare)
         /* A failed restore whose teardown was refused, because a diagnostic open held the GPU: once more after that. If it
          * is refused again, the next sleep tears the GPU down. */
         if (!nv_rs_ga10x_sleep_end(gpu_id) &&
-            (!nv_rs_gpu_owner_wait_diagnostic_open(owner, 5000) ||
+            (nv_rs_gate_close(dev, NV_RS_GATE_DRAIN_MS) || !nv_rs_gpu_owner_wait_diagnostic_open(owner, 5000) ||
              nv_rs_pm_do_suspend(dev, NV_RS_PM_ACTION_STANDBY) || nv_rs_pm_do_resume(dev)))
             dev_err(dev, "the GPU was not restarted: the programs that use it stay blocked\n");
     } else if (owner && nv_rs_pm_can_save(pdev, owner) && !nv_rs_ga10x_sleep_quiesce(gpu_id)) {
         dev_warn(dev, "the GPU did not get idle: a sleep that powers it off ends the programs that use it\n");
     }
+    if (!prepare)
+        nv_rs_gate_open(dev);
     device_unlock(dev);
     return 0;
 }
@@ -1039,24 +1061,56 @@ static int nv_rs_pm_notify(struct notifier_block *block, unsigned long event, vo
 
 static struct notifier_block nv_rs_pm_notifier = { .notifier_call = nv_rs_pm_notify };
 
-static int nv_rs_pmops_suspend(struct device *dev)
+/* System sleep closes the entry gate from here until the resume, as stock holds nv_system_pm_lock for writing (with a
+ * bounded wait: stock divergence SD-39). The callbacks run after user tasks are frozen: closing it earlier (a PM
+ * notifier) could leave a task asleep at the gate that another one waits for uninterruptibly, and the freezer would
+ * give up. */
+static int nv_rs_pm_system_suspend(struct device *dev, u32 action)
 {
     struct pci_dev *pdev = to_pci_dev(dev);
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
+    int error = nv_rs_gate_close(dev, NV_RS_GATE_DRAIN_MS);
 
-    /* With its state saved here, the PCI core leaves the device and its bridge in D0. */
-    if (owner && nv_rs_pm_stays_on(pdev, owner) && pci_save_state(pdev) == 0) {
+    if (error) {
+        dev_warn(dev, "system sleep refused: a call into the driver did not finish in %u ms (%d)\n",
+                 NV_RS_GATE_DRAIN_MS, error);
+        return error;
+    }
+    /* Another GPU suspending in parallel gave up, so the machine stays awake: keep the programs' work on this one. */
+    if (nv_rs_gate_timeouts() != nv_rs_pm_gate_timeouts) {
+        nv_rs_gate_open(dev);
+        dev_warn(dev, "system sleep refused: it was refused for another GPU\n");
+        return -EBUSY;
+    }
+    /* With its state saved here, the PCI core leaves the device and its bridge in D0. The gate stays closed meanwhile. */
+    if (action == NV_RS_PM_ACTION_STANDBY && owner && nv_rs_pm_stays_on(pdev, owner) && pci_save_state(pdev) == 0) {
         dev_info(dev, "a CUDA program uses the GPU: it stays powered during suspend-to-idle\n");
         return 0;
     }
-    if (owner && nv_rs_pm_saved(pdev, owner)) {
-        int error = nv_rs_pm_enter_d3hot(pdev, false);
-
+    if (action == NV_RS_PM_ACTION_STANDBY && owner && nv_rs_pm_saved(pdev, owner)) {
+        error = nv_rs_pm_enter_d3hot(pdev, false);
         if (error)
-            (void)nv_rs_pm_wake_saved(dev, pdev, owner, false);
+            (void)nv_rs_pm_resume_saved(dev, pdev, owner);
         return error;
     }
-    return nv_rs_pm_do_suspend(dev, NV_RS_PM_ACTION_STANDBY);
+    error = nv_rs_pm_do_suspend(dev, action);
+    if (error)
+        nv_rs_gate_open(dev);
+    return error;
+}
+
+/* Opens the gate whatever the resume returns: the calls then find the GPU as it is, instead of sleeping for ever. */
+static int nv_rs_pm_system_resume(struct device *dev)
+{
+    int error = nv_rs_pm_do_resume(dev);
+
+    nv_rs_gate_open(dev);
+    return error ? -EIO : 0;
+}
+
+static int nv_rs_pmops_suspend(struct device *dev)
+{
+    return nv_rs_pm_system_suspend(dev, NV_RS_PM_ACTION_STANDBY);
 }
 
 static int nv_rs_pmops_resume(struct device *dev)
@@ -1065,25 +1119,28 @@ static int nv_rs_pmops_resume(struct device *dev)
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
 
     if (owner && nv_rs_ga10x_asleep(nv_rs_pdev_gpu_id(pdev)))
-        return nv_rs_pm_wake_saved(dev, pdev, owner, false);
+        return nv_rs_pm_resume_saved(dev, pdev, owner);
     /* A GPU that stayed on needs no resume, unless it was lost meanwhile: then it ends as in a suspend. */
     if (owner && !nv_rs_gpu_pm_is_suspended(nv_rs_gpu_owner_state(owner)) &&
         nv_rs_gpu_owner_runtime_active(owner) && !nv_rs_pm_session_alive(pdev, owner)) {
         dev_err(dev, "the GPU did not stay powered during suspend-to-idle\n");
-        if (nv_rs_pm_do_suspend(dev, NV_RS_PM_ACTION_STANDBY))
+        if (nv_rs_pm_do_suspend(dev, NV_RS_PM_ACTION_STANDBY)) {
+            nv_rs_gate_open(dev);
             return -EIO;
+        }
     }
-    return nv_rs_pm_do_resume(dev) ? -EIO : 0;
+    return nv_rs_pm_system_resume(dev);
 }
 
 static int nv_rs_pmops_freeze(struct device *dev)
 {
-    return nv_rs_pm_do_suspend(dev, NV_RS_PM_ACTION_HIBERNATE);
+    return nv_rs_pm_system_suspend(dev, NV_RS_PM_ACTION_HIBERNATE);
 }
 
 static int nv_rs_pmops_thaw(struct device *dev)
 {
-    (void)dev;
+    /* the image is made; a hibernation that fails from here on gets no other callback before user tasks run */
+    nv_rs_gate_open(dev);
     return 0;
 }
 
@@ -1095,7 +1152,7 @@ static int nv_rs_pmops_poweroff(struct device *dev)
 
 static int nv_rs_pmops_restore(struct device *dev)
 {
-    return nv_rs_pm_do_resume(dev) ? -EIO : 0;
+    return nv_rs_pm_system_resume(dev);
 }
 
 static int nv_rs_pmops_runtime_resume(struct device *dev);

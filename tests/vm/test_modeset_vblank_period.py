@@ -6,6 +6,11 @@ import subprocess
 import tempfile
 import unittest
 
+if __package__:
+    from .cc_helper import cc_cmd, run_probe
+else:
+    from cc_helper import cc_cmd, run_probe
+
 SOURCE = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
 
 MOCK = r"""
@@ -186,12 +191,19 @@ class VblankPeriodTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "period"
             for flags in ([], ["-DNV_RS_HAVE_HRTIMER_SETUP"]):
-                subprocess.run(["cc", "-Wall", "-Werror", *flags, "-x", "c", "-", "-o", probe],
+                subprocess.run([*cc_cmd(), "-Wall", "-Werror", *flags, "-x", "c", "-", "-o", str(probe)],
                                input=program, text=True, check=True)
-                subprocess.run([probe], check=True)
+                case = f"modeset_vblank_period{''.join(flags)}"
+                run_probe(probe, case, cwd=tmp)
 
             def run(*args):
-                return int(subprocess.check_output([probe, *map(str, args)]))
+                try:
+                    out = subprocess.check_output([str(probe), *map(str, args)], cwd=tmp, timeout=15)
+                except subprocess.TimeoutExpired as exc:
+                    raise AssertionError(
+                        f"modeset_vblank_period({', '.join(map(str, args))}) probe timed out after 15s"
+                    ) from exc
+                return int(out)
 
             # CTA VIC 32, 33, 16, 5, 63, 1, plus double-scan and sub-tick periods.
             modes = [(2750, 1125, 74250, 0, 24), (2640, 1125, 74250, 0, 25),

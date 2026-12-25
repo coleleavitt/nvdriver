@@ -415,6 +415,66 @@ everywhere and `hmm_migrate_check` timed out. No oops, taint unchanged. Migratio
   them back, as the AD102 run; the same with `uvm_hmm_migration=0` for no video memory. This is also the first CE
   `memcopy` push on `uvm_kchan` on Turing (its CE class `TURING_DMA_COPY_A` has no PLC bit).
 
+## 14. H4, second part: `UVM_MIGRATE` on pageable memory (plan, 2026-12-24)
+
+§6 gives H4 three parts: device-private pages, `migrate_vma_*`, and `UVM_MIGRATE` on HMM ranges. §13 (#2537) did the
+first two for a GPU fault. This section covers the third: `cudaMemPrefetchAsync` on `malloc()` memory, which libcuda
+sends as `UVM_MIGRATE` over a range that no UVM VA range covers. Today `VaSpace::migrate` refuses such a range with
+`NV_ERR_INVALID_ADDRESS` (it accepts only `is_managed_range`). Stock 615 accepts it and migrates. That is a parity gap
+even with `uvm_hmm_migration=0`.
+
+### 14.1 What stock does ([S] OGKM 615.71.09 `kernel-open/nvidia-uvm/`)
+
+- **Range type.** `uvm_api_migrate` (`uvm_migrate.c:839-1066`) takes the mm (`uvm_va_space_mm_or_current_retain_lock`)
+  before the VA space lock and asks `uvm_api_range_type_check` (`uvm_policy.c:60-104`). A range that overlaps no VA
+  range is `UVM_API_RANGE_TYPE_CDMM` when `pageable.access_enabled`, an mm, `uvm_is_valid_vma_range` (VMAs cover it
+  without a hole, `uvm_policy.c:40-58`) and `pageable.cdmm_enabled` all hold. `cdmm_enabled` is set at VA-space
+  creation (`uvm_va_space.c:318`) and at the first GPU's registration becomes `!gpu->mem_info.numa.enabled`
+  (`uvm_va_space.c:845`): true for every discrete GPU nvidia_rs drives. Otherwise `INVALID`. ATS (`NUMA`) is not
+  reached on x86 without ATS.
+- **Destination.** For `CDMM` with a GPU destination and `!pageable.migrations_enabled`, the destination becomes the
+  CPU (`uvm_migrate.c:992-995`). `migrations_enabled` is on with pageable access unless `uvm_disable_sam_migration` or
+  `UVM_INIT_FLAGS_DISABLE_PAGEABLE_MIGRATIONS` (`uvm_va_space.c:205-217`). The other checks (`INVALID_DEVICE` without a
+  GPU VA space, `OUT_OF_RANGE`, semaphore checks) come before the type check and are the managed path's.
+- **Walk.** `uvm_migrate` with `first_managed_range == NULL` does one pass (`uvm_migrate.c:649-652`).
+  `uvm_hmm_migrate_ranges` (`uvm_hmm.c:3464-3510`) creates or finds the HMM block of each address
+  (`hmm_va_block_find_create`, a block per 2 MiB, clipped to the VMA) and calls `hmm_migrate_range` ->
+  `uvm_va_block_migrate_locked` (`uvm_migrate.c:199-275`) -> `uvm_hmm_va_block_migrate_locked`
+  (`uvm_hmm.c:3319-3462`):
+  - GPU destination and `uvm_hmm_must_use_sysmem` -> `hmm_make_resident_cpu`.
+  - GPU destination: pre-allocate the GPU pages, `migrate_vma_setup` (`SELECT_SYSTEM | DEVICE_PRIVATE |
+    DEVICE_COHERENT`), copy, `migrate_vma_pages`, finalize; a page that is already this GPU's device page is only
+    mapped (`same_devmem`).
+  - CPU destination: `migrate_vma_setup` with `SELECT_DEVICE_PRIVATE | DEVICE_COHERENT` moves device pages back
+    (copy); pages that are not resident anywhere are faulted in by `hmm_make_resident_cpu` (`hmm_range_fault` with
+    `HMM_PFN_REQ_FAULT`, `| REQ_WRITE` on a `VM_WRITE` VMA, `uvm_hmm.c:2479-2549`).
+  - `migrate_vma_setup` failing (file-backed, `VM_SPECIAL`) -> `hmm_make_resident_cpu`.
+  - Mode `MAKE_RESIDENT_AND_MAP` (a GPU destination always, the CPU unless `SKIP_CPU_MAP`): the destination maps the
+    pages (`block_migrate_add_mappings`, `uvm_migrate.c:150-196`).
+- **Semaphore.** HMM migration is synchronous (`uvm_hmm.c:3316-3318`); the semaphore is released after it, from the
+  tracker (`uvm_migrate.c:1024-1031`).
+
+### 14.2 How it fits nvidia_rs
+
+The UVM ioctl runs in Rust under the RM API node lock and `nv_rs_uvm_lock` (`nv_rs_uvm_ioctl`). The HMM work needs the
+mm's `mmap_lock`, page locks and, for a device page, `migrate_to_ram`, which only tries the RM API lock (H4d). So the
+ioctl classifies and validates as stock, records the request, and the C side runs it after both locks go, as
+`nv_rs_uvm_file_tools_copy` does for the tools copies. The semaphore is released after the work, under the locks again,
+and the status of the work is the ioctl's.
+
+### 14.3 Steps
+
+| Step | Content |
+|---|---|
+| **H4f-1** | `UVM_MIGRATE` on a range no VA range covers, with pageable access and the VA space's mm: stock's checks under the locks (`VaSpace::migrate`), then, after them (`nv_rs_uvm_hmm_migrate_api`), the mm retained, the VMA half of the type check (`uvm_is_valid_vma_range`, `NV_ERR_INVALID_ADDRESS`) and the destination: the CPU unless the GPU is asked and `uvm_hmm_migration` (nvidia_rs's switch for `migrations_enabled`, default off) is on. CPU destination: each VMA populated as `uvm_populate_pageable_vma` does it (`handle_mm_fault` twice, then `get_user_pages_remote`, write access on a `VM_WRITE` VMA, a `VM_IO`/`VM_PFNMAP` one for write without GUP, `uvm_populate_pageable.c:92-157`): a device page comes back through `migrate_to_ram` (H4d), an absent page is faulted in. The semaphore after it. A GPU destination with migration on returns `NV_OK` without moving the pages, which move at their first GPU fault (stock divergence SD-172, with the other differences of the post-lock step). |
+| **H4f-2** | GPU destination: per page the H4c migration (`nv_rs_uvm_hmm_migrate`) without a fault to answer: pre-allocate, `migrate_vma_setup`, copy, the video PTE written (`MAKE_RESIDENT_AND_MAP`), finalize; `uvm_hmm_must_use_sysmem` and a failed setup -> the CPU path of H4f-1 for that page; a busy lock retried in process context after dropping `mmap_lock`. |
+| **H4f-3** | The other range ioctls on `Cdmm` (`SET_PREFERRED_LOCATION`, `SET_ACCESSED_BY`, read duplication, `UVM_MIGRATE_RANGE_GROUP` does not apply): stock's HMM policy (`uvm_hmm_set_preferred_location`, ...), REA first. |
+
+### 14.4 Evidence still to take
+
+- [O] Stock 615 on the RTX 4090: `cudaMemPrefetchAsync` on `malloc()` memory to the GPU and back to the CPU, the
+  `UVM_MIGRATE` parameters and status libcuda sends (`capture_process_scenario`), and where the pages end up.
+
 ### H2 follow-up: open-module environment from the negotiated RM major
 
 H2 treats a UVM file as open-module when a 6xx driver profile is active. A process that negotiated RM

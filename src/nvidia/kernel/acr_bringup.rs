@@ -137,6 +137,12 @@ const NOTE_PMU_CPUCTL_AFTER: u32 = 0x4143_0042;
 const NOTE_PMU_TIMEOUT: u32 = 0x4143_0043;
 /// Plus the index 0 to 5: the words of 0x100cd4 after the unload.
 const NOTE_AFTER_UNLOAD: u32 = 0x4143_0050;
+/// The start of the PreOS image (`hand_back_fan`): its status, a negative errno when the image
+/// could not be staged, or `PREOS_SKIPPED`; then PMU MAILBOX0 and scratch 6 after the wait.
+const NOTE_PREOS_START: u32 = 0x4143_0060;
+const NOTE_PREOS_MAILBOX0: u32 = 0x4143_0061;
+const NOTE_PREOS_SCRATCH6: u32 = 0x4143_0062;
+const PREOS_SKIPPED: u32 = 0xffff_0001;
 /// The flush-address register as found and the page programmed (>> 8).
 const NOTE_FLUSH_SAVED: u32 = 0x4143_0070;
 const NOTE_FLUSH_PAGE: u32 = 0x4143_0071;
@@ -158,7 +164,7 @@ const NOTE_SET_AT_END: u32 = 0x4143_0073;
 const NOTE_SET_AFTER_RESTORE: u32 = 0x4143_0076;
 /// System memory deliberately not freed because the device could still reach
 /// it: bit 0 the unload image, bit 1 the flush page, bit 2 the DMA context
-/// (with its PCI reference).
+/// (with its PCI reference), bit 3 the PreOS image (SD-141).
 const NOTE_LEAKED: u32 = 0x4143_0074;
 /// The DMA context still held allocations at close and was closed by force
 /// after bus mastering was confirmed off: how many were freed then.
@@ -237,6 +243,8 @@ const GRANTS: usize = 8;
 /// 32-bit addressable flush page; the unload image has no such limit, and a
 /// 32-bit address satisfies it.
 const DMA_BITS: u32 = 32;
+/// How long PMU PostUnload waits for MAILBOX0 bit 8 (0x30d40 at a1ac69).
+const PREOS_WAIT_US: u32 = 200_000;
 const PAGE: u64 = 0x1000;
 /// BOOT0 of a GV100 (architecture and implementation in bits 31:20).
 const GV100_BOOT0: u32 = 0x1400_00a1;
@@ -340,6 +348,7 @@ pub(crate) fn place_first(
 /// `nvdec_bringup::Software`.
 pub(crate) struct Extra {
     pub(crate) check: inputs::GpuCheck,
+    pub(crate) gpu_90e: bool,
     pub(crate) gpu_91c: bool,
     pub(crate) gpu_91d: bool,
     pub(crate) gpu_97c: bool,
@@ -353,6 +362,7 @@ pub(crate) struct Extra {
 #[inline(never)]
 fn extra(lease: &GpuLease, guard: &mut LockedGpuRegisters) -> Result<Extra, i32> {
     let pci = guard.pci_token();
+    // SAFETY: `guard` is the GPU's register lock, and the callback does not take it again.
     unsafe {
         device_software::with(lease, guard, |view| {
             let mut extra = view.parent.with_image(|image| {
@@ -373,6 +383,7 @@ fn extra(lease: &GpuLease, guard: &mut LockedGpuRegisters) -> Result<Extra, i32>
                         byte_90c: image[0x90c] != 0,
                         child_2430_100: false,
                     },
+                    gpu_90e: image[0x90e] != 0,
                     gpu_91c: image[0x91c] != 0,
                     gpu_91d: image[0x91d] != 0,
                     gpu_97c: image[0x97c] != 0,
@@ -1884,20 +1895,112 @@ fn unload_step(
     (result, stopped)
 }
 
+/// The PMU after `hand_back_fan`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(nv_rs_edu_guest, allow(dead_code))]
+enum Preos {
+    /// Not started: the PMU is as the unload left it.
+    Off,
+    /// The image is up. From there on it makes no system memory access.
+    Up,
+    /// Started, but not seen up: it may still read system memory.
+    Unconfirmed,
+}
+
+/// Gives the fan back to the card: PMU PostUnload `_nv052515rm`, which starts the ROM's PreOS image
+/// on any board. Only after a confirmed PMU stop. A failure is only noted (a1acb9). See SD-141.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn hand_back_fan(
+    io: &mut AcrIo<'_>,
+    prepared: &Prepared<'_>,
+    inputs: &acr_unload::Inputs,
+    falcon: &mut acr_unload::PmuFalcon,
+    pmu_stopped: bool,
+) -> Preos {
+    if !pmu_stopped {
+        return Preos::Off;
+    }
+    // What `gv100_start_preos` leaves to its caller (a1ab90, a1abb0); our suspend and no flush page (SD-141).
+    let caller_skips = prepared.extra.gpu_90e || prepared.software.gpu_4de4 != 0;
+    if caller_skips || io.registers.suspending() || io.flush_address.is_none() {
+        io.notes.note(NOTE_PREOS_START, PREOS_SKIPPED);
+        return Preos::Off;
+    }
+    let staged = match crate::devinit_bringup::StagedPreos::read(io.registers) {
+        Ok(staged) => staged,
+        Err(errno) => {
+            io.notes.note(NOTE_PREOS_START, errno as u32);
+            return Preos::Off;
+        }
+    };
+    // SAFETY: exclusively owned storage, as in `compose`; the unload is done with it.
+    let (workspace, scratch) = unsafe { unload_buffers(prepared) };
+    let mut state = acr_unload::PmuState::default();
+    let result = acr_unload::gv100_start_preos(
+        io, prepared.pack, workspace, scratch, falcon, &mut state, inputs, &staged.descriptor,
+    );
+    let status = match &result {
+        Ok(None) => PREOS_SKIPPED,
+        Ok(Some(status)) => status.0,
+        Err(error) => error_code(error),
+    };
+    io.notes.note(NOTE_PREOS_START, status);
+    let preos = if !state.dma_addresses_published {
+        Preos::Off
+    } else if status == 0 && preos_up(io) {
+        Preos::Up
+    } else {
+        Preos::Unconfirmed
+    };
+    if preos == Preos::Unconfirmed {
+        io.flush_saved = None; // A late image may flush: `0x100c10` stays on the kept page.
+    } else {
+        // SAFETY: the PMU never got the addresses, or runs the image from its own memory.
+        unsafe { staged.release() };
+    }
+    preos
+}
+
+/// Waits for the started image to report itself: field 15:12 of scratch 6 is 1 and MAILBOX0
+/// bit 8, which the start cleared, is set again. The image does both after its last transfer.
+#[cfg(not(nv_rs_edu_guest))]
+fn preos_up(io: &mut AcrIo<'_>) -> bool {
+    let deadline = io.timeout(PREOS_WAIT_US);
+    loop {
+        let expired = AcrIo::expired(deadline) != NvStatus::OK;
+        let [mailbox, scratch] = [PMU_MAILBOX0, SCRATCH6].map(|at| io.register_read(at).unwrap_or(u32::MAX));
+        let up = ![mailbox, scratch].into_iter().any(nv_rs_core::gpu::bar0_poll::is_pri_fault_word)
+            && mailbox & 0x100 != 0
+            && scratch >> 12 & 0xf == acr_load::PMU_STATE_RUNNING;
+        if up || expired {
+            io.notes.note(NOTE_PREOS_MAILBOX0, mailbox);
+            io.notes.note(NOTE_PREOS_SCRATCH6, scratch);
+            return up;
+        }
+        // SAFETY: a bounded busy wait.
+        unsafe { nv_rs_os_busy_us(100) };
+    }
+}
+
 /// The flush register, bus mastering as found, then the flush page, then the
 /// DMA context. Returns the bits of `NOTE_CLEANUP`.
 ///
 /// Order and rule (review finding F2): the flush page does not go back to the
 /// kernel while the device could still write it. Bus mastering is turned off
 /// and read back first; the page is freed when that is confirmed, or when the
-/// PMU reads as halted. Otherwise it is kept and `NOTE_LEAKED` says so.
+/// PMU reads as halted or runs the PreOS image, which leaves system memory
+/// alone. Otherwise it is kept and `NOTE_LEAKED` says so.
 ///
 /// Stock divergence SD-116: an unload image `unload_step` left and retained
 /// PMU mappings stay allocated even with bus mastering confirmed off, because
 /// the next open turns it on before it resets the PMU. A DMA context that
 /// holds either is never closed by force.
+///
+/// Stock divergence SD-141: a PreOS image that was not seen up keeps bus mastering, the flush page
+/// and its address in the register. The context then stays open on purpose, which counts as done.
 #[inline(never)]
-fn cleanup(io: &mut AcrIo<'_>, command: u32, pmu_mappings_retained: bool) -> u32 {
+fn cleanup(io: &mut AcrIo<'_>, command: u32, pmu_mappings_retained: bool, preos: Preos) -> u32 {
     let pci = io.registers.pci_token();
     let mut done = 0;
     let restored = match io.flush_saved {
@@ -1909,7 +2012,7 @@ fn cleanup(io: &mut AcrIo<'_>, command: u32, pmu_mappings_retained: bool) -> u32
     if restored {
         done |= 1;
     }
-    let found_on = command & PCI_BUS_MASTER != 0;
+    let found_on = command & PCI_BUS_MASTER != 0 || preos == Preos::Unconfirmed;
     let mastering_off = !found_on
         && unsafe { nv_rs_pci_bus_master(pci, false) } == 0
         && io
@@ -1920,9 +2023,11 @@ fn cleanup(io: &mut AcrIo<'_>, command: u32, pmu_mappings_retained: bool) -> u32
     }
     let reach = Reach {
         mastering_off,
-        falcons_stopped: io
-            .register_read(PMU_CPUCTL)
-            .is_ok_and(|value| value & flcn::CPUCTL_HALTED != 0),
+        falcons_stopped: preos == Preos::Up
+            || preos == Preos::Off
+                && io
+                    .register_read(PMU_CPUCTL)
+                    .is_ok_and(|value| value & flcn::CPUCTL_HALTED != 0),
         // No Falcon mapping of the flush page exists.
         unmapped: true,
     };
@@ -1956,6 +2061,10 @@ fn cleanup(io: &mut AcrIo<'_>, command: u32, pmu_mappings_retained: bool) -> u32
             // PCI reference stay.
             drop(dma);
         }
+    }
+    if preos == Preos::Unconfirmed {
+        done |= 4;
+        leaked |= 8;
     }
     if leaked != 0 {
         io.notes.note(NOTE_LEAKED, leaked);
@@ -2118,7 +2227,11 @@ fn execute(
     if io.service != 0 {
         notes.note(NOTE_SERVICE, io.service);
     }
-    let cleaned = cleanup(&mut io, prepared.command, pmu_mappings_retained);
+    #[cfg(not(nv_rs_edu_guest))]
+    let preos = hand_back_fan(&mut io, prepared, unload, &mut falcon, pmu_stopped);
+    #[cfg(nv_rs_edu_guest)]
+    let preos = Preos::Off;
+    let cleaned = cleanup(&mut io, prepared.command, pmu_mappings_retained, preos);
     // The last access of the level: the regions once more. Nothing can
     // unlock them from here (the image and bus mastering are gone), so a
     // region that reads as set now is the alarm and a failed level.

@@ -436,6 +436,14 @@
   },
   {
    "section": "controls",
+   "id": "control:0x4b01b3:0x20803050",
+   "text": "control 0x20803050 (class 0x4b01b3) (flags, access, size) (72, 0, 28720) -> (16777288, 0, 57400); nvdriver names it in src/nvidia/src/rmapi/gpu.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "508f226d90e550a1"
+  },
+  {
+   "section": "controls",
    "id": "control:0x4b01b3:0x20803083",
    "text": "control 0x20803083 (class 0x4b01b3) (flags, access, size) (72, 0, 39) -> (16777288, 0, 40); nvdriver names it in src/nvidia/src/rmapi/gpu.rs",
    "blocking": true,

@@ -2187,7 +2187,7 @@ fn release_boot_dma(
 
 struct GspSessionPool {
     sessions: [LiveGspSession; MAX_GSP_SESSIONS],
-    #[cfg(not(nv_rs_edu_guest))]
+    #[cfg(all(not(test), not(nv_rs_edu_guest)))]
     access_bits_retry_cursor: usize,
 }
 
@@ -2195,7 +2195,7 @@ impl GspSessionPool {
     const fn new() -> Self {
         Self {
             sessions: [const { LiveGspSession::empty() }; MAX_GSP_SESSIONS],
-            #[cfg(not(nv_rs_edu_guest))]
+            #[cfg(all(not(test), not(nv_rs_edu_guest)))]
             access_bits_retry_cursor: 0,
         }
     }

@@ -384,7 +384,7 @@ impl<D> config::registry::Read for RegistryIo<'_, D> {
         if name.len() >= bytes.len() {
             return Err(NvStatus(0x40));
         }
-        bytes[..name.len()].copy_from_slice(name);
+        nv_rs_core::le::idx::copy(&mut bytes[..name.len()], name);
         let name = core::ffi::CStr::from_bytes_until_nul(&bytes).map_err(|_| NvStatus(0x40))?;
         let mut complete =
             crate::registry::CompleteDwordRegistry::new(self.base, self.parent, self.nbsi);

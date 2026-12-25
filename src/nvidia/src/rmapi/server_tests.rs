@@ -3183,3 +3183,60 @@ fn a_gpu_policy_reads_the_class_of_the_object_from_the_stored_descriptor_under_a
     assert!(same);
     assert!(!other);
 }
+
+#[test]
+fn share_resource_validates_policy_args_before_object_lookup() {
+    let (mut server, _objects, owner, root, b, _c, stranger) = share_fixture();
+    let missing = 0xdead_beef;
+    // Ownership check still runs first.
+    assert_eq!(
+        server.share_resource(&stranger, root, missing, 0, 99, 0x8, ACCESS_DUP_OBJECT),
+        status::INVALID_CLIENT
+    );
+    // Invalid action, share_type, and zero non-revoke CLIENT target report INVALID_ARGUMENT
+    // even when the object handle is absent.
+    assert_eq!(
+        server.share_resource(&owner, root, missing, 0, 1, 0x8, ACCESS_DUP_OBJECT),
+        status::INVALID_ARGUMENT
+    );
+    assert_eq!(
+        server.share_resource(
+            &owner,
+            root,
+            missing,
+            0,
+            crate::rmapi::client::SHARE_TYPE_MAX,
+            0,
+            ACCESS_DUP_OBJECT
+        ),
+        status::INVALID_ARGUMENT
+    );
+    assert_eq!(
+        server.share_resource(&owner, root, missing, 0, 99, 0, ACCESS_DUP_OBJECT),
+        status::INVALID_ARGUMENT
+    );
+    assert_eq!(
+        server.share_resource(&owner, root, missing, 0, 3, 0, ACCESS_DUP_OBJECT),
+        status::INVALID_ARGUMENT
+    );
+    // Valid args on an absent handle still report OBJECT_NOT_FOUND (including a nonzero
+    // nonexistent CLIENT target and a CLIENT revoke with target 0).
+    assert_eq!(
+        server.share_resource(&owner, root, missing, 0xc1d0_9999, 3, 0, ACCESS_DUP_OBJECT),
+        status::OBJECT_NOT_FOUND
+    );
+    assert_eq!(
+        server.share_resource(&owner, root, missing, 0, 3, 1, ACCESS_DUP_OBJECT),
+        status::OBJECT_NOT_FOUND
+    );
+    // On an existing handle, a nonzero nonexistent CLIENT target still reports
+    // INVALID_OBJECT_HANDLE, while a live target succeeds.
+    assert_eq!(
+        server.share_resource(&owner, root, 0x101, 0xc1d0_9999, 3, 0, ACCESS_DUP_OBJECT),
+        status::INVALID_OBJECT_HANDLE
+    );
+    assert_eq!(
+        server.share_resource(&owner, root, 0x101, b, 3, 0, ACCESS_DUP_OBJECT),
+        status::OK
+    );
+}

@@ -93,7 +93,7 @@ def failures(level, acr, pmu, regions_cleared_after_unload):
                          f"{': ' + acr[name + '_meaning'] if name + '_meaning' in acr else ''})")
     if "system_memory_leaked" in acr:
         found.append(f"LEVEL 8: SYSTEM MEMORY LEFT ALLOCATED ({acr['system_memory_leaked']}: "
-                     "bit 0 image, bit 1 flush page, bit 2 DMA context with its PCI reference)")
+                     "bit 0 image, bit 1 flush page, bit 2 DMA context and PCI reference, bit 3 PreOS image)")
     if "sec2_stop" in acr:
         sec2_stop = _register_value(acr["sec2_stop"])
         if sec2_stop is None or (sec2_stop & 5) != 5:

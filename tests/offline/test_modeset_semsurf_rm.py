@@ -3,10 +3,15 @@
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT / "tests/vm") not in sys.path:
+    sys.path.insert(0, str(ROOT / "tests/vm"))
+from cc_helper import cc_cmd, run_probe  # noqa: E402
+
 MODESET_C = ROOT / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
 
 
@@ -350,12 +355,12 @@ int main(void)
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "test_semsurf_rm"
             subprocess.run(
-                ["cc", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
+                [*cc_cmd(), "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
                 input=harness,
                 text=True,
                 check=True,
             )
-            subprocess.run([str(exe)], check=True)
+            run_probe(exe, "modeset_semsurf_rm", cwd=tmp)
 
 
 if __name__ == "__main__":

@@ -20,6 +20,7 @@
 #include <asm/memtype.h>
 #endif
 #include "rmapi_node.h"
+#include "entry_gate.h"
 #include "pci_adapter.h"
 #include "dma_adapter.h"
 #include "irq_adapter.h"
@@ -770,6 +771,18 @@ static int rmapi_pat_pool_check(u32 gpu_id)
  if(e)pr_err("NV_RS_VM_FAIL rmapi PAT pool WC reuse/scrub: %d\n",e);
  return e;
 }
+/* Writing 1 closes the entry gate and 0 opens it, so the user test sees what its calls do meanwhile. */
+static int entry_gate_set(const char *value,const struct kernel_param *kp)
+{
+ bool closed;int e=kstrtobool(value,&closed);
+ if(e)return e;
+ if(kp->mod->state!=MODULE_STATE_LIVE)return -ENODEV; /* given at load: start() has not made the gate yet */
+ if(closed)return nv_rs_gate_close(kp,1000);
+ nv_rs_gate_open(kp);
+ return 0;
+}
+static const struct kernel_param_ops entry_gate_ops={.set=entry_gate_set};
+module_param_cb(entry_gate_closed,&entry_gate_ops,NULL,0200);
 static int rmapi_start(void)
 {
  int e=nv_rs_rmapi_node_init();

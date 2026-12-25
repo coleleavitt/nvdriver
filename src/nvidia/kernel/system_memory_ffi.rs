@@ -177,6 +177,9 @@ pub unsafe extern "C" fn nv_rs_sysmem_allocate(
     params: *mut u8,
     params_bytes: usize,
 ) -> u32 {
+    // SAFETY: caller upholds this FFI entry's `# Safety` contract (`owner` is initialized and
+    // serialized, and `request`/`params` are disjoint writable kernel buffers of their stated
+    // lengths once validated non-null and exact-sized below).
     unsafe {
         if !valid(owner)
             || request.is_null()
@@ -193,7 +196,7 @@ pub unsafe extern "C" fn nv_rs_sysmem_allocate(
         };
         let params = slice::from_raw_parts_mut(params, params_bytes);
         let status = (*owner).allocate(&mut decoded, params);
-        request[40..44].copy_from_slice(&status.0.to_le_bytes());
+        nv_rs_core::le::idx::put_u32(request, 40, status.0);
         status.0
     }
 }

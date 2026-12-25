@@ -363,7 +363,7 @@ impl<R: RegistryOwner, const N: usize> ResourceBackend for Devices<R, N> {
                 Ok(s) => s,
                 Err(e) => return e,
             };
-            params.copy_from_slice(&snapshot.gpu_mask.count_ones().to_le_bytes());
+            nv_rs_core::le::idx::put_u32(params, 0, snapshot.gpu_mask.count_ones());
             return NvStatus::OK;
         }
         NvStatus::NOT_SUPPORTED

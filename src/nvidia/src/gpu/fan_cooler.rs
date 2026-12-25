@@ -747,8 +747,7 @@ impl Gv100CoolingSession {
     ) -> Result<(), u32> {
         match transport.execute_bound_fan_load(self.transport_id, self.device, io, false) {
             crate::gpu::pmu_fbq::PmuFanLoadReply::AckOk => Ok(()),
-            crate::gpu::pmu_fbq::PmuFanLoadReply::Rejected(st)
-            | crate::gpu::pmu_fbq::PmuFanLoadReply::Uncertain(st) => Err(st),
+            reply => Err(reply.status()),
         }
     }
 

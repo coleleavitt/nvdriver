@@ -377,6 +377,11 @@ pub enum MmioOp {
     Poll32 { reg: u32, mask: u32, expect: u32 },
 }
 
+/// A BAR0 word that is not the all-ones or `0xbad*` unreadable pattern.
+pub const fn readable_u32(value: u32) -> bool {
+    value != u32::MAX && value >> 20 != 0xbad
+}
+
 /// Maxwell MMU v1 (`GM107`–`GM206`) page table formats, walker, instance-block PDB,
 /// and TLB invalidation.
 ///

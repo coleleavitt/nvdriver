@@ -1594,18 +1594,28 @@ void nv_rs_hwmon_update(u32 gpu_id,
     nv_rs_hwmon_update_sample(gpu_id, &s);
 }
 
-void nv_rs_hwmon_invalidate_mem_clk(u32 gpu_id)
+/* Counts as a publication, so a poll already in flight cannot bring the old value back. */
+static void nv_rs_hwmon_invalidate_live(u32 gpu_id, int idx)
 {
     unsigned long flags;
     struct nv_rs_hwmon_slot *slot = nv_rs_hwmon_lock_slot(gpu_id, &flags);
 
     if (!slot)
         return;
-    atomic_andnot(NV_RS_HWMON_VALID_MEM_CLK, &slot->valid_mask);
-    atomic_set(&slot->mem_mhz, 0);
-    slot->pub_seq[NV_RS_HWMON_LIVE_MEM_CLK]++;
+    atomic_andnot(nv_rs_hwmon_live_bits[idx], &slot->valid_mask);
+    slot->pub_seq[idx]++;
     slot->mirror_seq++;
     spin_unlock_irqrestore(&slot->sample_lock, flags);
+}
+
+void nv_rs_hwmon_invalidate_mem_clk(u32 gpu_id)
+{
+    nv_rs_hwmon_invalidate_live(gpu_id, NV_RS_HWMON_LIVE_MEM_CLK);
+}
+
+void nv_rs_hwmon_invalidate_volt(u32 gpu_id)
+{
+    nv_rs_hwmon_invalidate_live(gpu_id, NV_RS_HWMON_LIVE_VOLT);
 }
 
 static void nv_rs_hwmon_update_fan_channel(struct nv_rs_hwmon_slot *slot,
@@ -1806,6 +1816,11 @@ void nv_rs_hwmon_update(u32 gpu_id, u32 temp_c, u32 power_mw, u32 volt_uv,
 }
 
 void nv_rs_hwmon_invalidate_mem_clk(u32 gpu_id)
+{
+    (void)gpu_id;
+}
+
+void nv_rs_hwmon_invalidate_volt(u32 gpu_id)
 {
     (void)gpu_id;
 }

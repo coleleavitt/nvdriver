@@ -78,6 +78,7 @@
 #endif
 #include "acpi_power_adapter.h"
 #include "dmabuf_p2p.h"
+#include "entry_gate.h"
 #include "gpu_owner.h"
 #include "ioctl_policy.h"
 #include "nv_rs_vm_flags.h"
@@ -2098,10 +2099,21 @@ static int nv_rs_proc_gpu_prio_show(struct seq_file *m, void *v)
     return 0;
 }
 
+static int nv_rs_proc_gpu_prio_show_entry(struct seq_file *m, void *v)
+{
+    int result = nv_rs_gate_enter();
+
+    if (result)
+        return result;
+    result = nv_rs_proc_gpu_prio_show(m, v);
+    nv_rs_gate_exit();
+    return result;
+}
+
 static int nv_rs_proc_gpu_prio_open(struct inode *inode, struct file *file)
 {
     (void)inode;
-    return single_open(file, nv_rs_proc_gpu_prio_show, NULL);
+    return single_open(file, nv_rs_proc_gpu_prio_show_entry, NULL);
 }
 
 static ssize_t nv_rs_proc_gpu_prio_write(struct file *file, const char __user *ubuf,
@@ -2376,10 +2388,22 @@ static ssize_t nv_rs_proc_gpu_prio_write(struct file *file, const char __user *u
     return -EINVAL;
 }
 
+static ssize_t nv_rs_proc_gpu_prio_write_entry(struct file *file, const char __user *ubuf, size_t count,
+                                               loff_t *ppos)
+{
+    ssize_t result = nv_rs_gate_enter();
+
+    if (result)
+        return result;
+    result = nv_rs_proc_gpu_prio_write(file, ubuf, count, ppos);
+    nv_rs_gate_exit();
+    return result;
+}
+
 static const struct proc_ops nv_rs_proc_gpu_prio_ops = {
     .proc_open    = nv_rs_proc_gpu_prio_open,
     .proc_read    = seq_read,
-    .proc_write   = nv_rs_proc_gpu_prio_write,
+    .proc_write   = nv_rs_proc_gpu_prio_write_entry,
     .proc_lseek   = seq_lseek,
     .proc_release = single_release,
 };
@@ -12879,10 +12903,21 @@ out:
     return result;
 }
 
+static long nv_rs_rmapi_ioctl_entry(struct file *file, unsigned int command, unsigned long argument)
+{
+    long result = nv_rs_gate_enter();
+
+    if (result)
+        return result;
+    result = nv_rs_rmapi_ioctl(file, command, argument);
+    nv_rs_gate_exit();
+    return result;
+}
+
 #ifdef CONFIG_COMPAT
 static long nv_rs_rmapi_compat_ioctl(struct file *file, unsigned int command, unsigned long arg)
 {
-    return nv_rs_rmapi_ioctl(file, command, (unsigned long)compat_ptr(arg));
+    return nv_rs_rmapi_ioctl_entry(file, command, (unsigned long)compat_ptr(arg));
 }
 #endif
 
@@ -14281,9 +14316,44 @@ static __poll_t nv_rs_rmapi_poll(struct file *file, poll_table *wait)
     return 0;
 }
 
+/* The file operations enter the gate (entry_gate.h) around the functions above. .poll reads host state only and stays
+ * outside: events remain readable while it is closed. .mmap runs under mmap_lock, where nobody may sleep here. The
+ * control node's .open sets up host memory only and stays outside too: misc_open() calls it with misc_mtx held, and a
+ * sleeper there would block every open, registration and removal of a misc device. The per-GPU node's .open starts the
+ * GPU and must enter; it has that problem as long as the node is a misc device. Sleep closes the gate with user tasks
+ * frozen, so nobody waits there then; whoever closes it while tasks run must give the node its own major first. */
+static int nv_rs_rmapi_open_gated(int (*open)(struct inode *, struct file *), struct inode *inode,
+                                  struct file *file)
+{
+    int result = nv_rs_gate_enter();
+
+    if (result)
+        return result;
+    result = open(inode, file);
+    nv_rs_gate_exit();
+    return result;
+}
+static int nv_rs_rmapi_gpu_open_file_entry(struct inode *inode, struct file *file)
+{
+    return nv_rs_rmapi_open_gated(nv_rs_rmapi_gpu_open_file, inode, file);
+}
+static int nv_rs_rmapi_gpu_cdev_open_entry(struct inode *inode, struct file *file)
+{
+    return nv_rs_rmapi_open_gated(nv_rs_rmapi_gpu_cdev_open, inode, file);
+}
+static int nv_rs_rmapi_release_entry(struct inode *inode, struct file *file)
+{
+    int result;
+
+    nv_rs_gate_enter_release();
+    result = nv_rs_rmapi_release(inode, file);
+    nv_rs_gate_exit();
+    return result;
+}
+
 static const struct file_operations nv_rs_rmapi_operations = {
-    .owner = THIS_MODULE, .open = nv_rs_rmapi_open, .release = nv_rs_rmapi_release,
-    .unlocked_ioctl = nv_rs_rmapi_ioctl,
+    .owner = THIS_MODULE, .open = nv_rs_rmapi_open, .release = nv_rs_rmapi_release_entry,
+    .unlocked_ioctl = nv_rs_rmapi_ioctl_entry,
 #ifdef CONFIG_COMPAT
     .compat_ioctl = nv_rs_rmapi_compat_ioctl,
 #endif
@@ -14291,8 +14361,8 @@ static const struct file_operations nv_rs_rmapi_operations = {
     /* Match stock 580.178.04 nvidia_fops: omit .llseek (NULL -> -ESPIPE on all kernels). */
 };
 static const struct file_operations nv_rs_rmapi_gpu_operations = {
-    .owner = THIS_MODULE, .open = nv_rs_rmapi_gpu_open_file, .release = nv_rs_rmapi_release,
-    .unlocked_ioctl = nv_rs_rmapi_ioctl,
+    .owner = THIS_MODULE, .open = nv_rs_rmapi_gpu_open_file_entry, .release = nv_rs_rmapi_release_entry,
+    .unlocked_ioctl = nv_rs_rmapi_ioctl_entry,
 #ifdef CONFIG_COMPAT
     .compat_ioctl = nv_rs_rmapi_compat_ioctl,
 #endif
@@ -14300,8 +14370,8 @@ static const struct file_operations nv_rs_rmapi_gpu_operations = {
     /* Match stock 580.178.04 nvidia_fops: omit .llseek (NULL -> -ESPIPE on all kernels). */
 };
 static const struct file_operations nv_rs_rmapi_gpu_cdev_operations = {
-    .owner = THIS_MODULE, .open = nv_rs_rmapi_gpu_cdev_open, .release = nv_rs_rmapi_release,
-    .unlocked_ioctl = nv_rs_rmapi_ioctl,
+    .owner = THIS_MODULE, .open = nv_rs_rmapi_gpu_cdev_open_entry, .release = nv_rs_rmapi_release_entry,
+    .unlocked_ioctl = nv_rs_rmapi_ioctl_entry,
 #ifdef CONFIG_COMPAT
     .compat_ioctl = nv_rs_rmapi_compat_ioctl,
 #endif
@@ -15943,7 +16013,13 @@ int nv_rs_rmapi_node_init(void)
     nv_rs_ho_pool_init(&nv_rs_pat_pool);
     nv_rs_ho_pool_init(&nv_rs_wb_ho_pool);
     nv_rs_rmapi_device.mode = nv_rs_device_file_initial_mode();
-    result = misc_register(&nv_rs_rmapi_device);
+    /* before the first node or procfs file that enters it exists; the UVM node registers later */
+    result = nv_rs_gate_init();
+    if (!result) {
+        result = misc_register(&nv_rs_rmapi_device);
+        if (result)
+            nv_rs_gate_destroy();
+    }
     if (result) {
         nv_rs_ho_pool_exit(&nv_rs_wb_ho_pool);
         nv_rs_ho_pool_exit(&nv_rs_pat_pool);
@@ -16152,6 +16228,7 @@ void nv_rs_rmapi_node_exit(void)
         nv_rs_compat_class = NULL;
     }
     misc_deregister(&nv_rs_rmapi_device);
+    nv_rs_gate_destroy(); /* no file, procfs entry or PCI device that uses it is left */
     cancel_delayed_work_sync(&nv_rs_gpu_nice_work);
     /* UVM pins that waited for the node mutex still hold memory: release them first. */
     {

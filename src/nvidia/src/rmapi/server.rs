@@ -259,8 +259,12 @@ pub enum ControlPlan {
 /// `NV9010_VBLANK_CALLBACK` inherits `resCanCopy_IMPL`, 615 `g_vblank_callback_nvoc.c:231`,
 /// `rs_resource.c:335`), so stock `serverCopyResource` (`rs_server.c:1725-1729`) and `RmExportObject`
 /// (`rmobjexportimport.c:499-506`) reject duplication/export with `NV_ERR_INVALID_ARGUMENT`.
+/// So do the graphics and compute objects (`KernelGraphicsObject`) and the debugger session (`0x83de`):
+/// 580.178.04 has `_nv054049rm`, which returns 0, in that slot of both. A copy of either would give
+/// its new owner the debugger's view of a context without `RS_ACCESS_DEBUG` on it.
 pub(crate) const fn is_non_copyable_class(class: u32) -> bool {
-    matches!(class, 0xc639 | 0xc640 | 0x9010)
+    matches!(class, 0xc639 | 0xc640 | 0x9010 | super::gpu::CLASS_DEBUGGER)
+        || super::channel::is_gr_class(class)
 }
 
 /// Classes that take no child objects here. `NV9010_VBLANK_CALLBACK` is a CPU-only reservation whose release must
@@ -1488,6 +1492,29 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         }
     }
 
+    fn needs_client_target(share_type: u16, action: u16) -> bool {
+        share_type == client::SHARE_TYPE_CLIENT
+            && action & u16::from(client::SHARE_ACTION_REVOKE) == 0
+    }
+
+    /// Validates `NV_ESC_RM_SHARE` policy arguments (`action`, `share_type`, and zero
+    /// non-revoke `RS_SHARE_TYPE_CLIENT` target) without inspecting handle existence or
+    /// mutating server state.
+    pub(crate) fn validate_share_args(target: u32, share_type: u16, action: u16) -> NvStatus {
+        // rs_access.h: RS_SHARE_ACTION_FLAG_REVOKE = NVBIT(0), _REQUIRE = NVBIT(1), _COMPOSE = NVBIT(2)
+        if action & !0x7 != 0 {
+            return status::INVALID_ARGUMENT;
+        }
+        // `serverShareResourceAccess` (rs_server.c:1908-1910): any type below RS_SHARE_TYPE_MAX
+        if share_type >= client::SHARE_TYPE_MAX {
+            return status::INVALID_ARGUMENT;
+        }
+        if Self::needs_client_target(share_type, action) && target == 0 {
+            return status::INVALID_ARGUMENT;
+        }
+        status::OK
+    }
+
     /// `NV_ESC_RM_SHARE` (`_nv000663rm`): updates the share policy of `(client, handle)`.
     pub fn share_resource(
         &mut self,
@@ -1502,6 +1529,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if !self.client_owned_by(client, caller) {
             return status::INVALID_CLIENT;
         }
+        let st = Self::validate_share_args(target, share_type, action);
+        if st != status::OK {
+            return st;
+        }
         // the client object has no resource here: its list is the one 0xd04 sets
         let slot = if handle == client {
             None
@@ -1511,22 +1542,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 _ => return status::OBJECT_NOT_FOUND,
             }
         };
-        // rs_access.h: RS_SHARE_ACTION_FLAG_REVOKE = NVBIT(0), _REQUIRE = NVBIT(1), _COMPOSE = NVBIT(2)
-        if action & !0x7 != 0 {
-            return status::INVALID_ARGUMENT;
-        }
-        // `serverShareResourceAccess` (rs_server.c:1908-1910): any type below RS_SHARE_TYPE_MAX
-        if share_type >= client::SHARE_TYPE_MAX {
-            return status::INVALID_ARGUMENT;
-        }
-        let revoke = action & u16::from(client::SHARE_ACTION_REVOKE) != 0;
-        if share_type == client::SHARE_TYPE_CLIENT && !revoke {
-            if target == 0 {
-                return status::INVALID_ARGUMENT;
-            }
-            if !self.client_exists(target) {
-                return status::INVALID_OBJECT_HANDLE;
-            }
+        if Self::needs_client_target(share_type, action) && !self.client_exists(target) {
+            return status::INVALID_OBJECT_HANDLE;
         }
         let policy = SharePolicy {
             target,

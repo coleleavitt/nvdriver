@@ -130,6 +130,9 @@ pub const ATTRIBUTES_SIZE: usize = 0x24;
 /// `UVM_INIT_FLAGS_MASK` (DISABLE_HMM | MULTI_PROCESS_SHARING_MODE), 580.178.04 `uvm_types.h:69-71`.
 pub const INIT_FLAGS_MASK: u64 = 3;
 pub const INIT_FLAGS_MULTI_PROCESS_SHARING_MODE: u64 = 2;
+/// `UVM_INIT_FLAGS_DISABLE_PAGEABLE_MIGRATIONS` (bit 0, 615.71.09 `uvm_types.h:66`): the VA space's pageable memory is
+/// accessed in place and never migrated (`uvm_va_space_init_pageable_migrations_enabled`, `uvm_va_space.c:205-217`).
+pub const INIT_FLAGS_DISABLE_PAGEABLE_MIGRATIONS: u64 = 1;
 /// `UVM_INIT_FLAGS_DISABLE_PAGEABLE_ACCESS`, from R610 on (610.43.02 and 620.73.04
 /// `uvm_types.h:68`); 580.178.04, 590.44.01 and 595.112.13 have no such flag.
 pub const INIT_FLAGS_DISABLE_PAGEABLE_ACCESS: u64 = 4;

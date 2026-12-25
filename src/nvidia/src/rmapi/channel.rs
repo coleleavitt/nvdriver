@@ -1950,6 +1950,9 @@ pub struct Group {
     /// Set when a prior schedule submitted a runlist command whose hardware wait failed or
     /// timed out, so channel bindings remain live until a retry runlist submission succeeds.
     pub schedule_pending: SchedulePending,
+    /// `NV_PFIFO_INTR_MMU_FAULT_INFO` of the last MMU fault that stopped the group. Stock keeps it in
+    /// the graphics context (+0x598, `_nv041138rm`): it ends with the context.
+    pub mmu_fault: Option<u32>,
 }
 
 /// What the next schedule of a group in use has left to do.
@@ -2144,6 +2147,8 @@ pub struct Object {
     pub engine_descriptor: u32,
     /// The NV2080 engine type 0x906f0101 reports.
     pub engine: u32,
+    /// Names this object for as long as the driver is loaded: its handle can be used again.
+    pub serial: u64,
 }
 
 /// What UVM's `retain_channel` and `bind_channel_resources` read of a channel.
@@ -2263,6 +2268,8 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// OBJSYS+0x180 `currentChannelUniqueId`: pre-incremented for every channel (`cid`)
     /// and every group (`tsgUniqueId`).
     pub unique: u32,
+    /// The last [`Object::serial`] given out.
+    object_serial: u64,
     runlist_fallbacks: [RunlistFallbackSlot; FALLBACK_GPU_SLOTS],
     retired_userds: DynVec<RetiredUserd, A>,
     pub(super) roots: Slab<DynVec<(u64, bool), A>, 0, A>,
@@ -2404,6 +2411,7 @@ impl<A: RmAlloc> Table<A> {
             channels: Slab::new(),
             objects: Slab::new(),
             unique: 0,
+            object_serial: 0,
             runlist_fallbacks: [const { RunlistFallbackSlot::empty() }; FALLBACK_GPU_SLOTS],
             retired_userds: DynVec::new(),
             roots: Slab::new(),
@@ -2602,6 +2610,14 @@ impl<A: RmAlloc> Table<A> {
             .find(|object| object.client == client && object.handle == handle)
             .copied()
     }
+    /// The group of the engine object with this [`Object::serial`], `None` once that object is freed.
+    pub fn group_of_object(&self, serial: u64) -> Option<&Group> {
+        let mut objects = self.objects.iter().flatten();
+        let object = objects.find(|object| object.serial == serial)?;
+        let handle = self.channel_ref(object.client, object.channel)?.group;
+        let mut groups = self.groups.iter().flatten();
+        groups.find(|group| group.client == object.client && group.handle == handle)
+    }
     /// Member channels of a group, in the order they joined (`pChanList`).
     fn members(&self, client: u32, group: u32) -> impl Iterator<Item = &Channel> + '_ {
         self.channels.iter().flatten().filter(move |channel| {
@@ -2786,6 +2802,7 @@ impl<A: RmAlloc> Table<A> {
             legacy_shares: [0; 2],
             in_use: false,
             schedule_pending: SchedulePending::None,
+            mmu_fault: None,
         });
         status::OK
     }
@@ -3957,6 +3974,7 @@ impl<A: RmAlloc> Table<A> {
                 return result;
             }
         }
+        self.object_serial += 1;
         self.objects[slot_idx] = Some(Object {
             client: request.client,
             handle: request.handle,
@@ -3964,6 +3982,7 @@ impl<A: RmAlloc> Table<A> {
             class: request.class,
             engine_descriptor: descriptor,
             engine: engine_type,
+            serial: self.object_serial,
         });
         status::OK
     }
@@ -5522,6 +5541,11 @@ impl<A: RmAlloc> Table<A> {
                 group.in_use = false;
             }
             group.schedule_pending = SchedulePending::None;
+            if xid_code == crate::gpu::rc_recovery::xid::FIFO_MMU_FAULT {
+                // `_nv040797rm`: valid(bit 31) | client_type=GPC(bit 20) | access_type=WRITE(2<<16)
+                // | replayable(bit 7) | fault_type=PDE(0).
+                group.mmu_fault = Some(0x8012_0080);
+            }
         }
         // 3. Write Xid error notifier (index 0) on every channel in the faulting TSG.
         let xid = XidNotification {
@@ -6986,6 +7010,7 @@ mod unit_tests {
                 legacy_shares: [0; 2],
                 in_use: false,
                 schedule_pending: SchedulePending::None,
+                mmu_fault: None,
             });
             let c_slot = table.channels.alloc_slot().unwrap();
             table.channels[c_slot] = Some(Channel {
@@ -7321,6 +7346,7 @@ mod unit_tests {
             legacy_shares: [0; 2],
             in_use: false,
             schedule_pending: SchedulePending::None,
+            mmu_fault: None,
         });
         let c_slot = table.channels.alloc_slot().unwrap();
         table.channels[c_slot] = Some(Channel {
@@ -7807,6 +7833,7 @@ mod unit_tests {
                 legacy_shares: [0; 2],
                 in_use: true,
                 schedule_pending: SchedulePending::None,
+                mmu_fault: None,
             });
             let c_slot = table.channels.alloc_slot().unwrap();
             table.channels[c_slot] = Some(Channel {
@@ -8056,6 +8083,7 @@ mod unit_tests {
             legacy_shares: [0; 2],
             in_use: true,
             schedule_pending: SchedulePending::None,
+            mmu_fault: None,
         });
         let c_slot = table.channels.alloc_slot().unwrap();
         table.channels[c_slot] = Some(Channel {
@@ -8445,6 +8473,7 @@ mod unit_tests {
             legacy_shares: [0; 2],
             in_use: true,
             schedule_pending: SchedulePending::None,
+            mmu_fault: None,
         });
 
         // Orphaned sysmem and video USERD records retained by memory::Table (handle == 0).
@@ -8661,6 +8690,7 @@ mod unit_tests {
                 legacy_shares: [0; 2],
                 in_use: true,
                 schedule_pending: SchedulePending::None,
+                mmu_fault: None,
             });
             for (handle, id) in [(0xc56f_0001u32, 7u32), (0xc56f_0002, 8)] {
                 let slot = table.channels.alloc_slot().unwrap();

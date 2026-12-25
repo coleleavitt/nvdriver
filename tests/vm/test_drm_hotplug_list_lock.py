@@ -6,6 +6,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
+if __package__:
+    from .cc_helper import cc_cmd, run_probe
+else:
+    from cc_helper import cc_cmd, run_probe
+
 from test_modeset_dp_dsc import DRM_SOURCE, extract_function
 
 MOCK = r"""
@@ -74,9 +79,9 @@ class DrmHotplugListLock(unittest.TestCase):
             "void nv_rs_drm_cb_vblank")]
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "hotplug"
-            subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
+            subprocess.run([*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(probe)],
                            input="\n".join([MOCK, *funcs, MAIN]), text=True, check=True)
-            subprocess.run([probe], check=True, timeout=15)
+            run_probe(probe, "drm_hotplug_list_lock", cwd=tmp)
 
 
 if __name__ == "__main__":

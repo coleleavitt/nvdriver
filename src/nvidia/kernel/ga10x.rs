@@ -2416,6 +2416,12 @@ impl Ga10xGpu {
         )
     }
 
+    /// Puts another transport under the GPU and returns the one it had.
+    #[cfg(test)]
+    pub(crate) fn test_swap_gsp(&mut self, gsp: *mut Ga10xGsp) -> *mut Ga10xGsp {
+        core::mem::replace(&mut self.gsp, gsp)
+    }
+
     /// Reports a runlist for `NV2080_ENGINE_TYPE_*` `engine`.
     #[cfg(test)]
     pub(crate) fn test_report_engine(&mut self, engine: usize) {
@@ -2467,6 +2473,11 @@ impl Ga10xGpu {
     /// [`Self::ce_classes`], an unknown copy class is `None`: the scrubber's methods are
     /// known only for these.
     pub fn scrub_ce_classes(&self) -> Option<(u32, u32)> {
+        // The scrubber's channel and pushes address `LOCAL_FB`; without FB the buffers are in system memory. Stock's
+        // CPU-RM creates no `CeUtils` on such a GPU either (`memmgrInitInternalChannels_IMPL`).
+        if self.is_zero_fb() {
+            return None;
+        }
         let profile = self.boot_id().profile()?;
         let copy = u32::from(profile.copy_engine_class);
         if matches!(copy, 0xc5b5 | 0xc6b5 | 0xc7b5 | 0xc8b5 | 0xc9b5 | 0xcab5) {
@@ -4291,7 +4302,13 @@ impl Ga10xGpu {
             );
             return Ok(());
         };
-        if !product.name.starts_with("NVIDIA GeForce") {
+        const GEFORCE_PREFIX: &[u8] = b"NVIDIA GeForce";
+        if product.name.len() < GEFORCE_PREFIX.len()
+            || !nv_rs_core::le::idx::eq(
+                &product.name.as_bytes()[..GEFORCE_PREFIX.len()],
+                GEFORCE_PREFIX,
+            )
+        {
             return Ok(());
         }
         // SEC2 is an exposed engine where the static 580 class database has a SEC2 class (AD106, GeForce, not the
@@ -6095,6 +6112,9 @@ impl Ga10xGpu {
     /// recoverable HBM baseline restore failures.
     #[inline(never)]
     fn teardown(&mut self) -> (bool, u32) {
+        // no fault service pass from here on (already so for a retirement, which closed it at the ENDING mark): RPCs
+        // follow, the channels fail and the firmware clients go below
+        crate::uvm_r620::close(self.gpu_id);
         self.restore_laptop_tgp_override_locked();
         self.publish_laptop_tgp_teardown_status_locked();
         // `gpuDestroyRusdMemory_IMPL` -> `_gpushareddataDestroyGsp`: GSP-RM lets go of the buffer first (errors are
@@ -6209,6 +6229,8 @@ impl Ga10xGpu {
 
     #[inline(never)]
     fn quarantine_skipped_teardown(&mut self) {
+        // as in `teardown`
+        crate::uvm_r620::close(self.gpu_id);
         self.restore_laptop_tgp_override_locked();
         self.publish_laptop_tgp_teardown_status_locked();
         // SAFETY: as in `teardown`
@@ -6431,13 +6453,15 @@ pub extern "C" fn nv_rs_ga10x_asleep(gpu_id: u32) -> bool {
         .any(|s| s.state.load(Ordering::Acquire) == SLEEPING && s.gpu_id.load(Ordering::Relaxed) == gpu_id)
 }
 
-/// Whether GSP-RM can save its state on `gpu_id`.
+/// Whether GSP-RM can save its state on `gpu_id`, and nothing uses the GPU without the RM API node's lock, as the
+/// replayable fault service does (`uvm_r620_faults`, off by default).
 #[cfg(not(test))]
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_ga10x_sleep_supported(gpu_id: u32) -> bool {
     let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
     // SAFETY: `gsp` is live while the slot is published, which the lock keeps so.
     get(gpu_id).is_some_and(|g| !g.gsp.is_null() && unsafe { (*g.gsp).sleep_supported() })
+        && !crate::uvm_r620::published(gpu_id)
 }
 
 /// Whether the GSP-RM that the driver booted on `gpu_id` still runs. A GPU that lost its power or was reset meanwhile
@@ -7318,6 +7342,8 @@ fn end_with_restore(
             .compare_exchange(ACTIVE, ENDING, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
         {
+            // no fault service pass from the ENDING mark on, before HMM retires the GPU's pages
+            crate::uvm_r620::close(gpu_id);
             vid_area_ending(gpu_id);
             let p = s.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
             // an HMM invalidation that got `p` before is done with it before it goes
@@ -7441,6 +7467,8 @@ pub(crate) fn mark_suspend_teardown_skipped(gpu_id: u32) {
             .compare_exchange(ACTIVE, ENDING, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
+            // as in `end`
+            crate::uvm_r620::close(gpu_id);
             vid_area_ending(gpu_id);
             let p = s.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
             // an HMM invalidation that got `p` before is done with it before it goes

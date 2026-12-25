@@ -592,16 +592,18 @@ read_log() {
 }
 
 LOG_ANCHOR=""
+LOG_FILTER_CONNECTOR=""
 if read_log "$WORK/dmesg.before"; then
   LOG_ANCHOR=$(tail -n 1 -- "$WORK/dmesg.before")
 fi
 [ -n "$LOG_ANCHOR" ] || note "kernel log not readable; the run cannot show a log window"
 
 log_window() {
-  local rc
+  local rc counts map=""
 
   LOG_STATE=unavailable
   LOG_ERRORS=0
+  LOG_IGNORED=0
   [ -n "$LOG_ANCHOR" ] || return 0
   read_log "$WORK/dmesg.after" || return 0
   if ! grep -Fxq -- "$LOG_ANCHOR" "$WORK/dmesg.after"; then
@@ -618,18 +620,24 @@ log_window() {
     LOG_STATE=incomplete
     return 0
   fi
-  LOG_ERRORS=$(grep -cE 'nvidia_rs[a-z_]*: .*(\*ERROR\*|[Rr]eject|[Ff]ail|[Tt]imeout)' \
-    "$WORK/dmesg.window" 2>/dev/null)
+  # When a flip-stage connector is selected and nv_conn_probe mapped its dpyId,
+  # tools/dmesg-errors.awk ignores DPCD/AUX probe failures on the other DP
+  # ports. Probe-only leaves LOG_FILTER_CONNECTOR empty and counts every error.
+  if [ -f "$WORK/display.log" ]; then
+    map="$WORK/display.log"
+  fi
+  counts=$(CONNECTOR_MAP="$map" \
+    SELECTED_CONNECTOR="$LOG_FILTER_CONNECTOR" \
+    awk -f "$TOOLS_DIR/dmesg-errors.awk" "$WORK/dmesg.window")
   rc=$?
   case $rc in
     0)
+      read -r LOG_ERRORS LOG_IGNORED <<<"$counts"
       LOG_STATE=complete ;;
-    1)
-      LOG_STATE=complete
-      LOG_ERRORS=0 ;;
     *)
       LOG_STATE=incomplete
       LOG_ERRORS=unavailable
+      LOG_IGNORED=unavailable
       return 0 ;;
   esac
 }
@@ -702,7 +710,7 @@ else
 fi
 if [ "$PROBE_ONLY" -eq 1 ]; then
   log_window
-  say "LOG $LOG_STATE errors=$LOG_ERRORS"
+  say "LOG $LOG_STATE errors=$LOG_ERRORS ignored=$LOG_IGNORED"
   if [ "$PROBE_CLASS" = unknown ]; then
     finish "probe-connector-unknown" 1
   fi
@@ -735,8 +743,6 @@ if [ "$INTERRUPTED" -eq 1 ]; then
 fi
 # Keep the handler installed through reporting: a signal during log_window or
 # the report still lets the common path publish TEARDOWN and VERDICT.
-
-log_window
 
 STAGE1=error
 STAGE1_REASON="rc=$STAGE_RC"
@@ -774,6 +780,11 @@ case $STAGE_RC in
   6) STAGE1=fail; STAGE1_REASON="the test pattern could not be removed from the CRTC" ;;
   7) STAGE1=interrupted; STAGE1_REASON="interrupted by a signal" ;;
 esac
+# Filter only against the connector the helper actually tested.
+if [ -n "${RESULT_CONNECTOR:-}" ]; then
+  LOG_FILTER_CONNECTOR=$RESULT_CONNECTOR
+fi
+log_window
 say "STAGE1 $STAGE1 $STAGE1_REASON"
 grep -E '^(TEARDOWN|RESULT) ' "$WORK/stage1.log" | sed 's/^/  /' | tee -a "$VERDICT_FILE"
 TEARDOWN_PIPE=("${PIPESTATUS[@]}")
@@ -782,7 +793,7 @@ if [ "${TEARDOWN_PIPE[0]}" -gt 1 ] ||
    [ "${TEARDOWN_PIPE[2]}" -ne 0 ]; then
   publish_failed
 fi
-say "LOG $LOG_STATE errors=$LOG_ERRORS"
+say "LOG $LOG_STATE errors=$LOG_ERRORS ignored=$LOG_IGNORED"
 
 # --- verdict --------------------------------------------------------------
 #

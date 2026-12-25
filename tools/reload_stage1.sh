@@ -55,7 +55,6 @@ fi
 # lock keeps the other desktop scripts out, not the package manager or a build, and a file replaced or removed after
 # this point must change neither what was checked nor what is installed, loaded or restored. nvidia_rs.ko and the
 # bridge come from the repository build when present (they replace the installed ones), else from the installed ones.
-NV_RS_RUNNING_BRIDGE=/run/nvidia-rs-running-bridge.ko
 STAGE="$(mktemp -d /run/nvidia-rs-reload.XXXXXX)"
 # The copies written beside the installed modules (nv_rs_staged) go on every exit too: a failed write must not leave a
 # finished copy filling the modules' filesystem. The previous nvidia_rs.ko nv_rs_publish_pair keeps (nv_rs_pair_keep)

@@ -3,10 +3,15 @@
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT / "tests/vm") not in sys.path:
+    sys.path.insert(0, str(ROOT / "tests/vm"))
+from cc_helper import cc_cmd, run_probe  # noqa: E402
+
 DRM_C = ROOT / "kernel-open/nvidia-drm/nvidia_rs_drm.c"
 MODESET_C = ROOT / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
 
@@ -402,12 +407,12 @@ int main(void)
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "test_audio_eld"
             subprocess.run(
-                ["cc", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
+                [*cc_cmd(), "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
                 input=harness,
                 text=True,
                 check=True,
             )
-            subprocess.run([str(exe)], check=True)
+            run_probe(exe, "modeset_audio_eld", cwd=tmp)
 
     def test_hdmi_packet_bytes_and_core_idle_poll(self) -> None:
         src = MODESET_C.read_text(encoding="utf-8")
@@ -485,8 +490,8 @@ int main(void)
         with tempfile.TemporaryDirectory() as tmp:
             c, exe = Path(tmp) / "t.c", Path(tmp) / "t"
             c.write_text(harness, encoding="utf-8")
-            subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-o", exe, c], check=True)
-            subprocess.run([exe], check=True)
+            subprocess.run([*cc_cmd(), "-Wall", "-Wextra", "-Werror", "-o", str(exe), str(c)], check=True)
+            run_probe(exe, "hdmi_packet_bytes_and_core_idle_poll", cwd=tmp)
 
 
 if __name__ == "__main__":

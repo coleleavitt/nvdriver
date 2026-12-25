@@ -524,6 +524,18 @@ static int nv_rs_uvm_file_tools_copy(void *file, u32 command, u8 *block, size_t 
     (void)file; (void)command; (void)block; (void)length;
     return 0;
 }
+/* only for a pageable UVM_MIGRATE, which this fixture's ioctl never defers */
+static int nv_rs_uvm_hmm_migrate_api(struct nv_rs_uvm_handle *handle, u8 *buf, size_t size, bool to_gpu,
+                                     u64 serial)
+{
+    (void)handle; (void)buf; (void)size; (void)to_gpu; (void)serial;
+    abort();
+}
+static u64 nv_rs_uvm_hmm_migrate_serial(struct nv_rs_uvm_handle *handle, const u8 *buf, size_t size)
+{
+    (void)handle; (void)buf; (void)size;
+    abort();
+}
 /* REGISTER_GPU's retain_gpu -> retain_parent_slot: the pending GPUs first, then the new one. */
 static unsigned registrations;
 static int nv_rs_uvm_file_ioctl(void *file, u32 command, u8 *block, size_t length, bool mm_same,
@@ -687,6 +699,8 @@ class DeferredRemoveTest(unittest.TestCase):
                 define(source, "NV_RS_UVM_MM_INITIALIZE"),
                 define(source, "NV_RS_UVM_EXPORT_DMABUF"),
                 define(source, "NV_RS_UVM_MIGRATE"),
+                define(source, "NV_RS_UVM_PAGEABLE_MIGRATE_CPU"),
+                define(source, "NV_RS_UVM_PAGEABLE_MIGRATE_GPU"),
                 "struct rw_semaphore { int unused; };",
                 "struct list_head { struct list_head *next, *prev; };",
                 "typedef struct { int unused; } spinlock_t;",

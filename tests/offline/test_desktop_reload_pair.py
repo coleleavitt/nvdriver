@@ -266,7 +266,7 @@ class PublishPairTests(unittest.TestCase):
         restore = source[source.index("restore_module() {"):]
         restore = restore[:restore.index("        nvidia_modeset)")]
         self.assertIn('cp -- "${OLD_BRIDGE_KO}" "${NV_RS_RUNNING_BRIDGE}.new"', restore)
-        start = source[source.index("NV_RS_RUNNING_BRIDGE=/run/"):source.index("# That copy is only a recovery")]
+        start = source[source.index('OLD_BRIDGE_KO=""\n'):source.index("# That copy is only a recovery")]
         self.assertIn('nv_rs_module_runs_file nvidia_rs_modeset_bridge "${NV_RS_RUNNING_BRIDGE}"', start)
         self.assertLess(source.index('rm -f -- "${NV_RS_RUNNING_BRIDGE}"\n'), source.index("=== Reload complete ==="))
 
@@ -279,7 +279,11 @@ class PublishPairTests(unittest.TestCase):
         # the kept core goes only through nv_rs_publish_pair, once the installed pair is whole again
         self.assertNotIn("nv_rs_pair_keep", trap)
         # An inherited path must never become a root cleanup target, even on an early exit.
-        self.assertLess(source.index("NV_RS_RUNNING_BRIDGE=/run/"), source.index("trap 'rm -f -- "))
+        # It is assigned in tools/desktop_release.sh, which the reload reads in before it sets the trap.
+        release = (ROOT / "tools/desktop_release.sh").read_text()
+        self.assertIn("\nNV_RS_RUNNING_BRIDGE=/run/", release)
+        self.assertNotIn("NV_RS_RUNNING_BRIDGE=", source)
+        self.assertLess(source.index('. "${REPO_ROOT}/tools/desktop_release.sh"'), source.index("trap 'rm -f -- "))
         self.assertIn('"${NV_RS_RUNNING_BRIDGE}.new"', trap)
         self.assertNotIn('"${NV_RS_RUNNING_BRIDGE}" ', trap)
 

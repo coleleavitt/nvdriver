@@ -11,6 +11,7 @@
 #include <linux/magic.h>
 #include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/namei.h>
 #include <linux/pci.h>
 #include <linux/sched.h>
@@ -67,6 +68,22 @@ bool nv_rs_uvm_kchan_enabled(void);
 bool nv_rs_uvm_kchan_enabled(void)
 {
     return uvm_kchan;
+}
+
+/* The UVM kernel channel's producer mutex (uvm_kchan.rs): held for each push's submit and wait, and while a channel's
+ * push port is published or withdrawn. A leaf: nothing holding it takes another lock that may wait. */
+static DEFINE_MUTEX(nv_rs_uvm_kchan_mutex);
+
+void nv_rs_uvm_kchan_lock(void);
+void nv_rs_uvm_kchan_lock(void)
+{
+    mutex_lock(&nv_rs_uvm_kchan_mutex);
+}
+
+void nv_rs_uvm_kchan_unlock(void);
+void nv_rs_uvm_kchan_unlock(void)
+{
+    mutex_unlock(&nv_rs_uvm_kchan_mutex);
 }
 
 bool nv_rs_ga10x_gsp_enabled(void);

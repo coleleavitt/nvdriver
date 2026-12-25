@@ -9,6 +9,7 @@
 #include <linux/errno.h>
 #include <linux/mm.h>
 #include <linux/mutex.h>
+#include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/types.h>
 #if IS_ENABLED(CONFIG_HMM_MIRROR) && IS_ENABLED(CONFIG_MMU_NOTIFIER)
@@ -32,6 +33,23 @@ void nv_rs_hmm_lock(void)
 void nv_rs_hmm_unlock(void)
 {
     mutex_unlock(&nv_rs_hmm_mutex);
+}
+
+bool nv_rs_hmm_vma_range_valid(struct mm_struct *mm, u64 start, u64 length)
+{
+    const u64 end = start + length;
+    struct vm_area_struct *vma;
+
+    if (!mm)
+        return false;
+    vma = find_vma_intersection(mm, (unsigned long)start, (unsigned long)end);
+    while (vma && vma->vm_start <= start) {
+        if (vma->vm_end >= end)
+            return true;
+        start = vma->vm_end;
+        vma = find_vma_intersection(mm, (unsigned long)start, (unsigned long)end);
+    }
+    return false;
 }
 
 #if IS_ENABLED(CONFIG_HMM_MIRROR) && IS_ENABLED(CONFIG_MMU_NOTIFIER)
@@ -160,6 +178,97 @@ int nv_rs_hmm_vma_check(struct mm_struct *mm, u64 addr, u64 *vm_start, u64 *vm_e
     return 0;
 }
 
+#if defined(NV_RS_GUP_REMOTE_HAS_VMAS)
+#define nv_rs_get_user_pages_remote(mm, start, n, flags, pages) \
+    get_user_pages_remote(mm, start, n, flags, pages, NULL, NULL)
+#else
+#define nv_rs_get_user_pages_remote(mm, start, n, flags, pages) \
+    get_user_pages_remote(mm, start, n, flags, pages, NULL)
+#endif
+
+/* uvm_populate_pageable.c's handle_fault (:49-70 [OGKM 615]): each page faulted as a remote access */
+static int nv_rs_hmm_handle_fault(struct vm_area_struct *vma, u64 start, u64 end, bool write)
+{
+    unsigned int flags = FAULT_FLAG_REMOTE | (write ? FAULT_FLAG_WRITE : 0);
+    u64 addr;
+
+    for (addr = start; addr < end; addr += PAGE_SIZE) {
+        vm_fault_t ret = handle_mm_fault(vma, (unsigned long)addr, flags, NULL);
+
+        if (ret & VM_FAULT_ERROR)
+            return vm_fault_to_errno(ret, flags);
+        cond_resched();
+    }
+    return 0;
+}
+
+/* uvm_populate_pageable_vma (uvm_populate_pageable.c:92-157 [OGKM 615]) over [start, end), inside one VMA: two rounds
+ * of handle_fault, then get_user_pages_remote over the range unless the VMA is VM_IO or VM_PFNMAP (should_use_gup with
+ * UVM_POPULATE_PAGEABLE_FLAG_ALLOW_SPECIAL); fewer pages than asked is -ENOMEM. Stock passes no page array; here the
+ * pages are taken a batch at a time and put again, which faults the same pages. */
+static int nv_rs_hmm_populate_vma(struct vm_area_struct *vma, u64 start, u64 end, bool write, bool special)
+{
+    struct page *pages[16];
+    int err;
+
+    err = nv_rs_hmm_handle_fault(vma, start, end, write);
+    if (!err)
+        err = nv_rs_hmm_handle_fault(vma, start, end, write);
+    if (err || special)
+        return err;
+    while (start < end) {
+        unsigned long n = min_t(u64, ARRAY_SIZE(pages), (end - start) >> PAGE_SHIFT);
+        long got = nv_rs_get_user_pages_remote(vma->vm_mm, (unsigned long)start, n, write ? FOLL_WRITE : 0, pages);
+        long i;
+
+        if (got < 0)
+            return (int)got;
+        for (i = 0; i < got; i++)
+            put_page(pages[i]);
+        if ((unsigned long)got < n)
+            return -ENOMEM;
+        start += (u64)got << PAGE_SHIFT;
+        cond_resched();
+    }
+    return 0;
+}
+
+/* [start, start + length) a VMA at a time: each checked as uvm_hmm_vma_is_valid does, and populated when populate */
+static int nv_rs_hmm_vma_walk(struct mm_struct *mm, u64 start, u64 length, bool populate)
+{
+    const u64 end = start + length;
+    u64 addr = start;
+
+    while (addr < end) {
+        u64 vm_start = 0, vm_end = 0, stop;
+        bool writable = false, special = false;
+        struct vm_area_struct *vma;
+        int err;
+
+        err = nv_rs_hmm_vma_check(mm, addr, &vm_start, &vm_end, &writable, &special);
+        if (err)
+            return err;
+        vma = find_vma(mm, (unsigned long)addr);
+        stop = min(end, vm_end);
+        /* hmm_make_resident_cpu: write access on a VM_WRITE VMA; a VM_IO or VM_PFNMAP one is populated for write */
+        err = populate ? nv_rs_hmm_populate_vma(vma, addr, stop, writable || special, special) : 0;
+        if (err)
+            return err;
+        addr = stop;
+    }
+    return 0;
+}
+
+int nv_rs_hmm_make_resident_cpu(struct mm_struct *mm, u64 start, u64 length)
+{
+    return nv_rs_hmm_vma_walk(mm, start, length, true);
+}
+
+int nv_rs_hmm_vma_eligible_range(struct mm_struct *mm, u64 start, u64 length)
+{
+    return nv_rs_hmm_vma_walk(mm, start, length, false);
+}
+
 int nv_rs_hmm_range_fault(struct nv_rs_hmm_notifier *notifier, u64 start, u64 npages, bool write, u64 *pfns,
                           unsigned long *seq)
 {
@@ -277,6 +386,16 @@ void nv_rs_hmm_notifier_remove(struct nv_rs_hmm_notifier *notifier)
 
 int nv_rs_hmm_vma_check(struct mm_struct *mm, u64 addr, u64 *vm_start, u64 *vm_end, bool *writable,
                         bool *io_pfnmap)
+{
+    return -EOPNOTSUPP;
+}
+
+int nv_rs_hmm_make_resident_cpu(struct mm_struct *mm, u64 start, u64 length)
+{
+    return -EOPNOTSUPP;
+}
+
+int nv_rs_hmm_vma_eligible_range(struct mm_struct *mm, u64 start, u64 length)
 {
     return -EOPNOTSUPP;
 }

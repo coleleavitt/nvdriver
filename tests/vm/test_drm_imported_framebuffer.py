@@ -5,6 +5,11 @@ import subprocess
 import tempfile
 import unittest
 
+if __package__:
+    from .cc_helper import cc_cmd, run_probe
+else:
+    from cc_helper import cc_cmd, run_probe
+
 
 DRIVER = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-drm/nvidia_rs_drm.c"
 MOCK = r'''
@@ -209,9 +214,9 @@ class ImportedFramebufferTest(unittest.TestCase):
                      definition(source, "static int nv_rs_plane_atomic_check(", "\n}")]
         with tempfile.TemporaryDirectory() as directory:
             probe = Path(directory) / "probe"
-            subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
+            subprocess.run([*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(probe)],
                            input="\n".join([MOCK, *callbacks, CASES]), text=True, check=True)
-            subprocess.run([probe], cwd=directory, check=True)
+            run_probe(probe, "drm_imported_framebuffer", cwd=directory)
 
 
 if __name__ == "__main__":

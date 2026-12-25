@@ -155,7 +155,7 @@ impl FifoMemory {
         let words = fifo::single_channel_runlist(channel).map_err(Error::Encoding)?;
         let mut bytes = [0u8; 32];
         for (word, slot) in words.iter().zip(bytes.as_chunks_mut::<4>().0.iter_mut()) {
-            slot.copy_from_slice(&word.to_le_bytes());
+            nv_rs_core::le::idx::put_u32(slot, 0, *word);
         }
         let lease = self.lease.as_ref().ok_or(Error::State)?;
         let _operation = unsafe { lease.lock_register_io() }.map_err(Error::Lifetime)?;

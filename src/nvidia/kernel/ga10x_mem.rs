@@ -55,12 +55,14 @@ unsafe extern "C" {
     fn nv_rs_pci_bar1_wc_read64(pci: *mut c_void, rel_off: u64, value: *mut u64) -> i32;
     fn nv_rs_pci_bar1_wc_read_block(pci: *mut c_void, rel_off: u64, vals: *mut u64, count: u32) -> i32;
     fn nv_rs_pci_bar1_wc_write64(pci: *mut c_void, rel_off: u64, value: u64) -> i32;
+    #[cfg(not(test))]
     fn nv_rs_pci_bar1_wc_write64_batch(
         pci: *mut c_void,
         rel_off: u64,
         vals: *const u64,
         count: u32,
     ) -> i32;
+    #[cfg(not(test))]
     fn nv_rs_pci_bar1_wc_zero64_batch(pci: *mut c_void, rel_off: u64, count: u32) -> i32;
     fn nv_rs_pci_bar1_wc_write_words(
         pci: *mut c_void,
@@ -350,6 +352,7 @@ impl PtWindow {
     }
 
     /// Contiguous 64-bit non-tearing PTE writes starting at `fb` with a single trailing WC flush.
+    #[cfg(not(test))]
     pub fn wr64_batch(&self, fb: u64, vals: &[u64]) -> bool {
         if vals.is_empty() {
             return true;
@@ -368,6 +371,7 @@ impl PtWindow {
     }
 
     /// Contiguous 64-bit non-tearing PTE clears starting at `fb` with a single trailing WC flush.
+    #[cfg(not(test))]
     pub fn zero64_batch(&self, fb: u64, count: u32) -> bool {
         if count == 0 {
             return true;
@@ -383,6 +387,7 @@ impl PtWindow {
 
     /// One 8-byte entry at FB address `fb`, through the same BAR1 window as [`Self::wr64`]. `None`: `fb` is
     /// unaligned or outside the area, or the read failed. A failed read is not a zero entry.
+    #[cfg(not(test))]
     pub fn rd64(&self, fb: u64) -> Option<u64> {
         let rel = self.check_range(fb, 1)?;
         let mut v = 0u64;
@@ -2551,20 +2556,22 @@ impl Ga10xMem {
     /// Settles the tables [`Self::unsparsify_range`], [`Self::unmap4k_range_opt`] or [`Self::sparsify_range`]
     /// detached from `root`, after its caller flushed FB and invalidated the TLB (`invalidated`: both succeeded). Then
     /// every detached table of `root` is freed: the invalidation also drops any reference an earlier failed one left.
+    /// `root` 0, as for the invalidation, stands for every VA space.
     /// Otherwise the GPU may still hold their addresses, so they stay detached until a later call here that follows a
-    /// successful invalidation (a sparse reservation or free, an unmap, or any DMA map or unmap through
-    /// `sync_dma_vas`; a context-buffer unmap invalidates without an FB flush and does not call this), or until the VA
-    /// space is freed (`vas_release`).
+    /// successful invalidation (a sparse reservation or free, an unmap, also of a context buffer, or any DMA map or
+    /// unmap through `sync_dma_vas`), or until the VA space is freed (`vas_release`).
     #[inline(never)]
     pub fn retire_detached_tables(&mut self, root: u64, invalidated: bool) {
         if !invalidated {
             return;
         }
-        let Some(idx) = self.vas_pages.iter().position(|e| root != 0 && e.root == root) else {
-            return;
-        };
-        while let Some(page) = self.vas_pages.as_mut_slice()[idx].detached.pop() {
-            self.free(page, 0x1000);
+        for idx in 0..self.vas_pages.len() {
+            if root != 0 && self.vas_pages.as_slice()[idx].root != root {
+                continue;
+            }
+            while let Some(page) = self.vas_pages.as_mut_slice()[idx].detached.pop() {
+                self.free(page, 0x1000);
+            }
         }
     }
 

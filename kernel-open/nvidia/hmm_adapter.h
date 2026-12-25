@@ -36,6 +36,25 @@ void nv_rs_hmm_notifier_remove(struct nv_rs_hmm_notifier *notifier);
 int nv_rs_hmm_vma_check(struct mm_struct *mm, u64 addr, u64 *vm_start, u64 *vm_end, bool *writable,
                         bool *io_pfnmap);
 
+/* uvm_is_valid_vma_range (uvm_policy.c:40-58 [OGKM 615]): VMAs cover [start, start + length) without a hole. Caller
+ * holds the mmap_lock for read. */
+bool nv_rs_hmm_vma_range_valid(struct mm_struct *mm, u64 start, u64 length);
+
+/* UVM_MIGRATE to the CPU over pageable memory (uvm_hmm_migrate_ranges, uvm_hmm.c:3464-3510 [OGKM 615]), a VMA at a
+ * time: -EFAULT at an address hmm_va_block_find_create refuses (uvm_hmm_vma_is_valid), else the pages made resident on
+ * the CPU, a device-private page brought back to system memory by its migrate_to_ram and a page resident nowhere
+ * faulted in (uvm_hmm_va_block_migrate_locked's CPU destination, uvm_hmm.c:3319-3462, and hmm_make_resident_cpu:
+ * write access on a VM_WRITE VMA, a VM_IO or VM_PFNMAP VMA populated for write). The pages are populated as
+ * uvm_populate_pageable_vma does it, so an error is that function's errno where stock's hmm_range_fault would give
+ * -EFAULT. Caller holds the mmap_lock for read and none of the driver's locks: a migrate_to_ram takes them. */
+int nv_rs_hmm_make_resident_cpu(struct mm_struct *mm, u64 start, u64 length);
+
+/* The VMA half of hmm_va_block_find_create's refusal (uvm_hmm_vma_is_valid, uvm_hmm.c:573-589 [OGKM 615]) over
+ * [start, start + length) without populating a page: -EFAULT at the first address nv_rs_hmm_make_resident_cpu would
+ * refuse, else 0. For a GPU destination whose pages move at their GPU fault (stock divergence SD-172). Caller holds
+ * the mmap_lock for read. */
+int nv_rs_hmm_vma_eligible_range(struct mm_struct *mm, u64 start, u64 length);
+
 /* hmm_make_resident_cpu's hmm_range_fault (uvm_hmm.c:2479-2541) over npages pages from start, write access when
  * write: pfns[] receives the HMM pfns, *seq the notifier sequence to check with nv_rs_hmm_read_retry before the pages
  * are used. -EBUSY means a concurrent invalidation: retry. Caller holds the mmap_lock for read. */

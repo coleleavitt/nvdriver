@@ -13,6 +13,11 @@ import subprocess
 import tempfile
 import unittest
 
+if __package__:
+    from .cc_helper import cc_cmd, run_probe
+else:
+    from cc_helper import cc_cmd, run_probe
+
 ROOT = Path(__file__).resolve().parents[2]
 MODESET_SOURCE = ROOT / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
 ABI_HEADER = ROOT / "kernel-open/nvidia-modeset/nv_rs_kms_abi.h"
@@ -383,10 +388,10 @@ class UnloadRetainedBackingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "probe"
             subprocess.run(
-                ["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(probe)],
+                [*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(probe)],
                 input=program, text=True, check=True,
             )
-            subprocess.run([probe], cwd=tmp, check=True)
+            run_probe(probe, "modeset_unload_retained_backing", cwd=tmp)
 
 
 if __name__ == "__main__":

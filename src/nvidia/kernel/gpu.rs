@@ -814,6 +814,14 @@ impl LockedGpuRegisters {
     pub(crate) fn devinit_progress(&self) -> &Cell<DevinitProgress> {
         unsafe { &(*self.registers.gpu.raw.as_ptr()).devinit_progress }
     }
+    /// Whether a system or a runtime suspend has begun. Stock skips the PreOS start only for GC6 entry
+    /// (GPU+69e4 = 1, 5e6ece) and does start it for standby and hibernate: stock divergence SD-141.
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn suspending(&self) -> bool {
+        // SAFETY: the lease behind this guard keeps the GPU alive, and `pm` is only read.
+        let pm = unsafe { &*ptr::addr_of!((*self.registers.gpu.raw.as_ptr()).pm) };
+        pm.is_suspended() || pm.is_runtime_suspended()
+    }
     pub(crate) fn retain_devinit_dma(&mut self, dma: LinuxDma) {
         unsafe {
             let gpu = self.registers.gpu.raw.as_ptr();

@@ -133,7 +133,7 @@ impl LinuxRegistry {
         if name.len() >= buffer.len() {
             return Err(Error::Key);
         }
-        buffer[..name.len()].copy_from_slice(name);
+        nv_rs_core::le::idx::copy(&mut buffer[..name.len()], name);
         let name = CStr::from_bytes_until_nul(&buffer).map_err(|_| Error::Key)?;
         let result = self.read_dword_base(parent, name)?;
         self.last = Some((key, result.status));

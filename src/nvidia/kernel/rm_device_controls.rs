@@ -39,7 +39,7 @@ pub fn host_caps_v2(bytes: &mut [u8], state: HostState) -> NvStatus {
     {
         caps |= 0x20;
     }
-    bytes.copy_from_slice(&[0, 0, caps]);
+    nv_rs_core::le::idx::copy(bytes, &[0, 0, caps]);
     NvStatus::OK
 }
 /// Original022202→030463 cached-registry path, ENG_INVALID wildcard. Adjacent
@@ -53,7 +53,7 @@ pub fn class_list_v2(bytes: &mut [u8], state: ClassState<'_>, api_lock_owned: bo
     if !api_lock_owned {
         return NvStatus(0x2f);
     }
-    bytes[..4].copy_from_slice(&200u32.to_le_bytes());
+    nv_rs_core::le::idx::put_u32(bytes, 0, 200);
     let mut count = 0usize;
     let mut last = 0u32;
     let mut overflow = false;
@@ -64,7 +64,7 @@ pub fn class_list_v2(bytes: &mut [u8], state: ClassState<'_>, api_lock_owned: bo
         if last != entry.class {
             if count < 200 {
                 let at = 4 + count * 4;
-                bytes[at..at + 4].copy_from_slice(&entry.class.to_le_bytes());
+                nv_rs_core::le::idx::put_u32(bytes, at, entry.class);
             } else {
                 overflow = true;
             }
@@ -75,7 +75,7 @@ pub fn class_list_v2(bytes: &mut [u8], state: ClassState<'_>, api_lock_owned: bo
     if overflow {
         return NvStatus(0x3a);
     }
-    bytes[..4].copy_from_slice(&(count as u32).to_le_bytes());
+    nv_rs_core::le::idx::put_u32(bytes, 0, count as u32);
     NvStatus::OK
 }
 
@@ -171,13 +171,13 @@ impl<S: nv_rs_core::gpu::rom_cache::Storage> Suppression<S> {
             self.storage.free(buffer);
             return Err(CacheError::Storage);
         }
-        buffer.as_mut()[..4].copy_from_slice(&((count + 1) as u32).to_le_bytes());
+        nv_rs_core::le::idx::put_u32(buffer.as_mut(), 0, (count + 1) as u32);
         at = 0;
         for (index, slot) in self.values.iter_mut().take(count).enumerate() {
             let (value, next) = hex_token(text, at, end);
             at = next;
             *slot = value;
-            buffer.as_mut()[4 + index * 4..8 + index * 4].copy_from_slice(&value.to_le_bytes());
+            nv_rs_core::le::idx::put_u32(buffer.as_mut(), 4 + index * 4, value);
         }
         self.buffer = Some(buffer);
         self.count = count;

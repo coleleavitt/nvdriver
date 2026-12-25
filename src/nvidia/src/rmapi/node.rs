@@ -6331,16 +6331,19 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if let Some(ref old_exp) = self.exports.slots[slot_idx] {
             Self::release_exported_object(&mut self.classes, os, engine, old_exp);
         }
-        self.exports.slots[slot_idx] = Some(ExportedObject {
+        // `mem` is stored on its own: `entry` and `mem` in one copy are more than 128 bytes, which LLVM
+        // copies with a `memcpy` call. The kernel object must not make one.
+        let slot = self.exports.slots[slot_idx].insert(ExportedObject {
             fd_owner,
             index,
             class,
             internal_class,
             high_priority,
             entry,
-            mem,
+            mem: None,
             rusd_ref,
         });
+        slot.mem = mem;
         status::OK
     }
 

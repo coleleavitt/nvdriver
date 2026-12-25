@@ -6,22 +6,18 @@
 //!
 //! Nothing here touches a register.
 use crate::gpu::legacy_hal::mmu_v1::{MMU_CTRL_VM_PG_SIZE_64K, NV_PFB_PRI_MMU_CTRL};
-use crate::gpu::legacy_hal::MmioOp;
+use crate::gpu::legacy_hal::{readable_u32, MmioOp};
 
 /// GM10x has this bit at `0x17e264`.
 pub const LTC_BIG_PAGE_CTRL: u32 = 0x17_e8c0;
 pub const LTC_BIG_PAGE_128K: u32 = 1 << 1;
-
-const fn readable(value: u32) -> bool {
-    value != u32::MAX && value >> 20 != 0xbad
-}
 
 /// Selects the big page size, 64 or 128 KiB (`_nv030945rm` of 470.256.02, which its installer
 /// selects for GK10x; nouveau `gf100_fb_init_page` and `gk104_ltc_init`). `mmu` and `ltc` are
 /// the values read from `NV_PFB_PRI_MMU_CTRL` and `LTC_BIG_PAGE_CTRL`. Page tables built for
 /// the other size are invalid afterwards.
 pub const fn set_size(bytes: u32, mmu: u32, ltc: u32) -> Option<[MmioOp; 2]> {
-    if !readable(mmu) || !readable(ltc) {
+    if !readable_u32(mmu) || !readable_u32(ltc) {
         return None;
     }
     let (mmu, ltc) = match bytes {

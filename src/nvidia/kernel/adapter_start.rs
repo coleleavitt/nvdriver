@@ -33,6 +33,7 @@ unsafe extern "C" {
     fn nv_rs_bringup_bar1() -> bool;
     fn nv_rs_runtime_engines() -> bool;
     fn nv_rs_pascal_cold_post_unverified() -> bool;
+    fn nv_rs_gp100_cold_post() -> bool;
     fn nv_rs_nvlink_enabled() -> bool;
     fn nv_rs_bringup_note(pci: *mut core::ffi::c_void, code: u32, value: u32);
     fn nv_rs_legacy_fw_log(pci: *mut core::ffi::c_void, what: *const u8, err: i32);
@@ -2770,6 +2771,18 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     }
 
     let mut guard = unsafe { lease.lock_register_io() }?;
+
+    // Opt-in cold POST of a never-started Tesla P100 (GP100) from its own VBIOS DEVINIT
+    // on the PMU (module parameter `gp100_cold_post`, default off), before the VRAM-size
+    // read below sees a cold card's `0x100ce0` at or below 512 MiB. Off: no call, no
+    // register access.
+    #[cfg(not(nv_rs_edu_guest))]
+    if runtime
+        && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100
+        && unsafe { nv_rs_gp100_cold_post() }
+    {
+        crate::gp100_devinit::post_if_cold(&mut guard)?;
+    }
 
     // 0. 3-tier VRAM sizing (Maxwell: per-FBPA CSTATUS sum of `_nv043986rm`/`_nv043987rm`,
     //    Pascal `0x100ce0` bitfield; stock uses `_nv041679rm` from GP102, GP100 takes `_nv043987rm`),

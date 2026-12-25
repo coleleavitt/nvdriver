@@ -312,6 +312,9 @@ elif [ "${NV_RS_FORM}" != 580 ]; then
     fi
 fi
 
+# The withdrawn menu reaches the disk before the first module is replaced: a power loss between the replacements
+# then boots a menu that offers no entry loading them (/boot may be another file system than the module tree).
+sync
 echo "=== 2. Installing signed modules to ${DEST_DIR} (stock ${STOCK_DESC} untouched) ==="
 install -d -m 0755 "${DEST_DIR}"
 # Each module is written beside its installed copy first (nv_rs_staged: .NAME.new, which neither depmod nor modprobe
@@ -620,6 +623,9 @@ systemctl daemon-reload
 systemctl enable nvidia-rs-boot.service
 fi
 
+# The modules, their index, the hook and the rules reach the disk before an entry that loads them is published: a
+# power loss after the menu was written would otherwise boot that entry into what was still only in the page cache.
+sync
 echo "=== 5. Installing GRUB entries (/etc/grub.d/42_nvidia_rs) ==="
 if [ "${GRUB_STYLE}" = debian ]; then
 install -d -m 0755 /etc/default/grub.d
@@ -716,7 +722,24 @@ if [ "${NV_RS_FORM}" != 580 ]; then
 fi
 if [ "${PUBLISH_STAGE1}" = 0 ]; then
     # Nor the bridge of an earlier install beside a core it may not go with: the Stage 1 entry that loaded it is gone.
-    rm -f -- "${DEST_DIR}/nvidia_rs_modeset_bridge.ko"
+    # A Stage 1 session that runs that bridge still reloads with it (reload_stage1.sh puts the running bridge back
+    # when a teardown fails, and refuses to tear down without it): the running build is kept for this boot where
+    # reload_stage1.sh also looks (NV_RS_RUNNING_BRIDGE), unless a copy of it is already there.
+    BRIDGE_INSTALLED="${DEST_DIR}/nvidia_rs_modeset_bridge.ko"
+    if [ -f "${BRIDGE_INSTALLED}" ] && nv_rs_module_runs_file nvidia_rs_modeset_bridge "${BRIDGE_INSTALLED}" &&
+        ! { [ -f "${NV_RS_RUNNING_BRIDGE}" ] &&
+            nv_rs_module_runs_file nvidia_rs_modeset_bridge "${NV_RS_RUNNING_BRIDGE}"; }; then
+        if cp -- "${BRIDGE_INSTALLED}" "${NV_RS_RUNNING_BRIDGE}.new" &&
+            mv -f -- "${NV_RS_RUNNING_BRIDGE}.new" "${NV_RS_RUNNING_BRIDGE}"; then
+            echo "note: the running Stage 1 bridge is kept in ${NV_RS_RUNNING_BRIDGE} for this boot; the next boot" \
+                "offers no Stage 1 entry until a 580 bridge is installed" >&2
+        else
+            rm -f -- "${NV_RS_RUNNING_BRIDGE}.new"
+            echo "warning: cannot keep the running Stage 1 bridge in ${NV_RS_RUNNING_BRIDGE}: reload_stage1.sh" \
+                "refuses to reload this session; reboot (into Stage 2 or the stock entry) first" >&2
+        fi
+    fi
+    rm -f -- "${BRIDGE_INSTALLED}"
     depmod -a "${KVER}"
 fi
 

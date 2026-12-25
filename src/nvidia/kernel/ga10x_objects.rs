@@ -176,6 +176,8 @@ struct Chan {
     own_mthd_size: u32,
     /// Kernel-allocated Falcon engine context buffer for NVDEC/NVENC/NVJPG/OFA (`kflcnAllocContext`).
     flcn_ctx_pa: u64,
+    /// Root and GPU VA it is mapped at (0: not mapped, or the root has retired and the mapping went with it).
+    flcn_ctx_root: u64,
     flcn_ctx_va: u64,
     flcn_ctx_size: u64,
     flcn_ctx_promoted: bool,
@@ -282,8 +284,9 @@ impl Vas {
     }
 }
 
-/// The GR context buffers of one released TSG whose unmap or TLB invalidation failed, so the GPU may still reach
-/// them through `root` (stock divergence SD-91). `root == 0`: a free slot.
+/// The GR context buffers of one released TSG, or the Falcon context buffer of one channel, whose unmap or TLB
+/// invalidation failed, so the GPU may still reach them through `root` (stock divergence SD-91). `root == 0`: a free
+/// slot.
 #[derive(Clone, Copy)]
 struct UnretiredGrBacking {
     root: u64,
@@ -317,9 +320,8 @@ pub(crate) struct Objects {
     /// Defensive fallback set only if kernel-heap growth fails when quarantining a root;
     /// forces global TLB invalidation on retry.
     unretired_vas_oom: bool,
-    /// GR context backing buffers whose `tsg_release` unmap/TLB invalidation failed; reclaimed inside
-    /// `retire_vas(root)` right before their `ctx_map_root` is freed for reuse, or during `release_all` at stop
-    /// (stock divergence SD-91).
+    /// GR and Falcon context buffers whose unmap or TLB invalidation failed; reclaimed inside `retire_vas(root)` right
+    /// before the root they are mapped in is freed for reuse, or during `release_all` at stop (stock divergence SD-91).
     unretired_gr_backing: KernelVec<UnretiredGrBacking>,
     chids: [u64; CHIDS / 64],
     next_chan_seq: u64,
@@ -360,8 +362,10 @@ impl Objects {
             .iter()
             .filter(|t| t.handle != 0 && t.ctx_map_root != 0)
             .count();
+        let mapped_falcons = self.active_channels().iter().filter(|c| c.flcn_ctx_root != 0).count();
         let Some(needed) = active_unretired
             .checked_add(live_mapped_tsgs)
+            .and_then(|n| n.checked_add(mapped_falcons))
             .and_then(|n| n.checked_add(1))
         else {
             return false;
@@ -1159,20 +1163,12 @@ fn take_test_tlb_inval_override() -> Option<bool> {
 }
 
 #[inline(never)]
-fn invalidate_tlb_inner(g: &mut Ga10xGpu, root: u64, flush_fb: bool) -> bool {
+fn flush_and_invalidate_tlb(g: &mut Ga10xGpu, root: u64) -> bool {
     #[cfg(test)]
     if let Some(ok) = take_test_tlb_inval_override() {
         return ok;
     }
-    (!flush_fb || g.fb_flush().is_ok()) && g.mem.tlb_invalidate(root).is_ok()
-}
-
-fn invalidate_tlb(g: &mut Ga10xGpu, pdb: u64) -> bool {
-    invalidate_tlb_inner(g, pdb, false)
-}
-
-fn flush_and_invalidate_tlb(g: &mut Ga10xGpu, root: u64) -> bool {
-    invalidate_tlb_inner(g, root, true)
+    g.fb_flush().is_ok() && g.mem.tlb_invalidate(root).is_ok()
 }
 
 /// Retries FB flush + TLB invalidation for a quarantined `(root, space_id)` whose `vas_release`
@@ -1452,8 +1448,9 @@ pub(crate) fn vas_dup(
     Ok(())
 }
 
-/// Keeps the GR context buffers of a released TSG until `root` retires. Stock frees them although the unmap or the TLB
-/// invalidation failed (stock divergence SD-91). `false`: no room, the caller leaves them on the dead TSG slot.
+/// Keeps the GR context buffers of a released TSG, or a channel's Falcon context buffer, until `root` retires. Stock
+/// frees them although the unmap or the TLB invalidation failed (stock divergence SD-91). `false`: no room, the caller
+/// leaves GR buffers on the dead TSG slot.
 #[inline(never)]
 fn record_unretired_gr_backing(
     g: &mut Ga10xGpu,
@@ -1477,7 +1474,7 @@ fn record_unretired_gr_backing(
     g.objs.unretired_gr_backing.push(entry).is_some()
 }
 
-/// Frees the GR context buffers kept for `root` (0: for every root), see stock divergence SD-91.
+/// Frees the context buffers kept for `root` (0: for every root), see stock divergence SD-91.
 #[inline(never)]
 fn drain_unretired_gr_backing_for_root(g: &mut Ga10xGpu, root: u64) {
     let n = g.objs.unretired_gr_backing.len();
@@ -1518,6 +1515,14 @@ fn drain_unretired_gr_backing_for_root(g: &mut Ga10xGpu, root: u64) {
     }
     if drained_dead_tsg {
         g.objs.shrink_tsg_end();
+    }
+    // A live channel keeps its Falcon context buffer and loses the mapping, as a live TSG does.
+    let chan_end = g.objs.chan_end;
+    for c in &mut g.objs.chan[..chan_end] {
+        if root == 0 || c.flcn_ctx_root == root {
+            c.flcn_ctx_root = 0;
+            c.flcn_ctx_va = 0;
+        }
     }
 }
 
@@ -1623,24 +1628,31 @@ fn inst_aperture(g: &Ga10xGpu) -> nv_rs_core::uvm::r620_faults::Aperture {
     }
 }
 
+/// Unmaps the first `len` bytes of the Falcon context buffer `pages` at `va` in `root` (0: it is not mapped). Returns
+/// the pages for the caller to free: none when the unmap or the TLB invalidation failed, then they wait for `root` to
+/// retire, in the slot reserved before they were mapped (stock divergence SD-91).
+#[inline(never)]
+fn unmap_falcon(g: &mut Ga10xGpu, root: u64, va: u64, len: u64, pages: (u64, u64)) -> (u64, u64) {
+    if unmap_ctx_bufs(g, root, &[va], &[len], root) {
+        return pages;
+    }
+    let _ = record_unretired_gr_backing(g, root, [pages.0, 0, 0], [pages.1, 0, 0]);
+    (0, 0)
+}
+
 /// Unmaps the Falcon context of slot `i` and takes it out of the slot. Returns its pages for the caller to retire.
+/// The slot has the root it is mapped in: the VA-space handle may be gone or name another space by now.
 #[inline(never)]
 fn chan_take_falcon(g: &mut Ga10xGpu, i: usize) -> (u64, u64) {
     let c = &mut g.objs.chan[i];
-    let (client, vas, va) = (c.client, c.vas, c.flcn_ctx_va);
+    let (root, va) = (c.flcn_ctx_root, c.flcn_ctx_va);
     let falcon = (c.flcn_ctx_pa, c.flcn_ctx_size);
     c.flcn_ctx_pa = 0;
+    c.flcn_ctx_root = 0;
     c.flcn_ctx_va = 0;
     c.flcn_ctx_size = 0;
     c.flcn_ctx_promoted = false;
-    if va != 0 {
-        let root = vas_root(g, client, vas).unwrap_or(0);
-        if !unmap_ctx_bufs(g, root, &[va], &[falcon.1], root) {
-            // Keep the bitmap reservation until stop if translation retirement failed.
-            return (0, 0);
-        }
-    }
-    falcon
+    unmap_falcon(g, root, va, falcon.1, falcon)
 }
 
 #[inline(never)]
@@ -1742,12 +1754,13 @@ fn unmap_ctx_bufs(
     if !any {
         return unmap_ok;
     }
-    let tlb_ok = invalidate_tlb(g, invalidate_pdb);
-    unmap_ok && tlb_ok
+    let invalidated = flush_and_invalidate_tlb(g, invalidate_pdb);
+    g.mem.retire_detached_tables(invalidate_pdb, invalidated);
+    unmap_ok && invalidated
 }
 
-// Only unpublished backing can bypass eviction. Failed invalidations leave
-// the allocation reserved until pool teardown, even on a definite rejection.
+// Only unpublished backing can bypass eviction. Pages whose invalidation
+// failed do not come here, even on a definite rejection: they stay reserved.
 #[inline(never)]
 fn release_ctx_pages(
     g: &mut Ga10xGpu, pages: &[(u64, u64)], published: bool,
@@ -2210,6 +2223,7 @@ pub(crate) fn channel_alloc(
         c.own_mthd = own_mthd;
         c.own_mthd_size = if own_mthd != 0 { mthd_size } else { 0 };
         c.flcn_ctx_pa = 0;
+        c.flcn_ctx_root = 0;
         c.flcn_ctx_va = 0;
         c.flcn_ctx_size = 0;
         c.flcn_ctx_promoted = false;
@@ -3141,10 +3155,14 @@ pub(crate) fn media_object_alloc(
         }
         let vas_root = vas_root(g, client, chan_vas).unwrap_or(0);
         let retrying_retained = has_ctx_backing;
-        let (pa, va, sz) = if retrying_retained {
+        let (pa, vas_root, va, sz) = if retrying_retained {
             let ch = &g.objs.chan[c];
-            (ch.flcn_ctx_pa, ch.flcn_ctx_va, ch.flcn_ctx_size)
+            (ch.flcn_ctx_pa, ch.flcn_ctx_root, ch.flcn_ctx_va, ch.flcn_ctx_size)
         } else {
+            // Room for the buffer in case its unmap fails later, as for a TSG's (`gr_object_alloc`).
+            if vas_root != 0 && !g.objs.reserve_unretired_gr_backing_slot() {
+                return Err(ENOMEM);
+            }
             let Some(pa) = alloc_ctx_zeroed(g, sz) else {
                 return Ok(ST_NO_MEMORY);
             };
@@ -3154,20 +3172,20 @@ pub(crate) fn media_object_alloc(
                 let mut off = 0u64;
                 while off < sz {
                     if let Err(err) = g.mem.map4k(vas_root, va + off, pa + off, g.mem.zero_fb) {
-                        if unmap_ctx_bufs(g, vas_root, &[va], &[off], vas_root) {
-                            g.mem.free(pa, sz);
-                        }
+                        let (pa, sz) = unmap_falcon(g, vas_root, va, off, (pa, sz));
+                        g.mem.free(pa, sz);
                         return Err(err);
                     }
                     off += 0x1000;
                 }
                 let _ = g.mem.tlb_invalidate(vas_root);
             }
-            (pa, va, sz)
+            (pa, vas_root, va, sz)
         };
         let discard_fresh = |g: &mut Ga10xGpu, published| {
-            if !retrying_retained && unmap_ctx_bufs(g, vas_root, &[va], &[sz], vas_root) {
-                release_ctx_pages(g, &[(pa, sz)], published);
+            if !retrying_retained {
+                let pages = unmap_falcon(g, vas_root, va, sz, (pa, sz));
+                release_ctx_pages(g, &[pages], published);
             }
         };
         let mut pb = crate::ga10x_mem::params(0x230).inspect_err(|_| discard_fresh(g, false))?;
@@ -3195,6 +3213,7 @@ pub(crate) fn media_object_alloc(
         if promotion_may_own_backing(reply) {
             let ch = &mut g.objs.chan[c];
             ch.flcn_ctx_pa = pa;
+            ch.flcn_ctx_root = vas_root;
             ch.flcn_ctx_va = va;
             ch.flcn_ctx_size = sz;
             ch.flcn_ctx_promoted = reply == Ok(0);
@@ -4574,6 +4593,8 @@ pub(crate) mod tests {
             fn fixture_pci_close(pci: *mut c_void) -> i32;
         }
         crate::ga10x_gsp::with_test_rm_replies(replies, |gsp| {
+            // GB20B
+            gsp.boot_id = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(0x1bb0_00a1, 0x1bba_1000);
             crate::ga10x::with_test_control_gpu(1, gsp, || {
                 let g = crate::ga10x::get(1).unwrap();
                 // SAFETY: the fixture owns this mock PCI handle until close below.
@@ -4596,6 +4617,24 @@ pub(crate) mod tests {
         fw::wr32(&mut user, channel_layout(g).h_userd_memory, 4).unwrap();
         channel_alloc(g, 1, 3, 2, 0xc56f, &mut user, 0x10_0000, false,
                       0x20_0000, 0, 0, 64, false, 5, 0, 0, 0)
+    }
+
+    /// The scrubber knows GB20B's copy class, but GB20B has no FB: the CPU zeroes its context buffers.
+    #[test]
+    fn zero_fb_context_buffers_are_zeroed_without_the_scrubber() {
+        with_zero_fb_replies(&[], |g| {
+            g.mem.zero_fb = false;
+            assert_eq!(g.scrub_ce_classes(), Some((0xca6f, 0xcab5)));
+            g.mem.zero_fb = true;
+            assert_eq!(g.scrub_ce_classes(), None);
+            let used = g.mem.alloc(0x2000, 0x1000).unwrap();
+            g.mem.fill(used, 0xdead_beef, 0x2000).unwrap();
+            g.mem.free(used, 0x2000);
+            let pa = alloc_ctx_zeroed(g, 0x1800).unwrap();
+            assert_eq!(pa, used);
+            assert!((0..0x2000).step_by(4).all(|off| g.mem.rd32(pa + off) == 0));
+            g.mem.free(pa, 0x1800);
+        });
     }
 
     #[test]
@@ -7374,7 +7413,7 @@ pub(crate) mod tests {
             seed_test_channel(g, client, 2, 5, 0);
             let ch = &mut g.objs.chan[0];
             (ch.vas, ch.inst, ch.chid, ch.userd_mem) = (vas_h, inst, CHID_MIN as u32, 4);
-            (ch.flcn_ctx_pa, ch.flcn_ctx_va, ch.flcn_ctx_size) = (falcon, va, 0x1000);
+            (ch.flcn_ctx_pa, ch.flcn_ctx_root, ch.flcn_ctx_va, ch.flcn_ctx_size) = (falcon, root, va, 0x1000);
             ch.uvm_retain_count = 1;
             g.objs.chan_mem_add(client, 4);
             g.objs.chan_mem_add(client, 5);
@@ -7464,6 +7503,187 @@ pub(crate) mod tests {
                 assert!(g.mem.test_pool_bitmap().iter().all(|&w| w == 0));
             });
         }
+    }
+
+    /// Allocates a video object on the new channel `i` of `client` in the VA space `vas`, so `media_object_alloc` maps
+    /// a Falcon context buffer. `replies`: GSP-RM's to the promotion and to the object.
+    fn alloc_video_object(
+        g: &mut Ga10xGpu, i: u32, client: u32, vas: u32, replies: &[(u32, &[u8])],
+    ) -> Result<u32, i32> {
+        seed_falcon(g);
+        g.objs.test_seed_chan(i as usize, client, 9, 0x100 + i, i);
+        g.objs.test_seed_chan_engine(i as usize, 0x1b, 0);
+        g.objs.chan[i as usize].vas = vas;
+        crate::ga10x_gsp::with_test_rm_replies(replies, |gsp| {
+            let idle = g.test_swap_gsp(gsp);
+            let result = media_object_alloc(g, client, 7, 0x100 + i, 6, 0xc5b7, &mut []);
+            g.test_swap_gsp(idle);
+            result
+        })
+    }
+
+    const VIDEO_OBJECT_OK: [(u32, &[u8]); 2] = [
+        (fw::function::GSP_RM_CONTROL, &[0; nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES]),
+        (fw::function::GSP_RM_ALLOC, &[0; nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES]),
+    ];
+
+    /// Video channels outlive the handle of the VA space their Falcon context buffers are mapped in, while another
+    /// client's duplicate holds its root; the handle may name another space by then. Their release takes the mappings
+    /// out of that root, also when a promotion is repeated in between. Buffers the TLB may still hold wait for the
+    /// root, also when the kernel heap is exhausted.
+    #[test]
+    fn falcon_contexts_are_unmapped_in_the_root_they_are_mapped_in() {
+        // one more than the first allocation of the list holds
+        const CHANNELS: u32 = 9;
+        let mut timeout = [0; nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES];
+        let status = nv_rs_core::rmapi::status::TIMEOUT.0;
+        fw::wr32(&mut timeout, 12, status).unwrap();
+        for (gpu, handle_reused) in [(0x0007_007c, false), (0x0007_007d, true)] {
+            with_ram_backed_test_gpu(gpu, 0x8c0_0000, 64, false, |g| {
+                let _regs = TestGspRegsGuard::enable();
+                g.mem.flush_mode = fw::SysmembarFlush::XalUflush;
+                TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+                let (client, other, vas_h) = (0xc1d0_5007u32, 0xc1d0_5008u32, 0x5007_0001u32);
+                let root = g.mem.vas_server_pdes(&mut [0u8; 0xb8]).expect("vas_server_pdes");
+                seed_test_vas(g, 0, client, 0, vas_h, root, 0);
+                seed_test_vas(g, 1, other, 0, vas_h, root, 0);
+                let unconfirmed = alloc_video_object(g, 0, client, vas_h, &[(fw::function::GSP_RM_CONTROL, &timeout)]);
+                assert_eq!(unconfirmed, Ok(status));
+                for i in 1..CHANNELS {
+                    assert_eq!(alloc_video_object(g, i, client, vas_h, &VIDEO_OBJECT_OK), Ok(0));
+                }
+                let mapped: Vec<u64> = g.objs.active_channels().iter().map(|c| c.flcn_ctx_va).collect();
+                assert!(mapped.iter().all(|&va| g.mem.probe4k(root, va).1 & 1 != 0));
+
+                assert!(vas_release(g, 0));
+                if handle_reused {
+                    let new = g.mem.vas_server_pdes(&mut [0u8; 0xb8]).expect("new root");
+                    seed_test_vas(g, 0, client, 0, vas_h, new, 0);
+                }
+                assert_eq!(alloc_video_object(g, 0, client, vas_h, &VIDEO_OBJECT_OK), Ok(0));
+                let used = g.mem.int_used;
+                TEST_TLB_INVAL_OK.with(|c| c.set(Some(false)));
+                {
+                    let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+                    for i in 0..CHANNELS {
+                        chan_release(g, i as usize);
+                    }
+                }
+                assert!(mapped.iter().all(|&va| g.mem.probe4k(root, va).1 == 0), "still mapped in the shared space");
+                assert_eq!((g.objs.chan_end, g.mem.int_used), (0, used), "the TLB may still hold the buffers");
+
+                TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+                client_free(g, client);
+                client_free(g, other);
+                assert_eq!(g.mem.int_used, 0, "the buffers went with their root");
+                assert!(g.mem.test_pool_bitmap().iter().all(|&w| w == 0));
+            });
+        }
+    }
+
+    /// The root a video channel's Falcon context buffer is mapped in retires before the channel is freed. The channel
+    /// keeps the buffer until then. Its release leaves the VA space alone that got the root's page meanwhile. A channel
+    /// in another VA space keeps its mapping.
+    #[test]
+    fn a_video_channel_outliving_its_vas_does_not_touch_the_next_space_at_its_root() {
+        with_ram_backed_test_gpu(0x0007_007e, 0x8d0_0000, 64, false, |g| {
+            let _regs = TestGspRegsGuard::enable();
+            g.mem.flush_mode = fw::SysmembarFlush::XalUflush;
+            TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+            let (client, vas_h) = (0xc1d0_5009u32, 0x5009_0001u32);
+            let other_root = g.mem.vas_server_pdes(&mut [0u8; 0xb8]).expect("vas_server_pdes");
+            seed_test_vas(g, 1, client, 0, vas_h + 1, other_root, 0);
+            assert_eq!(alloc_video_object(g, 1, client, vas_h + 1, &VIDEO_OBJECT_OK), Ok(0));
+            let (other, other_va) = (g.mem.int_used, g.objs.chan[1].flcn_ctx_va);
+            let root = g.mem.vas_server_pdes(&mut [0u8; 0xb8]).expect("vas_server_pdes");
+            seed_test_vas(g, 0, client, 0, vas_h, root, 0);
+            assert_eq!(alloc_video_object(g, 0, client, vas_h, &VIDEO_OBJECT_OK), Ok(0));
+            let (buffer, va) = (g.objs.chan[0].flcn_ctx_pa, g.objs.chan[0].flcn_ctx_va);
+
+            obj_free(g, client, vas_h);
+            let left = g.mem.int_used - other;
+            assert_eq!((g.objs.chan[0].flcn_ctx_pa, left), (buffer, 0x1000), "the channel keeps its buffer");
+            assert_eq!(g.objs.chan[1].flcn_ctx_root, other_root, "the other VA space is still there");
+            assert_eq!(g.mem.vas_server_pdes(&mut [0u8; 0xb8]), Ok(root), "the next space reuses the root's page");
+            g.mem.map4k(root, va, 0x5000_0000, false).expect("map in the next space");
+            let (pte, used) = (g.mem.probe4k(root, va).1, g.mem.int_used);
+            assert_ne!(pte & 1, 0);
+            chan_release(g, 0);
+            assert_eq!(g.mem.probe4k(root, va).1, pte, "the tables have a new owner");
+            assert_eq!(g.mem.int_used, used - 0x1000, "the buffer is freed");
+            assert_ne!(g.mem.probe4k(other_root, other_va).1 & 1, 0);
+            chan_release(g, 1);
+            assert_eq!(g.mem.probe4k(other_root, other_va).1 & 1, 0, "unmapped in its own space");
+        });
+    }
+
+    /// A Falcon context buffer whose page tables do not fit is given back, and so is one whose promotion GSP-RM
+    /// refuses. When the TLB may still hold it, it waits for its root; without room to record it, nothing is mapped.
+    #[test]
+    fn a_falcon_context_whose_rollback_fails_waits_for_its_root() {
+        let mut rejected = [0; nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES];
+        fw::wr32(&mut rejected, 12, ST_INVALID_STATE).unwrap();
+        let rejected: [(u32, &[u8]); 1] = [(fw::function::GSP_RM_CONTROL, &rejected)];
+        with_ram_backed_test_gpu(0x0007_007f, 0x8e0_0000, 64, false, |g| {
+            let _regs = TestGspRegsGuard::enable();
+            g.mem.flush_mode = fw::SysmembarFlush::XalUflush;
+            let (client, vas_h) = (0xc1d0_500au32, 0x500a_0001u32);
+            let root = g.mem.vas_server_pdes(&mut [0u8; 0xb8]).expect("vas_server_pdes");
+            seed_test_vas(g, 0, client, 0, vas_h, root, 0);
+            let used = g.mem.int_used;
+            {
+                let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+                assert_eq!(alloc_video_object(g, 0, client, vas_h, &[]), Err(ENOMEM));
+            }
+            assert_eq!(g.mem.int_used, used);
+
+            TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+            let filler = g.mem.int_free() - 0x2000;
+            let taken = g.mem.alloc(filler, 0x1000).expect("all but two pages");
+            let full = g.mem.int_used;
+            assert_eq!(alloc_video_object(g, 0, client, vas_h, &[]), Err(ENOMEM));
+            assert!(g.mem.int_used <= full + 0x1000, "at most a table stays, not the buffer");
+            g.mem.free(taken, filler);
+
+            assert_eq!(alloc_video_object(g, 0, client, vas_h, &rejected), Ok(ST_INVALID_STATE));
+            let tables = g.mem.int_used;
+            TEST_TLB_INVAL_OK.with(|c| c.set(Some(false)));
+            assert_eq!(alloc_video_object(g, 0, client, vas_h, &rejected), Ok(ST_INVALID_STATE));
+            assert_eq!((g.objs.chan[0].flcn_ctx_pa, g.mem.int_used), (0, tables + 0x1000));
+            TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+            client_free(g, client);
+            assert_eq!(g.mem.int_used, 0);
+        });
+    }
+
+    /// A context buffer that fills a 2 MiB slot leaves its page table empty. The unmap frees the table once FB is
+    /// flushed and the TLB has dropped it, else the next successful one does. An invalidation of every VA space
+    /// (root 0) frees the emptied tables of all of them, that of one space only its own.
+    #[test]
+    fn a_context_buffer_unmap_frees_the_tables_it_empties_once_invalidated() {
+        const VA: u64 = 0x1_0020_0000;
+        const LEN: u64 = 2 << 20;
+        with_ram_backed_test_gpu(0x0007_0080, 0x8f0_0000, 64, false, |g| {
+            let _regs = TestGspRegsGuard::enable();
+            let roots = [(); 2].map(|()| g.mem.vas_server_pdes(&mut [0u8; 0xb8]).expect("vas_server_pdes"));
+            for root in roots {
+                for off in (0..2 * LEN).step_by(0x1000) {
+                    g.mem.map4k(root, VA + off, 0x5000_0000 + off, false).expect("map 4 KiB page");
+                }
+            }
+            let used = g.mem.int_used;
+            let detached = |g: &Ga10xGpu| roots.map(|root| g.mem.test_detached_count(root).unwrap());
+
+            // The FB flush fails: this transport takes no GSP-RM control.
+            g.mem.flush_mode = fw::SysmembarFlush::GspControl;
+            assert!(!unmap_ctx_bufs(g, roots[0], &[VA], &[LEN], roots[0]));
+            assert_eq!((detached(g), g.mem.int_used), ([1, 0], used));
+            g.mem.flush_mode = fw::SysmembarFlush::XalUflush;
+            assert!(unmap_ctx_bufs(g, roots[1], &[VA], &[LEN], roots[1]));
+            assert_eq!((detached(g), g.mem.int_used), ([1, 0], used - 0x1000));
+            assert!(unmap_ctx_bufs(g, roots[1], &[VA + LEN], &[LEN], 0));
+            assert_eq!((detached(g), g.mem.int_used), ([0, 0], used - 3 * 0x1000));
+        });
     }
 
     /// Puts a channel group with one mapped page of GR backing into TSG slot 0 and returns the page.

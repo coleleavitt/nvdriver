@@ -639,6 +639,10 @@ nv_rs_core_goes_with() { # nv_rs_core_goes_with BRIDGE CORE [PROVIDER...]
 }
 
 NV_RS_BOOT_HOOK=/usr/local/sbin/nvidia-rs-boot.sh
+# A copy of the bridge running now, for this boot only (/run): the build reload_stage1.sh restores when a teardown
+# fails and the installed bridge is not the one running (written by reload_stage1.sh and by install_desktop_boot.sh).
+# Assigned here, never inherited: reload_stage1.sh removes its .new copy on exit.
+NV_RS_RUNNING_BRIDGE=/run/nvidia-rs-running-bridge.ko
 # Prints the form the installed boot hook loads and, for a driver profile's form, its release ("580 " or
 # "615 615.71.09"); nothing without a hook. Read from the hook's own assignments, which install_desktop_boot.sh writes
 # with printf %q (FORM= and, for a driver profile, DRIVER_VER=); the hook is never executed. A hook without FORM= was

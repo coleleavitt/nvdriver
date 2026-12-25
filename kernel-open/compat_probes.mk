@@ -49,6 +49,11 @@ ifeq ($(shell grep -A2 'long pin_user_pages.unsigned long start' $(srctree)/incl
 ccflags-y += -DNV_RS_PIN_USER_PAGES_HAS_VMAS
 endif
 
+# get_user_pages_remote() lost its `vmas` argument in 6.5 (stock conftest: get_user_pages_remote)
+ifeq ($(shell grep -A3 'long get_user_pages_remote.struct mm_struct .mm' $(srctree)/include/linux/mm.h 2>/dev/null | grep -q 'vm_area_struct' && echo y),y)
+ccflags-y += -DNV_RS_GUP_REMOTE_HAS_VMAS
+endif
+
 # pm_runtime_get_if_active() lost its ign_usage_count argument in 6.9 (Ubuntu 6.8 backports that)
 ifeq ($(shell grep -qs 'pm_runtime_get_if_active.struct device .dev, bool' $(srctree)/include/linux/pm_runtime.h && echo y),y)
 ccflags-y += -DNV_RS_PM_GET_IF_ACTIVE_HAS_IGN_USAGE

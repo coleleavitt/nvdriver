@@ -430,7 +430,7 @@ pub const CMD_SUBDEV_900B: u32 = 0x2080_900b;
 pub const CMD_SUBDEV_900F: u32 = 0x2080_900f;
 /// `_nv057577rm` (12 B): GV100 REA-verified [T5_GV100_REA] (`st0=0x56`).
 pub const CMD_SUBDEV_9011: u32 = 0x2080_9011;
-/// `_nv057526rm` (2052 B): GV100 REA-verified [T5_GV100_REA] (`st0=0x56`).
+/// `_nv057526rm` (2052 B): not supported here. GV100 answers it in `gv100_clock_steps`.
 pub const CMD_SUBDEV_901A: u32 = 0x2080_901a;
 /// `_nv057521rm` (804 B): GV100 REA-verified [T5_GV100_REA] (`st0=0x56`).
 pub const CMD_SUBDEV_902A: u32 = 0x2080_902a;

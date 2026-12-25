@@ -36,6 +36,7 @@ pub mod ctrl_ext9;
 pub mod escape;
 pub mod event;
 pub mod gpu;
+mod gv100_clock_steps;
 mod hdmi_frl;
 pub mod l2_layout;
 pub mod maxwell_therm;

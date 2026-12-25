@@ -47,6 +47,45 @@ pub(crate) const ST_INSUFFICIENT_RESOURCES: u32 = 0x1a;
 /// `NV_ERR_NO_FREE_FIFOS`: no kernel ChID left.
 const ST_NO_FREE_FIFOS: u32 = 0x4f;
 
+/// The kernel mapping of a channel buffer ([`KernelCeChannel::pb`]): `bytes` CPU-writable bytes at `cpu`, or none
+/// (null). A copy is only used while the pages it maps are still mapped: the owner withdraws it before they go.
+#[derive(Clone, Copy)]
+pub(crate) struct Pb {
+    cpu: *mut u32,
+    bytes: u32,
+}
+
+impl Pb {
+    /// No mapping: every access is refused.
+    pub(crate) const NONE: Self = Self {
+        cpu: ptr::null_mut(),
+        bytes: 0,
+    };
+
+    /// The word index of the 4-byte-aligned offset `off` with `off + 4 <= bytes`, if mapped.
+    fn word(&self, off: u32) -> Option<usize> {
+        (!self.cpu.is_null()
+            && off.is_multiple_of(4)
+            && off.checked_add(4).is_some_and(|end| end <= self.bytes))
+        .then_some((off / 4) as usize)
+    }
+
+    /// Volatile 32-bit write at offset `off` (`EINVAL` if unmapped, misaligned or out of bounds).
+    pub(crate) fn write(&self, off: u32, v: u32) -> Result<(), i32> {
+        let i = self.word(off).ok_or(EINVAL)?;
+        // SAFETY: `cpu` is the non-null kernel mapping of `bytes` bytes, kept mapped while this copy is used (type
+        // doc), and word `i` ends within it (`word`).
+        unsafe { ptr::write_volatile(self.cpu.add(i), v) };
+        Ok(())
+    }
+
+    /// Volatile 32-bit read at offset `off` (`0` if unmapped, misaligned or out of bounds).
+    pub(crate) fn read(&self, off: u32) -> u32 {
+        // SAFETY: as in `write`, word `i` of the live mapping.
+        self.word(off).map_or(0, |i| unsafe { ptr::read_volatile(self.cpu.add(i)) })
+    }
+}
+
 /// One kernel copy-engine channel owned by `Ga10xGpu`. Valid all-zero (nothing allocated,
 /// nothing live in GSP-RM).
 pub(crate) struct KernelCeChannel {
@@ -105,29 +144,24 @@ impl KernelCeChannel {
             || self.pb_token != 0
     }
 
+    /// The channel buffer's kernel mapping, as a copy a push may keep while the pages stay mapped.
+    pub(crate) const fn pb(&self) -> Pb {
+        Pb {
+            cpu: self.pb_cpu,
+            bytes: self.pb_bytes,
+        }
+    }
+
     /// Volatile 32-bit write into the channel buffer at 4-byte-aligned offset `off` with
     /// `off + 4 <= pb_bytes`.
     pub(crate) fn pb_write(&self, off: u32, v: u32) -> Result<(), i32> {
-        if self.pb_cpu.is_null()
-            || !off.is_multiple_of(4)
-            || off.checked_add(4).is_none_or(|end| end > self.pb_bytes)
-        {
-            return Err(EINVAL);
-        }
-        unsafe { ptr::write_volatile(self.pb_cpu.add((off / 4) as usize), v) };
-        Ok(())
+        self.pb().write(off, v)
     }
 
     /// Volatile 32-bit read from the channel buffer at 4-byte-aligned offset `off` with
     /// `off + 4 <= pb_bytes` (returns `0` if unmapped or out of bounds).
     pub(crate) fn pb_read(&self, off: u32) -> u32 {
-        if self.pb_cpu.is_null()
-            || !off.is_multiple_of(4)
-            || off.checked_add(4).is_none_or(|end| end > self.pb_bytes)
-        {
-            return 0;
-        }
-        unsafe { ptr::read_volatile(self.pb_cpu.add((off / 4) as usize)) }
+        self.pb().read(off)
     }
 
     /// Clears the channel buffer token and mapping after the pages are freed or retained by the
@@ -884,6 +918,24 @@ fn release_with(g: &mut Ga10xGpu, cfg: &KchanConfig, idle: bool, drain: Option<f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pushbuffer window refuses a misaligned or out-of-bounds word and an unmapped buffer.
+    #[test]
+    fn the_pushbuffer_window_stays_inside_its_mapping() {
+        let mut words = [0u32; 4];
+        let pb = Pb {
+            cpu: words.as_mut_ptr(),
+            bytes: 16,
+        };
+        assert_eq!(pb.write(12, 7), Ok(()));
+        assert_eq!(pb.read(12), 7);
+        assert_eq!(pb.write(16, 1), Err(EINVAL));
+        assert_eq!(pb.write(2, 1), Err(EINVAL));
+        assert_eq!(pb.read(16), 0);
+        assert_eq!(Pb::NONE.write(0, 1), Err(EINVAL));
+        assert_eq!(Pb::NONE.read(0), 0);
+        assert_eq!(words, [0, 0, 0, 7]);
+    }
     use nv_rs_core::gpu::ga10x_gsp as fw;
     use nv_rs_core::gpu::gsp_gmc::rm_layout::channel_alloc;
     use nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES as H;

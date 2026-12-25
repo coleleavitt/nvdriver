@@ -5,11 +5,16 @@ The ceiling is the sink-or-fake value, then min'd with the GPU. An empty slot
 is the fake DPCD (HBR3 x4), never the GPU maximum passed in by the caller.
 """
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT / "tests/vm") not in sys.path:
+    sys.path.insert(0, str(ROOT / "tests/vm"))
+from cc_helper import cc_cmd, run_probe  # noqa: E402
+
 HEADER = ROOT / "kernel-open/nvidia-modeset/dp_sink_caps.h"
 
 C_MAIN = r"""
@@ -85,11 +90,11 @@ class DpSinkCaps(unittest.TestCase):
             exe = Path(tmp) / "t"
             src.write_text(C_MAIN)
             subprocess.run(
-                ["cc", "-std=c11", "-Wall", "-Werror",
+                [*cc_cmd(), "-std=c11", "-Wall", "-Werror",
                  f"-I{HEADER.parent}", "-o", str(exe), str(src)],
                 check=True,
             )
-            subprocess.run([str(exe)], check=True)
+            run_probe(exe, "dp_sink_caps", cwd=tmp)
 
 
 if __name__ == "__main__":

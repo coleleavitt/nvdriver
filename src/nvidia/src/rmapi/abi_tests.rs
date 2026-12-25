@@ -529,6 +529,7 @@ fn profile_620_and_621_control_diffs_and_guards() {
             (0x2080_1112, 0x5c040, 3468),
             (0x2080_3001, 0x10118, 64),
             (0x2080_3002, 0x10108, 27704),
+            (0x2080_3050, 0x100_0048, 57400),
             (0x2080_3083, 0x100_0048, 40),
         ] {
             let m = control_info_in(Abi::Gmc, cmd).unwrap();

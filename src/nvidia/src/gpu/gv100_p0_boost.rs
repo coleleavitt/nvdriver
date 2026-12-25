@@ -820,7 +820,7 @@ pub enum P0RestoreOutcome {
 /// 1x grid level `L(n) = floor(7500 * n / 1000)`, matching stock 580.178.04 `_nv014137rm`
 /// (`0x1cca18`, `((n * 405) / 27) >> 1`).
 #[inline]
-const fn ndiv_to_1x_mhz(ndiv: u16) -> u16 {
+pub(crate) const fn ndiv_to_1x_mhz(ndiv: u16) -> u16 {
     (ndiv_to_khz(ndiv) / 1_000) as u16
 }
 

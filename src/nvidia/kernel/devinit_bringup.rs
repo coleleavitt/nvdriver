@@ -499,7 +499,7 @@ pub(crate) fn cold_post_if_needed(
             unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0007) };
             return setup_exit(retrying_unconfirmed);
         };
-        chunk.copy_from_slice(&w.to_le_bytes());
+        nv_rs_core::le::idx::put_u32(chunk, 0, w);
     }
 
     let img = match vbios_devinit::parse_devinit_from_rom(rom_buf.as_slice()) {
@@ -747,13 +747,11 @@ fn stage_devinit_dma(
 
 /// The ROM's PreOS image (app 1) in a DMA context of its own, so that keeping it does not keep
 /// the context of the ACR level.
-#[allow(dead_code)] // The next change starts the image.
 pub(crate) struct StagedPreos {
     dma: LinuxDma,
     pub(crate) descriptor: [u8; 0x54],
 }
 
-#[allow(dead_code)]
 impl StagedPreos {
     /// Reads the image from the PROM and builds what the launcher wants. The PMU has to be
     /// stopped: a PROM read halts a running one. Err: an errno, -2 for a ROM without the image.

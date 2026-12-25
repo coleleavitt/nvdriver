@@ -760,6 +760,8 @@ ACR_NOTES = {
     0x41430076: "region_set_after_restore",
     0x41430040: "unload_status", 0x41430041: "pmu_mailbox0_after_unload",
     0x41430042: "pmu_cpuctl_after_unload", 0x41430043: "pmu_wait_timed_out_cpuctl",
+    0x41430060: "preos_image_start_status", 0x41430061: "preos_image_pmu_mailbox0",
+    0x41430062: "preos_image_scratch6_001598",
     0x41430070: "flush_register_100c10_as_found", 0x41430071: "flush_page_address_256",
     0x41430072: "cleanup_bits", 0x41430080: "service_not_provided",
     0x414300ff: "unload_failed_or_regions_still_set"}
