@@ -5333,7 +5333,6 @@ int main(void) {{
                 errs.extend(publish_helper_errors(fn_bodies, pub_src))
             return errs
 
-        all_funcs = list(rust_functions(rmapi))
         fn_bodies = fn_bodies_map(rmapi)
         self.assertEqual(direct_store_errors(rmapi), [])
 

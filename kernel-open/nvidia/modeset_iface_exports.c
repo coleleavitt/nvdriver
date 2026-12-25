@@ -646,7 +646,7 @@ void nv_rs_modeset_dma_release_client(u32 gpu_id, u32 h_client);
 void nv_rs_modeset_dma_drain(void);
 void nv_rs_modeset_sysmem_park(struct nv_rs_modeset_sysmem_park *p, u32 gpu_id, u32 h_client);
 
-/* Scanout sysmem backings a retained session still held when the modeset module unloaded.  The
+/* Scanout backings a retained session still held when the modeset module unloaded.  The
  * firmware may still read them through the ctxdma whose free was refused, so they follow the parked
  * buffers' rule exactly: released on a confirmed free of their client or on the stop verdict of
  * their GPU, never otherwise.  Under `nv_rs_retained_dma_lock`. */
@@ -655,13 +655,15 @@ static LIST_HEAD(nv_rs_retained_sysmem_list);
 void nv_rs_rmapi_os_release_kms_pages(u64 token);
 
 /* The release the modeset module would have run (kms_release_retained_mem_list), in its order: the
- * DMA mapping first, then the page references, then the RM page pin.  `release_pin` is false only
- * at nvidia_rs exit, where the RM node is already down and has destroyed every allocation, the one
- * the pin held included, so the token no longer names anything. */
+ * video memory and the DMA mapping first, then the page references, then the RM page pin.
+ * `release_pin` is false only at nvidia_rs exit, where the RM node is already down and has destroyed
+ * every allocation, the one the pin held included, so neither token names anything any more. */
 static void nv_rs_sysmem_park_release(struct nv_rs_modeset_sysmem_park *p, bool release_pin)
 {
 	u32 i;
 
+	if (release_pin && p->vram_token)
+		nv_rs_modeset_vram_free(p->gpu_id, p->vram_token);
 	if (p->sgt) {
 		dma_unmap_sgtable(p->dma_dev, p->sgt, DMA_TO_DEVICE, 0);
 		sg_free_table(p->sgt);

@@ -14,6 +14,16 @@ typedef u32 uint32_t;
 #define HWMASK64(p,t,f) ((UINT64_C(1)<<HWSIZE(p,t,f))-1)
 #define HWVALUE64(p,t,f,v) (((uint64_t)(v)&HWMASK64(p,t,f))<<((0?FIELD(p,t,f))%64))
 #define HWCONST64(p,t,f,c) HWVALUE64(p,t,f,NV##p##_##t##_##f##_##c)
+uint64_t fixture_volta_sys_pde(uint64_t address, unsigned depth, unsigned ats);
+uint64_t fixture_volta_small_sys_pde(uint64_t address);
+uint64_t fixture_volta_video_pte(uint64_t address);
+uint64_t fixture_ramin_base_low(uint64_t address);
+uint64_t fixture_ramin_base_high(uint64_t address);
+uint64_t fixture_volta_fault_sys_pte(uint64_t address);
+uint64_t fixture_bar2_instance_low(uint64_t address, unsigned big64, unsigned volatile_root);
+uint64_t fixture_volta_sparse_pte(void);
+void fixture_small_vm_instance(uint64_t root, uint64_t limit, unsigned char *bytes);
+uint64_t fixture_small_vm_pte(uint64_t address, unsigned readonly);
 uint64_t fixture_volta_sys_pde(uint64_t address,unsigned depth,unsigned ats){
  uint64_t bits=HWCONST64(_MMU_VER2,PDE,IS_PDE,TRUE)|HWCONST64(_MMU_VER2,PDE,VOL,TRUE)|HWCONST64(_MMU_VER2,PDE,APERTURE,SYSTEM_COHERENT_MEMORY)|HWVALUE64(_MMU_VER2,PDE,ADDRESS_SYS,address>>NV_MMU_VER2_PDE_ADDRESS_SHIFT);
  if(ats&&depth==2)bits|=HWCONST64(_MMU_VER2,PDE,NO_ATS,TRUE);

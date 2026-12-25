@@ -5,6 +5,11 @@ import subprocess
 import tempfile
 import unittest
 
+if __package__:
+    from .cc_helper import cc_cmd, run_probe
+else:
+    from cc_helper import cc_cmd, run_probe
+
 
 ROOT = Path(__file__).resolve().parents[2]
 DRIVER = ROOT / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
@@ -50,7 +55,7 @@ class DetailedTimingImageSizeTest(unittest.TestCase):
             tmp = Path(tmp)
             (tmp / "modes.rs").symlink_to(MODES)
             (tmp / "probe.rs").write_text(RUST_PROBE)
-            subprocess.run(["cc", "-std=c11", "-Wall", "-Werror", "-c", "-x", "c", "-",
+            subprocess.run([*cc_cmd(), "-std=c11", "-Wall", "-Werror", "-c", "-x", "c", "-",
                             "-o", "encoder.o"], cwd=tmp, input=c, text=True, check=True)
             subprocess.run(["rustc", "--edition=2024", tmp / "probe.rs", "-C",
                             f"link-arg={tmp / 'encoder.o'}", "-o", tmp / "probe"],
@@ -76,7 +81,13 @@ class DetailedTimingImageSizeTest(unittest.TestCase):
                 with self.subTest(image=image):
                     dtd[12:15] = bytes.fromhex(image)
                     wire[30:34] = bytes.fromhex(size_mm)
-                    self.assertEqual(subprocess.check_output([tmp / "probe"], input=dtd), wire)
+                    res = run_probe(
+                        tmp / "probe",
+                        f"stock_wire_records[{image}]",
+                        input=bytes(dtd),
+                        capture_output=True,
+                    )
+                    self.assertEqual(res.stdout, wire)
 
 
 if __name__ == "__main__":

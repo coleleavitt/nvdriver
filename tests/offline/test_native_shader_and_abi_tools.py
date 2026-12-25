@@ -2,9 +2,7 @@
 """Offline tests for check_native_shader, check_system_memory_abi,
 check_ramin_oracle, check_root_migration_oracle, and generate_abi.
 """
-import contextlib
 import importlib.util
-import io
 import os
 from pathlib import Path
 import shutil

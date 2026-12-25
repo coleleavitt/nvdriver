@@ -13,7 +13,6 @@ import ctypes
 import json
 import math
 import statistics
-import sys
 from ctypes import byref, c_char_p, c_float, c_int, c_size_t, c_uint, c_uint64, c_void_p
 
 CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT = 16

@@ -47,6 +47,10 @@
   "evidence": "508f226d90e550a1",
   "note": "NVLINK_GET_COUNTERS_V2 grew 28720 -> 57400 B (64 -> 128 links of 0x1c0 B) and added RMCTRL_FLAGS_NVLINK (0x1000000: flags 0x48 -> 0x1000048). Profile table validates 57400 B; abi::native_body_applies(Abi::Gmc, 0x2080_3050, 57400) is false so the 580 28712 B GV100 handler never runs. Covered in abi_tests.rs."
  },
+ "control:0x4b01b3:0x20803051": {
+  "evidence": "8f67768ec43b9e4a",
+  "note": "NVLINK_CLEAR_COUNTERS_V2 grew 48 -> 56 B and added RMCTRL_FLAGS_NVLINK (0x1000000: flags 0x44 -> 0x1000044); it stays privileged. Profile table validates 56 B; the GV100 body needs the 40 B layout of 580, so it never runs under Abi::Gmc. Covered in abi_tests.rs."
+ },
  "control:0x4b01b3:0x20803083": {
   "evidence": "42246ddac221cbdd",
   "note": "NVLINK_GET_PLATFORM_INFO added RMCTRL_FLAGS_NVLINK (0x1000000: flags 0x48 -> 0x1000048) and grew 39 -> 40 B (trailing NvU8 flags). Under Abi::Gmc, profile table validates 40 B (ROUTE_TO_PHYSICAL) and forwards directly to GSP-RM 620+, while abi::native_body_applies(Abi::Gmc, 0x2080_3083, 40) is false so the 580 39 B body never runs. Covered in abi_tests.rs."

@@ -397,7 +397,7 @@ def rust_str(s: str) -> str:
 def render_abi(name: str, release: str, data: dict) -> str:
     """`pub static <name>: RpcAbi` for crate::gpu::gsp_event (one release)."""
     ev, fn = data["events"], data["functions"]
-    lines = [f"#[rustfmt::skip]", f"pub static {name}: RpcAbi = RpcAbi {{",
+    lines = ["#[rustfmt::skip]", f"pub static {name}: RpcAbi = RpcAbi {{",
              f"    release: {rust_str(release)},",
              f"    num_functions: {fn['NUM_FUNCTIONS']},",
              f"    num_events: {ev['NUM_EVENTS']:#x},",

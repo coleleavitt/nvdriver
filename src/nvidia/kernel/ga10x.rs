@@ -2748,6 +2748,16 @@ impl Ga10xGpu {
         self.mem.fb_flush()
     }
 
+    /// Page-table writes made visible to the GPU before a TLB invalidate ([`Ga10xMem::flush_pt_writes`]) on Turing,
+    /// Ampere and Ada. Other chips keep [`Self::fb_flush`]: `ZERO_FB` ones have their tables in system memory (stock
+    /// `kbusFlush_GB10B`), and the read-only flush stock does on Hopper and Blackwell is not yet tried on them.
+    pub fn flush_pt_writes(&mut self) -> Result<(), i32> {
+        if self.mem.zero_fb || self.mem.flush_mode != fw::SysmembarFlush::LegacyUflush {
+            return self.fb_flush();
+        }
+        self.mem.flush_pt_writes()
+    }
+
     /// The cache operations of a GPU-cacheable system-memory free on Turing, Ampere and Ada
     /// (`memdescFlushGpuCaches` -> `kmemsysCacheOp_GM200`): sysmembar, L2 writeback, L2 sysmem invalidate.
     /// Hopper and later use `kmemsysCacheOp_GH100`, not done here. Failures are logged; stock goes on too.

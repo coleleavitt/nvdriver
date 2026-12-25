@@ -23,7 +23,6 @@ from contextlib import ExitStack
 import ctypes
 import multiprocessing
 import os
-import sys
 
 SEARCH_LIB_DIRS = (
     "/usr/local/cuda/lib64",

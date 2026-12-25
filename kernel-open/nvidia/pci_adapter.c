@@ -2102,13 +2102,12 @@ static int nv_rs_pci_access(struct nv_rs_pci *p, u64 offset, u32 *value, bool wr
  * needed after a store. The mapping is dropped by unmap or with the lease. */
 int nv_rs_pci_bar2_map(struct nv_rs_pci *p, u64 bytes)
 {
-    int error = 0;
-    int bar3;
     if (!p || !bytes || (bytes & 0xfff)) return -EINVAL;
 #ifdef NV_RS_PCI_TEST_EDU
     return -ENODEV;
 #else
-    bar3 = nv_rs_pci_bar_index(p->pdev, 2);
+    int error = 0;
+    int bar3 = nv_rs_pci_bar_index(p->pdev, 2);
     mutex_lock(&p->access);
     if (nv_rs_pci_is_removed(p)) error = -ENODEV;
     else if (p->bar2) error = -EBUSY;
@@ -2173,11 +2172,11 @@ int nv_rs_pci_bar1_bytes(struct nv_rs_pci *p, u64 *bytes)
 }
 int nv_rs_pci_bar1_map(struct nv_rs_pci *p, u64 offset, u64 bytes)
 {
-    int error = 0;
     if (!p || !bytes || ((offset | bytes) & 0xfff)) return -EINVAL;
 #ifdef NV_RS_PCI_TEST_EDU
     return -ENODEV;
 #else
+    int error = 0;
     mutex_lock(&p->access);
     if (nv_rs_pci_is_removed(p)) error = -ENODEV;
     else if (p->bar1) error = -EBUSY;

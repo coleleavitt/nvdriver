@@ -5,6 +5,11 @@ import subprocess
 import tempfile
 import unittest
 
+if __package__:
+    from .cc_helper import cc_cmd, run_probe
+else:
+    from cc_helper import cc_cmd, run_probe
+
 SOURCE = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
 MOCK = r'''
 #include <assert.h>
@@ -86,9 +91,9 @@ static bool setup_link(u32 port, u64 tmds_hz) {
                  function("static u32 kms_query_or_protocol_gsp("), dispatch, CASES)
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "probe"
-            subprocess.run(["cc", "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
+            subprocess.run([*cc_cmd(), "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
                            input="\n".join(parts), text=True, check=True)
-            subprocess.run([probe], cwd=tmp, check=True)
+            run_probe(probe, "modeset_output_protocol", cwd=tmp)
 
 
 if __name__ == "__main__":

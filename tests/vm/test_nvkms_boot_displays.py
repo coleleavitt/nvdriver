@@ -6,6 +6,11 @@ import subprocess
 import tempfile
 import unittest
 
+if __package__:
+    from .cc_helper import cc_cmd
+else:
+    from cc_helper import cc_cmd
+
 SOURCE = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
 
 MOCK = r"""
@@ -100,9 +105,9 @@ u32 num_probes(void) { return probes; }
 """
         with tempfile.TemporaryDirectory() as tmp:
             lib = Path(tmp) / "query.so"
-            subprocess.run(["cc", "-shared", "-fPIC", "-Wall", "-Werror",
+            subprocess.run([*cc_cmd(), "-shared", "-fPIC", "-Wall", "-Werror",
                             "-Wno-unused-but-set-variable", "-Wno-unused-function", "-x", "c",
-                            "-", "-o", lib], input="\n".join((MOCK, define, helper, query, wrapper)),
+                            "-", "-o", str(lib)], input="\n".join((MOCK, define, helper, query, wrapper)),
                            text=True, check=True)
             test = ctypes.CDLL(str(lib))
             for mask, status in [(0, 0), (2, 0), (5, 0), (5, 0x56)]:

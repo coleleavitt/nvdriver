@@ -2442,21 +2442,59 @@ fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
 /// (`0x1bcf0`: `tgpPolicyIdx = 2`, `100_000 / 250_000 / 250_000` mW). Returns `None` if
 /// the table is absent, `tgpPolicyIdx` is unset/out-of-range, or limits fail sanity bounds.
 pub fn pwr_policy_tgp_limits(vb: &Vbios<'_>) -> Option<(u32, u32, u32)> {
+    let (t, first, es, n) = pwr_policy_rows(vb)?;
+    let tgp_idx = usize::from(vb.b(t + 0x0a)?);
+    if tgp_idx >= n {
+        return None;
+    }
+    validate_tgp_limits(pwr_policy_limits_at(vb, first + tgp_idx * es)?)
+}
+
+/// Offset of the Power Policy Table, and offset, size and number of its rows.
+fn pwr_policy_rows(vb: &Vbios<'_>) -> Option<(usize, usize, usize, usize)> {
     let t = vb.table(0x2c)?;
     let (hs, es, n) = (
         usize::from(vb.b(t + 1)?),
         usize::from(vb.b(t + 2)?),
         usize::from(vb.b(t + 3)?),
     );
-    if hs <= 0x0a || es < 14 || n > 32 {
-        return None;
+    (hs > 0x0a && es >= 14 && n <= 32).then_some((t, t + hs, es, n))
+}
+
+/// The limit in mW of one power channel. 0: no limit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PwrInputLimit {
+    pub channel: u8,
+    pub limit_mw: u32,
+}
+
+/// [V] The GV100 ROMs have two of these limits. A fifth one is left out.
+pub type PwrInputLimits = [PwrInputLimit; 4];
+
+/// Less than this is not taken for the limit of a power input (stock divergence SD-186).
+const MIN_INPUT_LIMIT_MW: u32 = 25_000;
+
+/// The VBIOS limits of single power inputs: the policy rows of class 4 (`_nv013040rm`), each for the
+/// channel in byte 1. The PMU works with the rated value. A row is left out if bit 4 of byte 0 is
+/// set (its limits are in mA), or if its limits are out of order or not plausible. That includes
+/// the 1,001 W row of the GV100 ROMs, which limits nothing.
+pub fn pwr_policy_input_limits(vb: &Vbios<'_>) -> PwrInputLimits {
+    let mut limits = PwrInputLimits::default();
+    let Some((_, first, es, n)) = pwr_policy_rows(vb) else {
+        return limits;
+    };
+    let rows = (0..n).filter_map(|i| {
+        let row = first + i * es;
+        let ty = vb.b(row)?;
+        let (_, limit_mw, _) = validate_tgp_limits(pwr_policy_limits_at(vb, row)?)?;
+        let channel = vb.b(row + 1)?;
+        (pwr_policy_class(ty) == 4 && ty & 0x10 == 0 && limit_mw >= MIN_INPUT_LIMIT_MW)
+            .then_some(PwrInputLimit { channel, limit_mw })
+    });
+    for (slot, row) in limits.iter_mut().zip(rows) {
+        *slot = row;
     }
-    let tgp_idx = usize::from(vb.b(t + 0x0a)?);
-    if tgp_idx >= n {
-        return None;
-    }
-    let v = t + hs + tgp_idx * es;
-    validate_tgp_limits(pwr_policy_limits_at(vb, v)?)
+    limits
 }
 
 /// SKU-specific GV100 V/F, clock, and voltage envelope parsed directly from the card's own
@@ -2608,7 +2646,7 @@ fn validate_tgp_limits(limits: (u32, u32, u32)) -> Option<(u32, u32, u32)> {
     (min != 0 && min <= rated && rated <= max && max <= 1_000_000).then_some(limits)
 }
 
-fn e32_contains(mask: u32, index: u8) -> bool {
+pub fn e32_contains(mask: u32, index: u8) -> bool {
     mask.checked_shr(u32::from(index))
         .is_some_and(|bits| bits & 1 != 0)
 }
@@ -3081,6 +3119,12 @@ pub const COPY_OUT: Group = Group {
     surface: 0x3_8690,
     region: 0xe20,
 };
+
+/// Where in the super-surface the PMU puts the power of a `channel` (0..=31) in mW, then its current
+/// in mA: one record of 0x60 bytes for each channel.
+pub fn copy_out_power_at(channel: u8) -> u32 {
+    COPY_OUT.surface + 0x1c + 0x60 * u32::from(channel)
+}
 
 /// Index of the copy-out in [`request_len`] / [`request_byte`] (0..=8 are the SETs).
 pub const COPY_OUT_CMD: usize = 9;

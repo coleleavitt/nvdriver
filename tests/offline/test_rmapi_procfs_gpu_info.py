@@ -7,15 +7,18 @@ nv_rs_rmapi_gpu_uuid returns 0) it prints the stock placeholder
 temporary UUID that changes on first open (Refs #1812).
 """
 
-import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 
-
 ROOT = Path(__file__).resolve().parents[2]
+_VM_TESTS = str(ROOT / "tests/vm")
+if _VM_TESTS not in sys.path:
+    sys.path.insert(0, _VM_TESTS)
+from cc_helper import cc_cmd, run_probe  # noqa: E402
 SOURCE = ROOT / "kernel-open/nvidia/rmapi_node.c"
 
 
@@ -205,16 +208,15 @@ class ProcfsGpuInfoTests(unittest.TestCase):
     def test_uuid_placeholder_before_first_open_and_real_uuid_after(self) -> None:
         src = SOURCE.read_text(encoding="utf-8")
         fn_src = _extract_function(src, "nv_rs_proc_gpu_info_show")
-        cc = os.environ.get("CC", "cc")
         with tempfile.TemporaryDirectory() as td:
             c_path = Path(td) / "fixture.c"
             exe_path = Path(td) / "fixture"
             c_path.write_text(f"{FIXTURE}\n{fn_src}\n{MAIN}\n", encoding="utf-8")
             subprocess.run(
-                [cc, "-Wall", "-Wextra", "-Werror", "-Wno-trigraphs", str(c_path), "-o", str(exe_path)],
+                [*cc_cmd(), "-Wall", "-Wextra", "-Werror", "-Wno-trigraphs", str(c_path), "-o", str(exe_path)],
                 check=True,
             )
-            out = subprocess.check_output([str(exe_path)], text=True)
+            out = run_probe(exe_path, "rmapi_procfs_gpu_info", capture_output=True, text=True).stdout
 
         blocks = [b for b in out.split("\x1e") if b]
         self.assertEqual(len(blocks), 3)

@@ -588,6 +588,24 @@ impl PowerCapGovernor {
         }
     }
 
+    /// The limit on the total power that also keeps one power input within its own limit (stock
+    /// divergence SD-186): the total at which the input reaches `input_limit_mw` if its share stays
+    /// the same. So [`Self::tick`] steps, holds and raises for an input as it does for the total.
+    /// An input without a limit or a reading (0) changes nothing.
+    pub fn limit_with_input(
+        limit_mw: u32,
+        total_mw: u32,
+        input_limit_mw: u32,
+        input_mw: u32,
+    ) -> u32 {
+        if limit_mw == 0 || input_limit_mw == 0 || input_mw == 0 || total_mw == 0 {
+            return limit_mw;
+        }
+        let total_at_limit = u64::from(input_limit_mw) * u64::from(total_mw) / u64::from(input_mw);
+        // At least 1: `tick` takes 0 for "no limit".
+        total_at_limit.clamp(1, u64::from(limit_mw)) as u32
+    }
+
     /// Computes the effective GPC NAFLL NDIV cap for this tick (200 ms at 5 Hz).
     pub fn tick(&mut self, limit_mw: u32, target_ndiv: u16, hw_power_mw: Option<u32>) -> u16 {
         let cap = self.next_cap(limit_mw, target_ndiv, hw_power_mw);
@@ -1223,6 +1241,103 @@ mod tests {
         for gov in &mut govs {
             assert_eq!(gov.tick(0, 172, Some(280_000)), 172);
         }
+    }
+
+    /// Runs 200 ticks of a load with 80 W at NDIV 74 and `slope` mW more for each NDIV above it.
+    /// Input 0 carries `share` thousandths of the 80 W and of the rest; inputs 1 and 2 carry the
+    /// other part. Returns the total at which the clock stands still.
+    fn settle(limits: [u32; 3], slope: u32, share: [u32; 2], start: u16) -> u32 {
+        let mut gov = PowerCapGovernor::new(250_000, 74, start);
+        let (mut ndiv, mut settled) = (start, 0);
+        for tick in 0..200 {
+            let above = u32::from(ndiv - 74) * slope;
+            let total = 80_000 + above;
+            let input0 = 80 * share[0] + above * share[1] / 1_000;
+            let limit = PowerCapGovernor::limit_with_input(limits[0], total, limits[1], input0);
+            let limit = PowerCapGovernor::limit_with_input(limit, total, limits[2], total - input0);
+            let next = gov.tick(limit, 250, Some(total));
+            if tick >= 100 {
+                assert_eq!(next, ndiv, "swings: {limits:?} {slope} {share:?} {start}");
+                let reasons = gov.clock_reasons(250, next, u16::MAX);
+                assert_eq!(reasons, CLOCK_REASON_SW_POWER_CAP);
+                assert!(total <= limits[0] && input0 <= limits[1] && total - input0 <= limits[2]);
+                // Not lower than the rule for the total asks for.
+                assert!(
+                    total + 10_000 >= limit,
+                    "{total} mW is too low for {limit} mW"
+                );
+                settled = total;
+            }
+            ndiv = next;
+        }
+        settled
+    }
+
+    #[test]
+    fn the_lowest_of_the_total_and_input_limits_holds_the_clock_steady() {
+        // 21.6 % on input 0, as on real boards. The total holds; inputs 1 and 2 (a Quadro: 175 W at
+        // 223 W in total); input 0.
+        for (limits, total_at_limit) in [
+            ([200_000, 66_000, 175_000], 200_000),
+            ([250_000, 66_000, 175_000], 223_213),
+            ([250_000, 40_000, 175_000], 185_185),
+        ] {
+            for (slope, start) in [(1_250, 250), (2_240, 250), (1_250, 74), (2_240, 74)] {
+                let total = settle(limits, slope, [216, 216], start);
+                assert!((total_at_limit - 10_000..=total_at_limit).contains(&total));
+                // Also if the share of input 0 changes with the clock.
+                settle(limits, slope, [400, 150], start);
+                settle(limits, slope, [100, 270], start);
+            }
+        }
+    }
+
+    #[test]
+    fn the_clock_rises_only_with_headroom_on_every_limit() {
+        let next = |limit, input0_mw, inputs12_mw| {
+            let mut gov = PowerCapGovernor::new(250_000, 74, 150);
+            let limit = PowerCapGovernor::limit_with_input(limit, 200_000, 66_000, input0_mw);
+            let limit = PowerCapGovernor::limit_with_input(limit, 200_000, 175_000, inputs12_mw);
+            gov.tick(limit, 172, Some(200_000))
+        };
+        assert_eq!(next(250_000, 43_200, 156_800), 152);
+        // Close to the limit on the total, on input 0, and on inputs 1 and 2; then above each.
+        assert_eq!(next(205_000, 43_200, 156_800), 150);
+        assert_eq!(
+            [
+                next(250_000, 63_000, 137_000),
+                next(250_000, 33_000, 167_000)
+            ],
+            [150; 2]
+        );
+        assert_eq!(next(195_000, 43_200, 156_800), 148);
+        assert_eq!(
+            [
+                next(250_000, 67_000, 133_000),
+                next(250_000, 24_000, 176_000)
+            ],
+            [148; 2]
+        );
+    }
+
+    #[test]
+    fn an_input_without_a_limit_or_reading_leaves_the_limit_as_it_is() {
+        for (limit, total, input_limit, input) in [
+            (250_000, 240_000, 0, 190_000),
+            (250_000, 240_000, 175_000, 0),
+            (250_000, 0, 175_000, 190_000),
+            // No limit on the total stays that. The total can have the lower limit.
+            (0, 240_000, 175_000, 190_000),
+            (200_000, 240_000, 175_000, 190_000),
+        ] {
+            let new = PowerCapGovernor::limit_with_input(limit, total, input_limit, input);
+            assert_eq!(new, limit);
+        }
+        // Never 0, which would lift every limit.
+        assert_eq!(
+            PowerCapGovernor::limit_with_input(250_000, 1, 1, u32::MAX),
+            1
+        );
     }
 
     #[test]

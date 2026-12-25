@@ -2609,7 +2609,7 @@ static void kms_dp_retain_pending_cleanups(struct nv_rs_kms_device *dev,
  * so those masks move to the retained-DSC table where the next device on this GPU adopts them
  * and retries the link work.  The caller has already marked the record retiring and linked it into
  * the retiring list, so a concurrent open cannot pick the same record. */
-static void kms_release_retained_mem_list(struct list_head *list);
+static void kms_release_retained_mem_list(struct list_head *list, u32 gpu_id);
 
 static void kms_retained_session_release(struct nv_rs_kms_retained_session *s)
 {
@@ -2633,7 +2633,7 @@ static void kms_retained_session_release(struct nv_rs_kms_retained_session *s)
 		if (s->win_pb[i].os_handle)
 			nv_rs_modeset_dma_free(&s->win_pb[i]);
 	}
-	kms_release_retained_mem_list(&s->retained_mem_list);
+	kms_release_retained_mem_list(&s->retained_mem_list, s->gpu_id);
 	/* One free covers the whole client, so any buffer the core module still holds
 	 * for it is free too: a second free of the same handle would only come back
 	 * invalid and leave those buffers parked. */
@@ -3191,7 +3191,8 @@ static bool kms_release_entry_rm_handles(struct nv_rs_kms_device *dev,
 			slot_free_ok = false;
 		}
 	}
-	if (free_vram && dev && entry->mem.vram_token) {
+	/* otherwise the caller retains the entry with its memory */
+	if (free_vram && slot_free_ok && dev && entry->mem.vram_token) {
 		nv_rs_modeset_vram_free(dev->gpu_id, entry->mem.vram_token);
 		entry->mem.vram_token = 0;
 	}
@@ -3236,7 +3237,19 @@ static void kms_release_sysmem_dma(struct nv_rs_kms_mem_entry *entry)
 	}
 }
 
-static void kms_release_retained_mem_list(struct list_head *list)
+/* Keeps an entry whose RM free was not confirmed, as GSP-RM may still use its memory, until the free of
+ * the device's client is confirmed (stock divergence SD-73). */
+static void kms_retain_mem_entry(struct nv_rs_kms_device *dev,
+				 struct nv_rs_kms_mem_entry *entry)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&dev->retained_mem_lock, flags);
+	list_add_tail(&entry->link, &dev->retained_mem_list);
+	spin_unlock_irqrestore(&dev->retained_mem_lock, flags);
+}
+
+static void kms_release_retained_mem_list(struct list_head *list, u32 gpu_id)
 {
 	struct nv_rs_kms_mem_entry *entry, *tmp;
 
@@ -3254,6 +3267,8 @@ static void kms_release_retained_mem_list(struct list_head *list)
 			if (held)
 				continue;
 		}
+		if (entry->mem.vram_token)
+			nv_rs_modeset_vram_free(gpu_id, entry->mem.vram_token);
 		kms_release_sysmem_dma(entry);
 		kms_release_sysmem_pages(entry);
 		kms_destroy_mem_entry_sync(entry);
@@ -3294,8 +3309,10 @@ static void kms_park_retained_mem_list(struct list_head *list, u32 gpu_id, u32 h
 		p->sgt = entry->sysmem_dma_sgt;
 		p->dma_dev = entry->sysmem_dma_dev;
 		p->owner = entry;
+		p->vram_token = entry->mem.vram_token;
 		entry->mem.pages = NULL;
 		entry->mem.sysmem_pin_token = 0;
+		entry->mem.vram_token = 0;
 		entry->sysmem_dma_sgt = NULL;
 		entry->sysmem_dma_dev = NULL;
 		kms_destroy_mem_entry_sync(entry);
@@ -3326,7 +3343,11 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 			entry->mem.bar1_cookie = 0;
 			entry->mem.bar1_phys = 0;
 		}
-		(void)kms_release_entry_rm_handles(dev, entry, true);
+		if (!kms_release_entry_rm_handles(dev, entry, true) &&
+		    dev && entry->mem.vram_token) {
+			kms_retain_mem_entry(dev, entry);
+			return;
+		}
 		kms_destroy_mem_entry_sync(entry);
 		kfree(entry);
 		return;
@@ -3359,14 +3380,8 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 			return;
 		}
 		if (!kms_release_entry_rm_handles(dev, entry, false)) {
-			if (dev) {
-				unsigned long flags;
-
-				INIT_LIST_HEAD(&entry->link);
-				spin_lock_irqsave(&dev->retained_mem_lock, flags);
-				list_add_tail(&entry->link, &dev->retained_mem_list);
-				spin_unlock_irqrestore(&dev->retained_mem_lock, flags);
-			}
+			if (dev)
+				kms_retain_mem_entry(dev, entry);
 			return;
 		}
 		kms_release_sysmem_dma(entry);
@@ -3705,7 +3720,7 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 			spin_lock_irqsave(&dev->retained_mem_lock, flags);
 			list_splice_init(&dev->retained_mem_list, &retained_mem);
 			spin_unlock_irqrestore(&dev->retained_mem_lock, flags);
-			kms_release_retained_mem_list(&retained_mem);
+			kms_release_retained_mem_list(&retained_mem, dev->gpu_id);
 		} else {
 			LIST_HEAD(retained_mem);
 			unsigned long flags;
@@ -4562,9 +4577,11 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 						mem_freed = kms_rm_free_confirmed(
 							dev->h_client, NV_KMS_H_DEVICE,
 							entry->mem.rm_mem_handle);
-					if (ctx_freed && mem_freed)
-						ida_free(&dev->fb_slot_ida, slot);
-					entry->fb_slot = 0;
+					if (!ctx_freed || !mem_freed) {
+						kms_retain_mem_entry(dev, entry);
+						return NULL;
+					}
+					ida_free(&dev->fb_slot_ida, slot);
 					nv_rs_modeset_vram_free(dev->gpu_id, va.token);
 					kms_destroy_mem_entry_sync(entry);
 					kfree(entry);
@@ -5096,7 +5113,7 @@ static void kms_free_memory(struct nv_rs_kms_device *dev,
  * not confirmed is left to the client's free, and its framebuffer slot to the device's slot table. A scanout DMA
  * mapping behind such a handle goes on the device's retained-memory list as well (dma_unconfirmed): it is unmapped
  * once both the client's free is confirmed and the consumer has let go, whichever comes last. Video memory has no
- * host backing and is freed at once. Called under no nv_rs lock.
+ * host backing and is freed at once, or kept if that free is not confirmed (SD-73). Called under no nv_rs lock.
  */
 static void kms_disown_memory(struct nv_rs_kms_device *dev,
 			      struct nv_rs_kms_memory *mem)
@@ -5124,9 +5141,7 @@ static void kms_disown_memory(struct nv_rs_kms_device *dev,
 				entry->rm_pending = true;
 				entry->consumer_held = true;
 				spin_unlock_irqrestore(&nv_rs_kms_disowned_lock, flags);
-				spin_lock_irqsave(&dev->retained_mem_lock, flags);
-				list_add_tail(&entry->link, &dev->retained_mem_list);
-				spin_unlock_irqrestore(&dev->retained_mem_lock, flags);
+				kms_retain_mem_entry(dev, entry);
 			}
 			entry->mem.rm_ctxdma_handle = 0;
 			entry->unconfirmed_ctxdma_handle = 0;

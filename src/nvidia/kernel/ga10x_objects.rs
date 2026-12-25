@@ -176,8 +176,9 @@ struct Chan {
     own_mthd_size: u32,
     /// Kernel-allocated Falcon engine context buffer for NVDEC/NVENC/NVJPG/OFA (`kflcnAllocContext`).
     flcn_ctx_pa: u64,
-    /// Root and GPU VA it is mapped at (0: not mapped, or the root has retired and the mapping went with it).
+    /// Root it is mapped in (0: not mapped, or the root has retired and the mapping went with it).
     flcn_ctx_root: u64,
+    /// GPU VA it was mapped at (0: never mapped). It outlasts the root: a repeated promotion names it again.
     flcn_ctx_va: u64,
     flcn_ctx_size: u64,
     flcn_ctx_promoted: bool,
@@ -1521,7 +1522,6 @@ fn drain_unretired_gr_backing_for_root(g: &mut Ga10xGpu, root: u64) {
     for c in &mut g.objs.chan[..chan_end] {
         if root == 0 || c.flcn_ctx_root == root {
             c.flcn_ctx_root = 0;
-            c.flcn_ctx_va = 0;
         }
     }
 }
@@ -1633,7 +1633,7 @@ fn inst_aperture(g: &Ga10xGpu) -> nv_rs_core::uvm::r620_faults::Aperture {
 /// retire, in the slot reserved before they were mapped (stock divergence SD-91).
 #[inline(never)]
 fn unmap_falcon(g: &mut Ga10xGpu, root: u64, va: u64, len: u64, pages: (u64, u64)) -> (u64, u64) {
-    if unmap_ctx_bufs(g, root, &[va], &[len], root) {
+    if root == 0 || unmap_ctx_bufs(g, root, &[va], &[len], root) {
         return pages;
     }
     let _ = record_unretired_gr_backing(g, root, [pages.0, 0, 0], [pages.1, 0, 0]);
@@ -7510,6 +7510,13 @@ pub(crate) mod tests {
     fn alloc_video_object(
         g: &mut Ga10xGpu, i: u32, client: u32, vas: u32, replies: &[(u32, &[u8])],
     ) -> Result<u32, i32> {
+        alloc_video_object_sent(g, i, client, vas, replies).0
+    }
+
+    /// [`alloc_video_object`], and the promotion it sent.
+    fn alloc_video_object_sent(
+        g: &mut Ga10xGpu, i: u32, client: u32, vas: u32, replies: &[(u32, &[u8])],
+    ) -> (Result<u32, i32>, Vec<u8>) {
         seed_falcon(g);
         g.objs.test_seed_chan(i as usize, client, 9, 0x100 + i, i);
         g.objs.test_seed_chan_engine(i as usize, 0x1b, 0);
@@ -7518,7 +7525,7 @@ pub(crate) mod tests {
             let idle = g.test_swap_gsp(gsp);
             let result = media_object_alloc(g, client, 7, 0x100 + i, 6, 0xc5b7, &mut []);
             g.test_swap_gsp(idle);
-            result
+            (result, gsp.test_cmdq_payload(0, nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES + 0x230))
         })
     }
 
@@ -7614,6 +7621,39 @@ pub(crate) mod tests {
             assert_ne!(g.mem.probe4k(other_root, other_va).1 & 1, 0);
             chan_release(g, 1);
             assert_eq!(g.mem.probe4k(other_root, other_va).1 & 1, 0, "unmapped in its own space");
+        });
+    }
+
+    /// A promotion without an answer is repeated as it was sent, with the buffer's GPU VA, also when the root has
+    /// retired since. The physical form is for externally owned VA spaces only (`_kflcnPromoteContext`, 580.178.04
+    /// `kernel_falcon.c:218`).
+    #[test]
+    fn a_falcon_promotion_is_repeated_unchanged_after_its_root_retired() {
+        const H: usize = nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
+        let mut timeout = [0; H];
+        let status = nv_rs_core::rmapi::status::TIMEOUT.0;
+        fw::wr32(&mut timeout, 12, status).unwrap();
+        with_ram_backed_test_gpu(0x0007_0081, 0x900_0000, 64, false, |g| {
+            let _regs = TestGspRegsGuard::enable();
+            g.mem.flush_mode = fw::SysmembarFlush::XalUflush;
+            TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+            let (client, vas_h) = (0xc1d0_500bu32, 0x500b_0001u32);
+            let root = g.mem.vas_server_pdes(&mut [0u8; 0xb8]).expect("vas_server_pdes");
+            seed_test_vas(g, 0, client, 0, vas_h, root, 0);
+            let (first, sent) =
+                alloc_video_object_sent(g, 0, client, vas_h, &[(fw::function::GSP_RM_CONTROL, &timeout)]);
+            assert_eq!(first, Ok(status));
+            assert_ne!(g.objs.chan[0].flcn_ctx_va, 0);
+            assert_eq!(fw::rd64(&sent, H + 0x18).unwrap(), g.objs.chan[0].flcn_ctx_va);
+            assert_eq!(fw::rd32(&sent, H + 0x28).unwrap(), 0, "no physical entry");
+
+            obj_free(g, client, vas_h);
+            assert_eq!(g.objs.chan[0].flcn_ctx_root, 0, "the root has retired");
+            let (again, repeated) = alloc_video_object_sent(g, 0, client, vas_h, &VIDEO_OBJECT_OK);
+            assert_eq!(again, Ok(0));
+            assert!(repeated == sent, "the same request");
+            chan_release(g, 0);
+            assert_eq!(g.mem.int_used, 0, "the buffer is freed, with nothing left to unmap");
         });
     }
 

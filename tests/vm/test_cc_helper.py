@@ -41,6 +41,45 @@ class CcHelperTests(unittest.TestCase):
             ["/tmp/cc dir/my cc", "-std=c11"],
         )
 
+    def test_resolves_relative_compiler_paths_for_cwd_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as other_cwd:
+            wrapper_dir = Path(td) / "cc dir"
+            wrapper_dir.mkdir()
+            wrapper = wrapper_dir / "my cc"
+            wrapper.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            wrapper.chmod(wrapper.stat().st_mode | stat.S_IXUSR)
+            prev_cwd = os.getcwd()
+            try:
+                os.chdir(td)
+                expected = os.path.join(os.getcwd(), "./cc dir/my cc")
+                bare = cc_cmd({"CC": "./cc dir/my cc"})
+                quoted = cc_cmd({"CC": "'./cc dir/my cc' -std=c11"})
+            finally:
+                os.chdir(prev_cwd)
+            self.assertEqual(bare, [expected])
+            self.assertEqual(quoted, [expected, "-std=c11"])
+            subprocess.run(bare, cwd=other_cwd, check=True)
+
+    def test_preserves_symlink_parent_traversal_for_relative_compiler_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as other_cwd:
+            root = Path(td)
+            (root / "tools" / "bin").mkdir(parents=True)
+            real_cc = root / "tools" / "cc"
+            real_cc.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            real_cc.chmod(real_cc.stat().st_mode | stat.S_IXUSR)
+            work = root / "work"
+            work.mkdir()
+            (work / "toolchain").symlink_to("../tools/bin")
+            prev_cwd = os.getcwd()
+            try:
+                os.chdir(work)
+                resolved = cc_cmd({"CC": "./toolchain/../cc"})
+                expected = os.path.join(os.getcwd(), "./toolchain/../cc")
+            finally:
+                os.chdir(prev_cwd)
+            self.assertEqual(resolved, [expected])
+            subprocess.run(resolved, cwd=other_cwd, check=True)
+
     def test_reads_process_environ_when_env_is_none(self) -> None:
         with mock.patch.dict(os.environ, {"CC": "env cc -O1"}, clear=False):
             self.assertEqual(cc_cmd(), ["env", "cc", "-O1"])
@@ -65,11 +104,20 @@ class CcHelperTests(unittest.TestCase):
     def test_run_probe_forwards_args_and_returns_completed_process(self) -> None:
         completed = subprocess.CompletedProcess(["/tmp/probe"], 0, stdout="ok\n")
         with mock.patch.object(subprocess, "run", return_value=completed) as run_mock:
-            result = run_probe(Path("/tmp/probe"), "demo_case", cwd="/tmp", timeout=30, capture_output=True, text=True)
+            result = run_probe(
+                Path("/tmp/probe"),
+                "demo_case",
+                cwd="/tmp",
+                input="payload",
+                timeout=30,
+                capture_output=True,
+                text=True,
+            )
         self.assertIs(result, completed)
         run_mock.assert_called_once_with(
             ["/tmp/probe"],
             cwd="/tmp",
+            input="payload",
             check=True,
             timeout=30,
             capture_output=True,

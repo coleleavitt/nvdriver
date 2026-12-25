@@ -2280,8 +2280,8 @@ static void list_splice_init(struct list_head *from, struct list_head *to) {
     }
 }
 /* These close fixtures allocate no scanout memory. */
-static void kms_release_retained_mem_list(struct list_head *list) {
-    assert(list_empty(list));
+static void kms_release_retained_mem_list(struct list_head *list, u32 gpu_id) {
+    assert(list_empty(list) && gpu_id != 0U);
 }
 static u32 released_client;
 static void nv_rs_modeset_dma_release_client(u32 gpu, u32 client) {

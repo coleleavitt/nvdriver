@@ -8,12 +8,18 @@ import shutil
 import subprocess
 
 
+def _resolve_relative_executable(argv: list[str]) -> list[str]:
+    if argv and (os.sep in argv[0] or (os.altsep and os.altsep in argv[0])) and not os.path.isabs(argv[0]):
+        return [os.path.join(os.getcwd(), argv[0]), *argv[1:]]
+    return argv
+
+
 def cc_cmd(env: Mapping[str, str] | None = None) -> list[str]:
     """Return argv prefix for the configured C compiler, preserving executable paths with spaces."""
     raw_cc = (os.environ if env is None else env).get("CC", "cc")
     if os.path.isfile(raw_cc) and os.access(raw_cc, os.X_OK):
-        return [raw_cc]
-    return shlex.split(raw_cc) or ["cc"]
+        return _resolve_relative_executable([raw_cc])
+    return _resolve_relative_executable(shlex.split(raw_cc) or ["cc"])
 
 
 def available_cc_cmds(env: Mapping[str, str] | None = None) -> list[list[str]]:
@@ -29,6 +35,7 @@ def run_probe(
     case_name: str,
     *,
     cwd: str | os.PathLike[str] | None = None,
+    input: bytes | str | None = None,
     timeout: float = 15,
     capture_output: bool = False,
     text: bool = False,
@@ -38,6 +45,7 @@ def run_probe(
         return subprocess.run(
             [os.fspath(probe)],
             cwd=cwd,
+            input=input,
             check=True,
             timeout=timeout,
             capture_output=capture_output,

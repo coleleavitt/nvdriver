@@ -15,6 +15,7 @@ FUNCTIONS = [
     "pmu_status_record",
     "runtime_pmu_power_poll_status",
     "pmu_power_read",
+    "pmu_check_input_limits",
     "pmu_log_halt_icd",
     "pmu_handle_halted_cpuctl",
     "pmu_handle_if_halted",
@@ -47,6 +48,8 @@ FUNCTIONS = [
     "pmu_exec_volt_rpc_strict",
     "pmu_exec_volt_set_strict",
     "runtime_pmu_volt_get_live_uv_status",
+    "runtime_pmu_volt_sample_verified_status",
+    "pmu_volt_interval_strictly_straddles",
     "pmu_volt_cached_uv_eligible",
     "runtime_pmu_volt_ensure_for_ndiv",
     "runtime_pmu_volt_step_live",
@@ -68,7 +71,7 @@ def extract_production(bringup_path: Path) -> str:
         body = body.replace("io.parts.fixed.surface_bytes", "io.surface.len() as u64")
         body = body.replace("crate::clock::", "clock::")
         body = body.replace("fan_cooler_words(io.registers)", "fan_cooler_words(&mut io.registers)")
-        if name == "pmu_read_vid_pwm":
+        if name in ("pmu_read_vid_pwm", "runtime_pmu_volt_sample_verified_status"):
             # The host fixture owns its registers. The kernel PmuIo borrows them.
             body = body.replace("read_vid0_pwm_pair(io.registers)", "read_vid0_pwm_pair(&mut io.registers)")
         body = body.replace(
@@ -125,6 +128,12 @@ def extract_production(bringup_path: Path) -> str:
 class VoltRailStatusCallerTests(unittest.TestCase):
     def test_volt_rail_status_callers(self):
         production = extract_production(BRINGUP_RS)
+        # The start-up stores the limits, and the tick gives the governor what they make of the limit.
+        source = " ".join(BRINGUP_RS.read_text(encoding="utf-8").split())
+        self.assertIn("*field!(io, input_limits) = input_limits;", source)
+        check = "tick_limit_mw = pmu_check_input_limits(&mut pio, tick_limit_mw, mw);"
+        self.assertIn("mw = pmu_power_read(&mut pio)?; " + check, source)
+        self.assertIn("power_cap_gov.tick(tick_limit_mw, new_gpc, hw_power_mw)", source)
         harness = Path(__file__).with_suffix(".rs").read_text(encoding="utf-8")
         compile_and_run(
             harness.replace("/* PRODUCTION */", production),

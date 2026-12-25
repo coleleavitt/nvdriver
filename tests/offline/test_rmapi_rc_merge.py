@@ -9,10 +9,15 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+_VM_TESTS = str(ROOT / "tests/vm")
+if _VM_TESTS not in sys.path:
+    sys.path.insert(0, _VM_TESTS)
+from cc_helper import run_probe  # noqa: E402
 SOURCE = ROOT / "kernel-open/nvidia/rmapi_node.c"
 
 HARNESS = r"""
@@ -63,8 +68,7 @@ class RcMergeTests(unittest.TestCase):
             binary = Path(directory) / "merge"
             source.write_text(harness)
             subprocess.run([cc, "-std=c11", "-Wall", "-Werror", source, "-o", binary], check=True)
-            result = subprocess.run([binary], capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stdout)
+            run_probe(binary, "rmapi_rc_merge")
 
 
 if __name__ == "__main__":

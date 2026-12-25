@@ -64,7 +64,7 @@ def minimal_elf(*, symtab=b"\x00" * 24, strtab=b"\x00", rela_text=b"",
     section_header_offset = header_size + len(body)
     headers = struct.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
     index = {name: number for number, name in enumerate(names)}
-    for number, name in enumerate(names[1:], start=1):
+    for name in names[1:]:
         offset, size = placed[name]
         link = index[b".strtab"] if name == b".symtab" else 0
         if name == b".rela.text":

@@ -15003,6 +15003,57 @@ fn bios_info_v2_answers_the_vbios_revision_on_pre_gsp_chips() {
     }
 }
 
+/// A GV100 that was linked to 0x9900 on links 0 and 1 and to 0x9a00 on link 2, after 0x9900 has
+/// stopped: `0x20803002` has only link 2, and the CE caps still follow the programmed map (the
+/// record of a pair with six links), as on stock.
+#[test]
+fn a_stopped_peer_leaves_the_link_status_but_not_the_ce_caps() {
+    use crate::gpu::nvlink::NvlinkLiveLinkInfo;
+    let run = |cmd, len: usize| {
+        let after_stop = |node: &mut Node, gpu_id: u32| {
+            let record = &crate::gpu::nvlink_gv100::GV100_PCE2LCE_TOPOLOGY_TABLE[8];
+            let facts = node.gpus.facts_mut(gpu_id).unwrap();
+            facts.ce = CeState::Loaded(CeMapping {
+                pce2lce: record.pce2lce,
+                grce: record.grce_config,
+            });
+            facts.active_nvlink_mask = 7;
+            for (index, remote_gpu_id) in [0x9900, 0x9900, 0x9a00].into_iter().enumerate() {
+                facts.nvlink_links[index] = NvlinkLiveLinkInfo {
+                    active: true,
+                    remote_gpu_id,
+                    remote_link: 5,
+                };
+            }
+            node.gpus.drop_nvlinks_of(0x9900);
+        };
+        let params = std::vec![0; len];
+        let (answer, out) = subdevice_control_after(0x1400_00a1, 0x1db5, after_stop, cmd, params);
+        assert_eq!(answer, 0, "{cmd:#x}");
+        out
+    };
+    let status = run(CMD_NVLINK_STATUS, 13344);
+    // (link state, RX and TX sublink state, connected, remote link, remote bus)
+    let link = |index: usize| {
+        let base = 0x20 + index * 0xd0;
+        (
+            word(&status, base + 8),
+            [status[base + 0x0c], status[base + 0x0d]],
+            status[base + 0x38],
+            status[base + 0x3a],
+            u16::from_le_bytes([status[base + 0x68], status[base + 0x69]]),
+        )
+    };
+    let never_linked = link(5);
+    assert_eq!(
+        (never_linked.0, never_linked.1, never_linked.2),
+        (0, [3, 3], 0)
+    );
+    assert_eq!((link(0), link(1)), (never_linked, never_linked));
+    assert_eq!(link(2), (3, [0, 0], 1, 5, 0x9a));
+    assert_eq!(run(CMD_CE_ALL_CAPS, 136)[0x80], 0x3f);
+}
+
 /// `0x20803001` / `0x20803002` on pre-GSP chips without a KernelNvlink child (#371).
 ///
 /// 580.178.04 `_nv047202rm` (caps, reached through `_nv057428rm` -> Subdevice+0x1d0 =
@@ -15356,6 +15407,137 @@ fn nvlink_error_counters_come_from_the_link() {
         &mut [],
     );
     assert!((rc, params) == (0x56, request(2)));
+}
+
+/// `0x20803051` through the control path on GV100: the register writes of stock 580.178.04, run offline with the same
+/// register values.
+#[test]
+fn nvlink_error_counters_are_cleared_as_in_stock() {
+    use super::{channel::NoEngine, channel_tests::RecordingEngine};
+    const CMD: u32 = crate::rmapi::ctrl_ext3::CMD_NVLINK_3051;
+    /// The counters that NVML clears.
+    const NVML: u64 = 0x13_ff00;
+    let (mut node, mut call, owner, _, subdevice) = pre_gsp_caps_node(0x1400_00a1, 0x1db5_10de);
+    let facts = node.gpus.facts_mut(v100(0).card.gpu_id).unwrap();
+    for link in [1, 2, 3, 5] {
+        facts.nvlink_links[link].active = true;
+    }
+    let mut clear = |admin, engine: &mut RecordingEngine, links: (u8, u64), mask: (u64, u8)| {
+        call.caller.admin = admin;
+        let mut params = [0u8; 40];
+        (params[0], params[8], params[0x20]) = (links.0, 1, mask.1);
+        params[0x10..0x18].copy_from_slice(&links.1.to_le_bytes());
+        params[0x18..0x20].copy_from_slice(&mask.0.to_le_bytes());
+        let sent = params;
+        let at = [owner, subdevice];
+        let rc = capability_control(&mut node, engine, &call, at, CMD, &mut params, &mut []);
+        assert_eq!(params, sent);
+        rc
+    };
+    let registers = |fault: Option<u32>| {
+        let mut engine = RecordingEngine::default();
+        for link in 0..6 {
+            let base = 0xa1_0000 + link * 0x8000;
+            let words = [
+                (0x80, 0x0102_0000 + link),
+                (0x2280, 0x40 + link),
+                (0x3280, 0x5000 + link * 16),
+            ];
+            engine
+                .bar0
+                .extend(words.map(|(r, word)| (base + r, fault.unwrap_or(word))));
+        }
+        engine
+    };
+    let link2 = [
+        (0xa2_3280, 0x5026),
+        (0xa2_3280, 0x5025),
+        (0xa2_2280, 0x142),
+        (0xa2_0080, 0x0102_0006),
+    ];
+    let link1 = [
+        (0xa1_b280, 0x5016),
+        (0xa1_b280, 0x5015),
+        (0xa1_a280, 0x141),
+        (0xa1_8080, 0x0102_0005),
+    ];
+    let link5 = [
+        (0xa3_b280, 0x5056),
+        (0xa3_b280, 0x5055),
+        (0xa3_a280, 0x145),
+        (0xa3_8080, 0x0102_0005),
+    ];
+    let two = [link1, link5].concat();
+    let both_masks = [(0xa1_a280, 0x141), (0xa2_a280, 0x143)];
+    for (links, mask, status, writes) in [
+        ((0, 4), (NVML, 0), 0, &link2[..]),
+        ((0, 0x22), (NVML, 0), 0, &two),
+        ((2, 8), (1 << 17, 0), 0, &both_masks),
+        ((0, 4), (1 << 8, 0), 0, &link2[..1]),
+        ((0, 4), (1 << 15, 0), 0, &link2[..1]),
+        ((0, 4), (1 << 20, 0), 0, &link2[1..2]),
+        ((0, 4), (1 << 16, 0), 0, &link2[3..]),
+        // nothing to clear: counters or links that GV100 does not have, or none
+        ((0, 4), (0x0c_00f0, 0), 0, &[]),
+        ((0, 0x40), (NVML, 0), 0, &[]),
+        ((0, 0), (NVML, 0), 0, &[]),
+        ((0, 1), (1 << 22, 0), 0, &[]),
+        // refused by stock
+        ((0, 0x7f), (NVML, 0), 0x1f, &[]),
+        ((0, 0x7f), (0, 0), 0x1f, &[]),
+        ((0, 4), (NVML | 1 << 22, 0), 0x1f, &[]),
+        ((0, 4), (NVML, 1), 0x1f, &[]),
+        // SD-154: link 0 is not active, and counters that nvdriver does not clear
+        ((0, 5), (NVML, 0), 0x56, &[]),
+        ((0, 4), (NVML | 2, 0), 0x56, &[]),
+        ((0, 4), (1 << 21, 0), 0x56, &[]),
+    ] {
+        let mut engine = registers(None);
+        let rc = clear(true, &mut engine, links, mask);
+        let writes = writes
+            .iter()
+            .map(|(r, word)| std::format!("bar0 {r:#x} = {word:#x}"));
+        assert_eq!(
+            (rc, engine.log),
+            (status, writes.collect()),
+            "{links:x?} {mask:x?}"
+        );
+    }
+    // a register that cannot be read is not written, only an administrator may clear, and no engine runs
+    for (admin, fault, status) in [
+        (true, Some(0xbadf_1100), 0x56),
+        (true, Some(!0), 0x56),
+        (false, None, 0x1b),
+    ] {
+        let mut engine = registers(fault);
+        assert_eq!(clear(admin, &mut engine, (0, 4), (NVML, 0)), status);
+        assert!(engine.log.is_empty());
+    }
+    // one register of link 2 cannot be read: the ones before it are cleared, it is not written, and nothing after it
+    for (register, before) in [(0xa2_3280, 0), (0xa2_2280, 2), (0xa2_0080, 3)] {
+        for fault in [0xbadf_1100, !0] {
+            let mut engine = registers(None);
+            engine.bar0.insert(register, fault);
+            let rc = clear(true, &mut engine, (0, 0x24), (NVML, 0));
+            let writes = link2[..before].iter();
+            let writes = writes.map(|(r, word)| std::format!("bar0 {r:#x} = {word:#x}"));
+            assert_eq!((rc, engine.log), (0x56, writes.collect()), "{register:#x}");
+        }
+    }
+    call.caller.admin = true;
+    let mut params = [0u8; 40];
+    (params[8], params[0x10], params[0x1a]) = (1, 4, 2);
+    let at = [owner, subdevice];
+    let rc = capability_control(
+        &mut node,
+        &mut NoEngine,
+        &call,
+        at,
+        CMD,
+        &mut params,
+        &mut [],
+    );
+    assert_eq!(rc, 0x56);
 }
 
 /// `0x20803002` on a Tesla P100 PCIe 16 GB (10de:15f8): stock 580.178.04 answers with no
@@ -30518,6 +30700,22 @@ fn maxwell_pstate40_p0_mclk_is_reported_on_gm10x() {
             ]
         );
     }
+}
+
+/// On a GTX 750 Ti stock answers virtual P-states `0x200` and `0x800` with the VBIOS rated clock
+/// and `0x400` with the boost clock (2039000 and 2169000 kHz, twice the GPC clock, [E]).
+#[test]
+fn maxwell_rated_clock_is_the_0x200_answer() {
+    let clocks = super::nvml_ctrl::VbiosP0Clocks {
+        base_gpc_khz: 1_019_500,
+        boost_gpc_khz: 1_084_500,
+        cuda_max_gpc_khz: 0,
+        p0_gpc_max_khz: 0,
+        p0_mclk_khz: 2_700_000,
+    };
+    let got = maxwell_vp_clocks(0x1170_00a2, 0x1380, clocks, &[0x200, 0x800, 0x400]);
+    let want = [2_039_000 / 2, 2_039_000 / 2, 2_169_000 / 2];
+    assert_eq!(got, want.map(|khz| (khz, 2_700_000)));
 }
 
 /// GM20x uses the same VBIOS P-state Table 4.0 clock domain 3 MCLK path (`_nv058431rm` ->

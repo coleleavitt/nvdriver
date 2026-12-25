@@ -93,8 +93,6 @@ def test_pte_cases_match_documented_bit_layout():
 def test_pde_and_special_cases():
     fx = load()
     PDE_APERTURE_BIG_VIDEO = 1
-    PDE_APERTURE_BIG_SYS_COHERENT = 2
-    PDE_APERTURE_SMALL_VIDEO = 1 << 32
     PDE_APERTURE_SMALL_SYS_COHERENT = 2 << 32
     PDE_VOL_SMALL_TRUE = 1 << 34
     PDE_VOL_BIG_TRUE = 1 << 35

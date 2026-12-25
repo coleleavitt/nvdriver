@@ -2171,6 +2171,83 @@ fn pwr_policy_tgp_limits_parses_stock_v100_pcie_and_rejects_invalid() {
 }
 
 #[test]
+fn pwr_policy_input_limits_take_rows_by_class_and_channel() {
+    // (byte 0, channel, min, rated, max) in W. The first rows are no limit on an input.
+    let parse = |rows: &[(u8, u8, u32, u32, u32)]| {
+        let mut rom = rom_with_p(0x80);
+        rom[0x40 + 0x2c..0x40 + 0x30].copy_from_slice(&0x100u32.to_le_bytes());
+        rom[0x100..0x104].copy_from_slice(&[0x30, 39, 54, rows.len() as u8]);
+        for (&(ty, channel, min, rated, max), row) in
+            rows.iter().zip(rom[0x127..].as_chunks_mut::<54>().0)
+        {
+            row[..2].copy_from_slice(&[ty, channel]);
+            for (watts, field) in [min, rated, max]
+                .into_iter()
+                .zip(row[2..14].as_chunks_mut::<4>().0)
+            {
+                field.copy_from_slice(&(watts * 1_000).to_le_bytes());
+            }
+        }
+        let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+        pwr_policy_input_limits(&vb)
+            .into_iter()
+            .filter(|input| input.limit_mw != 0)
+            .map(|input| (input.channel, input.limit_mw))
+            .collect::<Vec<_>>()
+    };
+    let (total, none) = ((1, 0, 100, 250, 250), (4, 7, 1, 1_001, 1_001));
+    let input0 = (4, 3, 1, 66, 78);
+    let quadro = parse(&[
+        (0x0a, 1, 1, 5_001, 5_001),
+        none,
+        total,
+        input0,
+        (4, 6, 1, 175, 175),
+    ]);
+    assert_eq!(quadro, [(3, 66_000), (6, 175_000)]);
+    let tesla = parse(&[
+        none,
+        total,
+        input0,
+        (0x15, 8, 1, 30, 39),
+        (4, 6, 1, 240, 240),
+    ]);
+    assert_eq!(tesla, [(3, 66_000), (6, 240_000)]);
+    // Another order and channel, with a flag in byte 0 that does not matter here.
+    assert_eq!(parse(&[(0x24, 5, 1, 150, 150), total]), [(5, 150_000)]);
+    assert_eq!(parse(&[]), []);
+    assert_eq!(parse(&[none, total]), []);
+    assert_eq!(parse(&[input0; 5]).len(), 4);
+    // Broken rows do not take a good one with them: 0, out of order, too low, limits in mA.
+    for bad in [
+        (4, 6, 0, 0, 0),
+        (4, 6, 1, 175, 100),
+        (4, 6, 1, 24, 175),
+        (0x14, 6, 1, 175, 175),
+    ] {
+        assert_eq!(parse(&[bad, input0]), [(3, 66_000)], "{bad:?}");
+    }
+    // No table, and a table that ends after its first row.
+    let mut rom = rom_with_p(0x80);
+    let limits =
+        |rom: &[u8]| pwr_policy_input_limits(&Vbios::new(rom, 0, rom.len() as u32, 0).unwrap());
+    assert_eq!(limits(&rom), PwrInputLimits::default());
+    rom[0x40 + 0x2c..0x40 + 0x30].copy_from_slice(&0x3c0u32.to_le_bytes());
+    rom[0x3c0..0x3c4].copy_from_slice(&[0x30, 39, 14, 20]);
+    rom[0x3e7..0x3f5].copy_from_slice(&[4, 3, 1, 0, 0, 0, 0xd0, 1, 1, 0, 0xd0, 1, 1, 0]);
+    assert_eq!(
+        limits(&rom)[..2],
+        [
+            PwrInputLimit {
+                channel: 3,
+                limit_mw: 66_000
+            },
+            Default::default()
+        ]
+    );
+}
+
+#[test]
 fn pwr_policy_raw_type_0x2a_uses_class_0x0a() {
     let mut rom = rom_with_p(0x80);
     rom[0x40 + 0x2c..0x40 + 0x30].copy_from_slice(&0x100u32.to_le_bytes());

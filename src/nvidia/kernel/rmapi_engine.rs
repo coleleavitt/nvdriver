@@ -13257,6 +13257,11 @@ impl Engine for LiveEnginePool {
         pci_read32_checked(engine.pci, u64::from(register))
     }
 
+    fn write_bar0(&mut self, gpu: u32, register: u32, value: u32) -> Result<(), NvStatus> {
+        let engine = self.by_gpu_mut(gpu).ok_or(status::NOT_SUPPORTED)?;
+        pci_write32_checked(engine.pci, u64::from(register), value)
+    }
+
     fn services_replayable_faults(&mut self, gpu: u32) -> bool {
         self.by_gpu_mut(gpu)
             .is_none_or(|e| e.services_replayable_faults(gpu))

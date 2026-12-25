@@ -5,7 +5,7 @@ Original machine-instruction image comparisons validate the resulting program.
 """
 from pathlib import Path
 from pycparser import c_parser,c_ast
-import re, json, hashlib, collections, os, shutil, struct
+import re, json, hashlib, os, shutil, struct
 ROOT = Path(os.environ.get('NV_RS_ANALYSIS_ROOT', '/home/geodd/nvidia-driver/analysis-580.178.04'))
 source = next((ROOT / 'decompiled/kernel-rm-all/functions').glob('*/*__nv020153rm.c')).read_text()
 text=re.sub(r'/\*.*?\*/','',source,flags=re.S)

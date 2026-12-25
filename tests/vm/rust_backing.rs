@@ -526,7 +526,7 @@ unsafe fn initialize_manager(pci: *mut c_void, w: *mut Workspace) -> i32 {
                 },
             ) {
                 Ok(manager) => manager,
-                Err((_, mut backend)) => {
+                Err((_, backend)) => {
                     let _ = backend.close();
                     return -22;
                 }
@@ -570,7 +570,7 @@ unsafe fn initialize_instance_manager(pci: *mut c_void, w: *mut Workspace) -> i3
                 },
             ) {
                 Ok(manager) => manager,
-                Err((_, mut backend)) => {
+                Err((_, backend)) => {
                     let _ = backend.close();
                     return -22;
                 }

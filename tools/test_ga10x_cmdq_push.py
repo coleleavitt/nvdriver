@@ -17,6 +17,7 @@ const GSP: u32 = 0x11_0000;
 const GSP_PAGE: u64 = 0x1000;
 const EIO: i32 = -5;
 const E2BIG: i32 = -7;
+const ENODEV: i32 = -19;
 const EINVAL: i32 = -22;
 const EOPNOTSUPP: i32 = -95;
 const ETIMEDOUT: i32 = -110;
@@ -87,6 +88,8 @@ impl G {
             doorbells: Cell::new(0),
         }
     }
+
+    fn lost(&self) -> bool { false }
 
     fn shm_rd32(&self, off: u64) -> u32 {
         let off = off as usize;

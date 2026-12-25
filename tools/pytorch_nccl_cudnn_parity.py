@@ -15,7 +15,6 @@ import json
 import math
 import os
 import struct
-import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import torch

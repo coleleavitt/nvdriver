@@ -1659,9 +1659,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         mut f: impl FnMut(&SharePolicy),
     ) {
         match list {
-            ActiveShareList::Resource(s) => self.resource_share_policies(s).for_each(|p| f(&p)),
+            ActiveShareList::Resource(s) => {
+                for p in self.resource_share_policies(s) {
+                    f(&p);
+                }
+            }
             ActiveShareList::Client => match self.share_list(client) {
-                Some(share) => share.active().for_each(|p| f(&p)),
+                Some(share) => {
+                    for p in share.active() {
+                        f(&p);
+                    }
+                }
                 None => f(&client::DEFAULT_SHARE_POLICY),
             },
         }

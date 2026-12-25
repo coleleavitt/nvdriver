@@ -199,7 +199,6 @@ def harness(root: Path) -> str:
     rm = root / "src/nvidia"
     gsp = (rm / "src/kernel/gpu/gsp/kernel_gsp.c").read_text()
     eng = (rm / "src/kernel/gpu/gpu_engine_type.c").read_text()
-    strings = (rm / "src/libraries/nvport/string/string_generic.c").read_text()
     handler = extract(gsp, r"^typedef struct _kgspStaticInfoKeyHandlerContext",
                       r"^static NV_STATUS _kgspDecodeGspStaticInfo\(OBJGPU \*pGpu, NvU64 \*pKVData, NvU64 kvLimit\)\s*\{")
     mapping = extract(eng, r"^#define _NV_ENGINE_MAPPINGS", r"^/\*!")

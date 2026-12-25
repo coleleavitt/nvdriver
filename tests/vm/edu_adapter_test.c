@@ -70,6 +70,7 @@ extern int vm_nano_timer(void *);
 extern int vm_os_event(void *);
 extern int vm_device_software(void *, struct nv_rs_pci *);
 extern int vm_first_open_cpu_state(void *);
+int vm_pci_power_usage(struct nv_rs_pci *pci);
 int vm_pci_power_usage(struct nv_rs_pci *pci)
 {
 #ifdef CONFIG_PM
@@ -85,6 +86,7 @@ extern int vm_nano_hold(void *,void *);
 extern int vm_nano_removed(void *);
 extern int vm_gpu_registry_probe(void *,struct nv_rs_gpu_key *,u32,u32,u32,u32,u64,u64);
 extern int vm_gpu_registry_removed(const struct nv_rs_gpu_key *);
+int vm_nano_call_irqoff(void *timer, int (*call)(void *));
 int vm_nano_call_irqoff(void *timer,int (*call)(void *))
 {
  unsigned long flags;int result;
@@ -133,6 +135,7 @@ static int open_fixture_node(const char *name)
  filp_close(file,NULL);
  return 0;
 }
+int vm_verify_open_irq(struct nv_rs_pci *pci, u32 mode);
 int vm_verify_open_irq(struct nv_rs_pci *pci, u32 mode)
 {
  struct pci_dev *pdev=to_pci_dev(nv_rs_pci_device(pci));

@@ -21,7 +21,9 @@ use nv_rs_core::rmapi::alloc_registry::{
 use nv_rs_core::rmapi::memory::{Extent, MappingContext, OsMemory, OsToken};
 use nv_rs_core::rmapi::status;
 
-use crate::kernel_vec::{AutoKernelVec, KernelVec};
+#[cfg(not(nv_rs_edu_guest))]
+use crate::kernel_vec::AutoKernelVec;
+use crate::kernel_vec::KernelVec;
 
 unsafe extern "C" {
     fn nv_rs_rmapi_gp104_ce_config(gpu: u32, value: *mut u32) -> bool;
@@ -356,7 +358,7 @@ fn bar1_window_offset(gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatu
     }
     #[cfg(nv_rs_edu_guest)]
     {
-        let _ = gpu;
+        let _ = (gpu, length);
         Ok(offset)
     }
 }

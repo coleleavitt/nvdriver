@@ -12,12 +12,16 @@ Verifies:
 """
 
 from pathlib import Path
-import os
 import re
-import shlex
 import subprocess
+import sys
 import tempfile
 import unittest
+
+_VM_TESTS = str(Path(__file__).resolve().parents[1] / "vm")
+if _VM_TESTS not in sys.path:
+    sys.path.insert(0, _VM_TESTS)
+from cc_helper import cc_cmd, run_probe  # noqa: E402
 
 
 DRM_SOURCE = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-drm/nvidia_rs_drm.c"
@@ -47,10 +51,6 @@ def extract_function(source: str, signature_prefix: str) -> str:
             end = source.index("\n}\n", close_paren) + 3
             return source[start:end]
         pos = close_paren + 1
-
-
-def cc_cmd() -> list[str]:
-    return shlex.split(os.environ.get("CC", "cc")) or ["cc"]
 
 
 HARNESS_PREFIX = r"""
@@ -512,12 +512,12 @@ class TestDrmMasterLifecycle(unittest.TestCase):
                 0,
                 f"compile failed:\nSTDOUT:\n{compile_res.stdout}\nSTDERR:\n{compile_res.stderr}",
             )
-            run_res = subprocess.run([str(bin_path)], capture_output=True, text=True)
-            self.assertEqual(
-                run_res.returncode,
-                0,
-                f"test binary failed:\nSTDOUT:\n{run_res.stdout}\nSTDERR:\n{run_res.stderr}",
-            )
+            try:
+                run_probe(bin_path, "drm_master_lifecycle", capture_output=True, text=True)
+            except subprocess.CalledProcessError as exc:
+                self.fail(
+                    f"test binary failed (rc={exc.returncode}):\nSTDOUT:\n{exc.stdout}\nSTDERR:\n{exc.stderr}"
+                )
 
     def test_master_drop_hook_wired_on_drm_driver(self) -> None:
         source = DRM_SOURCE.read_text(encoding="utf-8")

@@ -14,7 +14,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_drm_master_lifecycle import DRM_SOURCE, cc_cmd, extract_function  # noqa: E402
+from test_drm_master_lifecycle import DRM_SOURCE, cc_cmd, extract_function, run_probe  # noqa: E402
 
 STUBS = r"""
 #include <assert.h>
@@ -206,7 +206,7 @@ class DrmFenceSeqnoTest(unittest.TestCase):
                 src.write_text(code, encoding="utf-8")
                 build = [*cc_cmd(), "-std=gnu11", "-Wall", "-Wextra", "-Werror", *define]
                 subprocess.run([*build, str(src), "-o", str(binary)], check=True, timeout=60)
-                subprocess.run([str(binary)], check=True, timeout=60)
+                run_probe(binary, f"drm_fence_seqno ({' '.join(define) or 'default'})", timeout=60)
 
 
 if __name__ == "__main__":

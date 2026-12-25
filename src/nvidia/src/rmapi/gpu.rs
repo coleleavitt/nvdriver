@@ -14452,6 +14452,20 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     params,
                 )
             }
+            // 0x20803051 `_nv057508rm`: clears the error counters of the links. 580 layout only.
+            ctrl_ext3::CMD_NVLINK_3051
+                if entry.kind == Kind::Subdevice
+                    && gpu.is_gv100()
+                    && params.len() == crate::rmapi::providers::nvlink::CLEAR_PARAMS =>
+            {
+                let links = gpu.nvlink_links;
+                crate::rmapi::providers::nvlink::clear_counters_gv100(
+                    self.engine,
+                    entry.gpu_id,
+                    |link| links[link].active,
+                    params,
+                )
+            }
             // 0x20803001 `_nv057428rm` -> Subdevice+0x1d0 (`_nv057429rm` on PF_MONOLITHIC,
             // `_nv006046rm`) -> `_nv047202rm` [A]: no KernelNvlink child, no link masks.
             // VF gets `_nv057430rm` instead (not modelled here: prior path).
@@ -14712,8 +14726,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 put(params, 12, 0x1); // P0
 
                 // A zero clock in a parsed VBIOS entry means this VBIOS did not provide that
-                // field (Maxwell's P-state 4.0 and Virtual P-state 1.0 tables give only the memory
-                // and boost clocks), so each one falls back to its architecture default.
+                // field (Maxwell's P-state 4.0 and Virtual P-state 1.0 tables give only the memory,
+                // rated and boost clocks), so each one falls back to its architecture default.
                 let (d_base, d_boost, _) = GpuFacts::arch_clock_defaults(gpu.boot0);
                 let or = |v: u32, default: u32| if v != 0 { v } else { default };
                 let (base_gpc_khz, boost_gpc_khz, cuda_max_gpc_khz) =

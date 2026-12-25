@@ -241,7 +241,7 @@ def audit_escapes() -> list[dict]:
                     "stock_evidence": f"target/stock-580-kmods/nvidia/nv-kernel.o_binary (_nv000800rm rejects {hx} with UNKNOWN_ESCAPE)",
                     "rust_location": "src/nvidia/src/rmapi/escape.rs::route",
                     "verification": "cargo test rmapi::escape::tests::legacy_and_vmware_escapes_0x56_0x5c_0x5d_0xdb_match_stock_nv000800rm",
-                    "note": f"Matches stock 580.178.04 Linux _nv000800rm rejection (UNKNOWN_ESCAPE) verified by 12,344-case oracle + unit test",
+                    "note": "Matches stock 580.178.04 Linux _nv000800rm rejection (UNKNOWN_ESCAPE) verified by 12,344-case oracle + unit test",
                 }
             )
             continue
@@ -381,7 +381,7 @@ def audit_rm_controls_userspace(
                     "id": f"0x{val:08x}:{name}",
                     "domain": "rm_controls_userspace",
                     "status": "PORTED" if has_non_kernel_test else "MISSING",
-                    "stock_evidence": f"target/stock-580-kmods/nvidia/nv-kernel.o_binary (absent from exported control table -> NV_ERR_NOT_SUPPORTED)",
+                    "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (absent from exported control table -> NV_ERR_NOT_SUPPORTED)",
                     "rust_location": "src/nvidia/src/rmapi/server.rs::control" if has_non_kernel_test else None,
                     "verification": "cargo test rmapi::gpu_tests::userspace_and_non_linux_controls_match_stock_580_not_supported" if has_non_kernel_test else None,
                     "callers": callers,

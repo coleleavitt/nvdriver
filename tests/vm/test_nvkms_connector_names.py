@@ -5,6 +5,11 @@ import subprocess
 import tempfile
 import unittest
 
+if __package__:
+    from .cc_helper import cc_cmd, run_probe
+else:
+    from cc_helper import cc_cmd, run_probe
+
 ROOT = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-modeset"
 MOCK = r'''
 #include <assert.h>
@@ -150,9 +155,9 @@ class ConnectorNamesTests(unittest.TestCase):
                  code[dynamic_query:code.index("\n}", dynamic_query) + 2], CASES]
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "probe"
-            subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
+            subprocess.run([*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(probe)],
                            input="\n".join(parts), text=True, check=True)
-            subprocess.run([probe], cwd=tmp, check=True)
+            run_probe(probe, "connector_ordinal_and_display_name", cwd=tmp)
 
 
 if __name__ == "__main__":

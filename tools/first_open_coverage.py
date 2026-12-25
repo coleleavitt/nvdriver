@@ -45,7 +45,6 @@ give. `--markdown` prints the tables for the integration plan.
 """
 import hashlib
 import json
-import os
 import re
 import subprocess
 import sys

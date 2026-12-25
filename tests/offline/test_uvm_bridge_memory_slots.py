@@ -1,12 +1,15 @@
-import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 
-
 ROOT = Path(__file__).resolve().parents[2]
+_VM_TESTS = str(ROOT / "tests/vm")
+if _VM_TESTS not in sys.path:
+    sys.path.insert(0, _VM_TESTS)
+from cc_helper import cc_cmd, run_probe  # noqa: E402
 BRIDGE = ROOT / "kernel-open/uvm_bridge/uvm_bridge.c"
 
 
@@ -21,10 +24,10 @@ class BridgeMemorySlotsTest(unittest.TestCase):
             binary = Path(work) / "bridge-slots"
             src.write_text(fixture + bridge + main)
             subprocess.run(
-                [os.environ.get("CC", "cc"), "-Wall", "-Wextra", "-Werror", src, "-o", binary],
+                [*cc_cmd(), "-Wall", "-Wextra", "-Werror", src, "-o", binary],
                 check=True,
             )
-            subprocess.run([binary], check=True)
+            run_probe(binary, f"uvm_bridge_memory_slots:{self._testMethodName}")
 
     def test_void_free_releases_all_bridge_slots(self):
         items = (

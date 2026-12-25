@@ -24,7 +24,6 @@ _nv039592rm (the kernel half of KernelBus InitLocked) and _nv039604rm
 """
 import hashlib
 import json
-import os
 import re
 import struct
 import sys

@@ -150,7 +150,6 @@ class EngineLiveSurveyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "trace"
             original_bytes = b"R 20 30\n"
-            altered_bytes = b"W 20 40\n"
             source.write_bytes(original_bytes)
             snapshot, fd, _digest = survey.transcript_snapshot(source)
             original = Path("original-transcript")

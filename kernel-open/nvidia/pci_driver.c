@@ -7,6 +7,7 @@
 #include <linux/list.h>
 #include <linux/pm.h>
 #include <linux/pm_runtime.h>
+#include <linux/power_supply.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
@@ -950,7 +951,7 @@ static bool nv_rs_pm_stays_on(struct pci_dev *pdev, struct nv_rs_gpu_owner *owne
            pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
            !nv_rs_gpu_pm_is_suspended(gpu) &&
            nv_rs_gpu_owner_runtime_active(owner) &&
-           nv_rs_acpi_is_ac_online() &&
+           power_supply_is_system_supplied() > 0 && /* a desktop has no AC adapter device and counts as supplied */
            nv_rs_uvm_gpu_in_use(nv_rs_pdev_gpu_id(pdev)) &&
            nv_rs_pm_session_alive(pdev, owner);
 #else

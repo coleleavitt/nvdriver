@@ -15,7 +15,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "tools"), str(Path(__file__).resolve().parent)]
 from check_drm_ioctl_abi import extract_rs_drm_uapi_section, rs_drm_table_suffixes  # noqa: E402
-from test_drm_master_lifecycle import DRM_SOURCE, cc_cmd, extract_function  # noqa: E402
+from test_drm_master_lifecycle import DRM_SOURCE, cc_cmd, extract_function, run_probe  # noqa: E402
 
 FUNCTIONS = (
     "static int nv_rs_create_sync_file_fd(",
@@ -365,7 +365,7 @@ class DrmSyncobjIoctlTest(unittest.TestCase):
             Path(tmp, "test.c").write_text(code, encoding="utf-8")
             build = [*cc_cmd(), "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter"]
             subprocess.run([*build, str(Path(tmp, "test.c")), "-o", str(binary)], check=True, timeout=60)
-            subprocess.run([str(binary)], check=True, timeout=60)
+            run_probe(binary, "drm_syncobj_ioctls", timeout=60)
 
 
 if __name__ == "__main__":

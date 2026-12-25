@@ -26,7 +26,6 @@ def strip_comments(src: str) -> str:
 def c_body(src: str, name: str) -> str:
     """The body of the definition of `name` (the signature is not followed by `;`)."""
     for match in re.finditer(rf"\b{name}\s*\(", src):
-        close = src.index(")", match.end())
         depth = 1
         i = match.end()
         while depth:

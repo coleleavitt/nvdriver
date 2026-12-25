@@ -20,10 +20,15 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+_VM_TESTS = str(ROOT / "tests/vm")
+if _VM_TESTS not in sys.path:
+    sys.path.insert(0, _VM_TESTS)
+from cc_helper import run_probe  # noqa: E402
 SOURCE = ROOT / "kernel-open/nvidia/rmapi_node.c"
 
 HARNESS = r"""
@@ -444,8 +449,7 @@ class RmapiO9CompactRetryTests(unittest.TestCase):
                 [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", source, "-o", binary],
                 check=True,
             )
-            result = subprocess.run([binary], capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+            run_probe(binary, "rmapi_o9_compact_retry")
 
 
 if __name__ == "__main__":

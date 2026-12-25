@@ -1,7 +1,7 @@
 """Compiled-C test: a retained session's scanout backings survive a modeset unload.
 
 A failed root free retains the session, the unload-time retry fails too, and nvidia_rs_modeset unloads.
-The backings on the session's retained-memory list (pages, RM page pin, DMA mapping) must then belong
+The backings on the session's retained-memory list (pages, RM page pin, DMA mapping, video memory) must then belong
 to the core module, which releases them only on a confirmed client free, on the GPU's stop verdict, or
 at nvidia_rs exit for a GPU confirmed stopped.  The harness compiles the real
 kms_park_retained_mem_list() from nvidia_rs_modeset.c together with the real park, reclaim,
@@ -132,6 +132,15 @@ static void nv_rs_rmapi_os_release_kms_pages(u64 token)
     released_pins[released_pin_count++] = token;
 }
 
+/* Video memory freed so far, as GPU << 32 | token. */
+static u64 freed_vram[8];
+static unsigned int freed_vram_count;
+static void nv_rs_modeset_vram_free(u32 gpu_id, u64 token)
+{
+    assert(mutex_depth == 0 && token && freed_vram_count < 8);
+    freed_vram[freed_vram_count++] = (u64)gpu_id << 32 | token;
+}
+
 /* Stop verdicts: consumed by the reclaimer, only read by the drain. */
 static u32 quiesced_gpu[4];
 static bool nv_rs_dma_gpu_quiesced(u32 gpu_id)
@@ -186,6 +195,7 @@ static void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *buf)
 ENTRY = r"""
 struct nv_rs_kms_memory {
     u32 page_count;
+    u64 vram_token;
     u64 sysmem_pin_token;
     struct page **pages;
 };
@@ -233,6 +243,19 @@ static struct nv_rs_kms_mem_entry *make_entry(struct list_head *session, u32 pag
     INIT_LIST_HEAD(&e->link);
     list_add_tail(&e->link, session);
     return e;
+}
+
+/* Unloads with one entry of video memory, which has no pages, pin or DMA mapping. */
+static void park_vram(u64 token, u32 gpu_id, u32 h_client)
+{
+    LIST_HEAD(session);
+    struct nv_rs_kms_mem_entry *e = calloc(1, sizeof(*e));
+
+    assert(e);
+    e->mem.vram_token = token;
+    list_add_tail(&e->link, &session);
+    kms_park_retained_mem_list(&session, gpu_id, h_client);
+    assert(list_empty(&session));
 }
 
 static void park_dma_buf(u32 gpu_id, u32 h_client)
@@ -342,6 +365,35 @@ int main(void)
         assert(list_empty(&nv_rs_retained_sysmem_list));
         assert(released_pin_count == pins_before && put_page_calls == pages_before + 2);
         assert(op_calls == 5 && mutex_depth == 0);
+    }
+
+    /* Video memory follows the same evidence: a refused free keeps it, a confirmed one frees it. */
+    {
+        const u64 on_a = (u64)gpu_a << 32, on_b = (u64)gpu_b << 32;
+        unsigned int unmaps_before = unmap_calls, pages_before = put_page_calls;
+
+        park_vram(0x81, gpu_a, 0xc8);
+        assert(nv_rs_modeset_dma_reclaim(gpu_a) == 0 && freed_vram_count == 0);
+        assert(list_count(&nv_rs_retained_sysmem_list) == 1);
+        free_ok_client[1] = 0xc8;
+        assert(nv_rs_modeset_dma_reclaim(gpu_a) == 1);
+        assert(freed_vram_count == 1 && freed_vram[0] == (on_a | 0x81));
+
+        park_vram(0x82, gpu_a, 0xc9);
+        nv_rs_modeset_dma_release_client(gpu_a, 0xc9);
+        assert(freed_vram_count == 2 && freed_vram[1] == (on_a | 0x82));
+
+        /* GPU B's stop verdict from above is still there. */
+        park_vram(0x83, gpu_b, 0xca);
+        assert(nv_rs_modeset_dma_reclaim(gpu_b) == 1);
+        assert(freed_vram_count == 3 && freed_vram[2] == (on_b | 0x83));
+
+        /* At nvidia_rs exit the RM node is gone, and the memory with it. */
+        quiesced_gpu[1] = gpu_b;
+        park_vram(0x84, gpu_b, 0xcb);
+        nv_rs_modeset_dma_drain();
+        assert(freed_vram_count == 3 && list_empty(&nv_rs_retained_sysmem_list));
+        assert(unmap_calls == unmaps_before && put_page_calls == pages_before);
     }
 
     assert(warn_count == 1 && spin_depth == 0);

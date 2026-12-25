@@ -1,10 +1,15 @@
 """Runs the driver's own functions that register a dynamic BAR1 mapping as write-combined and free it again."""
-import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
+
+_VM_TESTS = str(Path(__file__).resolve().parents[1] / "vm")
+if _VM_TESTS not in sys.path:
+    sys.path.insert(0, _VM_TESTS)
+from cc_helper import cc_cmd, run_probe  # noqa: E402
 
 
 SOURCE = Path(__file__).resolve().parents[2] / "kernel-open/nvidia/rmapi_node.c"
@@ -95,9 +100,9 @@ class DynBar1WriteCombined(unittest.TestCase):
             program = Path(directory) / "fixture"
             source = program.with_suffix(".c")
             source.write_text(FIXTURE.replace("@FUNCTIONS@", code))
-            subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
+            subprocess.run([*cc_cmd(), "-std=c11", "-Wall", "-Wextra", "-Werror",
                             "-fsanitize=address,undefined", source, "-o", program], check=True)
-            subprocess.run([program], check=True)
+            run_probe(program, "rmapi_dyn_bar1_write_combined", timeout=60)
 
     def test_a_new_mapping_is_registered(self):
         body = SOURCE.read_text().split("u32 nv_rs_rmapi_os_map_video_dyn(u32 gpu_id", 2)[-1].split("\n}\n", 1)[0]

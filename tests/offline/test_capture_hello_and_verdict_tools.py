@@ -140,7 +140,6 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                     self.assertEqual(trace.read_text(), "previous capture")
 
     def test_capture_stock_run_propagates_exit_code_and_creates_subdir(self) -> None:
-        script = str(ROOT / "tools/ioctl_capture/capture_stock.sh")
         with tempfile.TemporaryDirectory() as td:
             # Run inside a temporary copy layout so repo captures/ stays clean.
             tmp_root = Path(td)

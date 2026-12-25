@@ -6,7 +6,6 @@ a harness installs fixtures on the ones its path reaches and every other one
 raises. No hardware and no kernel are involved.
 """
 import bisect
-import os
 import struct
 import warnings
 from pathlib import Path

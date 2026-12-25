@@ -78,6 +78,8 @@ class TestModeset0x40Nvos02Flags(unittest.TestCase):
                 extract_function(source, "static void kms_init_mem_entry_sync("),
                 extract_function(source, "static void kms_destroy_mem_entry_sync("),
                 extract_function(source, "static bool kms_release_entry_rm_handles("),
+                extract_function(source, "static void kms_retain_mem_entry("),
+                extract_function(source, "static void kms_release_retained_mem_list("),
                 extract_function(source, "static void kms_free_memory_entry("),
                 extract_function(source, "static bool kms_bind_fb_ctxdma("),
                 extract_function(source, "static struct nv_rs_kms_memory *kms_alloc_memory("),
@@ -154,6 +156,11 @@ static inline void list_del(struct list_head *e) {
     e->prev->next = e->next; e->next->prev = e->prev;
 }
 static inline void list_del_init(struct list_head *e) { list_del(e); INIT_LIST_HEAD(e); }
+#define list_for_each_entry_safe(pos, n, head, member) \
+    for (pos = container_of((head)->next, __typeof__(*pos), member), \
+         n = container_of(pos->member.next, __typeof__(*pos), member); \
+         &pos->member != (head); \
+         pos = n, n = container_of(n->member.next, __typeof__(*n), member))
 
 struct ida { u32 used_mask; };
 static int live_ida_slots = 0;
@@ -260,9 +267,11 @@ static int live_rm_mem = 0;
 static int live_rm_ctx = 0;
 static int live_bar1_cookies = 0;
 static int live_vram_tokens = 0;
+static u32 last_vram_free_gpu = 0U;
 static int bar1_map_calls = 0;
 static int vram_alloc_calls = 0;
 static int gsp_reg_calls = 0;
+static bool mock_fail_rm_alloc = false;
 static bool mock_fail_ctx_alloc = false;
 static bool mock_fail_ctx_bind = false;
 static bool mock_bar1_map_zero_phys = false;
@@ -301,6 +310,8 @@ static u32 kms_rm_alloc_sized(u32 h_root, u32 h_parent, u32 h_new, u32 h_class,
     (void)h_root; (void)h_parent; (void)h_new;
     if (h_class != 0x0040U || !mp || params_size < 128U)
         return 0x3aU; /* NV_ERR_INVALID_PARAM_STRUCT */
+    if (mock_fail_rm_alloc)
+        return 0x51U; /* NV_ERR_NO_MEMORY */
     memcpy(&owner, mp + 0x00, 4);
     memcpy(&flags, mp + 0x08, 4);
     memcpy(&attr, mp + 0x18, 4);
@@ -428,7 +439,7 @@ static int nv_rs_modeset_vram_alloc(u32 gpu_id, u64 sz, u64 al, u32 fl,
 }
 
 static void nv_rs_modeset_vram_free(u32 gpu_id, u64 token) {
-    (void)gpu_id;
+    last_vram_free_gpu = gpu_id;
     if (token != 0ULL)
         live_vram_tokens--;
 }
@@ -591,6 +602,42 @@ int run_tests(void) {
     kms_rm_free(1U, NV_KMS_H_DEVICE, NV_KMS_H_FB_MEM_BASE);
     mock_rm_free_mem_rc = 0U;
     if (kms_fail_calls != 1 || kms_fail_rc != 0x40U) return 39;
+
+    /* 9. Video memory of nv_rs_modeset_vram_alloc stays allocated on the retained list while the free of
+     *    its memory object or ctxdma is refused, at the free of the framebuffer (0, 1) and in the rollback of
+     *    its allocation (2, 3). It is freed once the client's free is confirmed. */
+    dev.caps.window_channel_class = 0xc57eU;
+    mock_fail_rm_alloc = true;
+    for (int i = 0; i < 4; i++) {
+        u32 *rc = (i & 1) ? &mock_rm_free_ctx_rc : &mock_rm_free_mem_rc;
+
+        mock_fail_ctx_bind = i >= 2;
+        if (i >= 2)
+            *rc = 0x40U;
+        mem = kms_alloc_memory(&dev, 65536ULL, 0, 0, 0);
+        if ((mem != NULL) != (i < 2)) return 40;
+        *rc = 0x40U;
+        if (mem)
+            kms_free_memory(&dev, mem);
+        *rc = 0U;
+        if (live_vram_tokens != 1 || list_empty(&dev.retained_mem_list)) return 41 + i;
+        /* its handles may still exist in GSP-RM, so the slot they are numbered by stays taken too */
+        if (live_ida_slots != i + 1) return 45;
+        last_vram_free_gpu = 0U;
+        kms_release_retained_mem_list(&dev.retained_mem_list, dev.gpu_id);
+        if (live_vram_tokens != 0 || last_vram_free_gpu != dev.gpu_id) return 46;
+        if (!list_empty(&dev.retained_mem_list) || !list_empty(&dev.mem_list)) return 47;
+    }
+    mock_fail_ctx_bind = false;
+    mock_fail_rm_alloc = false;
+
+    /* 10. A 0x0040 object has no such memory of its own: a refused free leaves nothing on the list. */
+    mem = kms_alloc_memory(&dev, size_1440p, 0, 0, 0);
+    if (!mem || mem->vram_token != 0ULL) return 48;
+    mock_rm_free_mem_rc = 0x40U;
+    kms_free_memory(&dev, mem);
+    mock_rm_free_mem_rc = 0U;
+    if (!list_empty(&dev.retained_mem_list)) return 49;
 
     return 0;
 }

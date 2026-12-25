@@ -9,10 +9,15 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+_VM_TESTS = str(ROOT / "tests/vm")
+if _VM_TESTS not in sys.path:
+    sys.path.insert(0, _VM_TESTS)
+from cc_helper import run_probe  # noqa: E402
 SOURCE = ROOT / "kernel-open/nvidia/pci_adapter.c"
 
 HARNESS = r"""
@@ -144,8 +149,7 @@ class PciBar1WcReadBlockTests(unittest.TestCase):
                         [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", *extra_flags, source, "-o", binary],
                         check=True,
                     )
-                    result = subprocess.run([binary], capture_output=True, text=True)
-                    self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+                    run_probe(binary, f"pci_bar1_wc_read_block ({label})")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
 #[path = "../../src/nvidia/kernel/dma.rs"]
+#[allow(dead_code)]
 mod linux_dma;
 use linux_dma as dma;
 #[path = "../../src/nvidia/kernel/page_tables.rs"]

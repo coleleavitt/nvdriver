@@ -1,10 +1,15 @@
 """Exercise the NVOS32 reply pin before RM publishes an allocation."""
 
-import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
+
+_VM_TESTS = str(Path(__file__).resolve().parents[1] / "vm")
+if _VM_TESTS not in sys.path:
+    sys.path.insert(0, _VM_TESTS)
+from cc_helper import cc_cmd, run_probe  # noqa: E402
 
 
 SOURCE = Path(__file__).resolve().parents[2] / "kernel-open/nvidia/rmapi_node.c"
@@ -18,10 +23,10 @@ class DescriptorReply(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "admission"
             subprocess.run(
-                [os.getenv("CC", "cc"), "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
+                [*cc_cmd(), "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
                 check=True, text=True, input=ADMISSION.replace("ADMIT", text[begin:end]),
             )
-            subprocess.run([exe], check=True)
+            run_probe(exe, "nvos32_reply_admission")
 
     def test_copy_across_pages_and_partial_pin(self):
         text = SOURCE.read_text()
@@ -30,10 +35,10 @@ class DescriptorReply(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "reply"
             subprocess.run(
-                [os.getenv("CC", "cc"), "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
+                [*cc_cmd(), "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
                 check=True, text=True, input=FIXTURE.replace("HELPERS", text[begin:end]),
             )
-            subprocess.run([exe], check=True)
+            run_probe(exe, "nvos32_reply_copy")
 
 
 FIXTURE = r"""

@@ -87,4 +87,8 @@ NV_STATUS nvUvmInterfaceCslQueryMessagePool(UvmCslContext *uvmCslContext, UvmCsl
 NV_STATUS nvUvmInterfaceCslIncrementIv(UvmCslContext *uvmCslContext, UvmCslOperation operation, NvU64 increment, UvmCslIv *iv);
 NV_STATUS nvUvmInterfaceCslLogEncryption(UvmCslContext *uvmCslContext, UvmCslOperation operation, NvU32 bufferSize);
 
+/* Shared kernel-compat export for stock nvidia-uvm.ko / nvidia-drm.ko on Linux 6.4+. */
+struct vm_area_struct;
+void nv_vma_start_write(struct vm_area_struct *vma);
+
 #endif /* NV_RS_UVM_BRIDGE_EXPORTS_H */

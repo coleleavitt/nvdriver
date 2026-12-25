@@ -3,8 +3,14 @@
 """Compile the actual Linux PCI collectors against a synthetic bus."""
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
+
+_VM_TESTS = str(Path(__file__).resolve().parents[1] / "vm")
+if _VM_TESTS not in sys.path:
+    sys.path.insert(0, _VM_TESTS)
+from cc_helper import cc_cmd, run_probe  # noqa: E402
 
 
 SOURCE = Path(__file__).resolve().parents[2] / "kernel-open/nvidia/ga10x_adapter.c"
@@ -151,10 +157,10 @@ class GspPcieTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "ports"
             subprocess.run(
-                ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o", exe],
+                [*cc_cmd(), "-std=c11", "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o", exe],
                 input=MOCK + struct + "\n" + helpers + CASES, text=True, check=True,
             )
-            subprocess.run([exe], check=True)
+            run_probe(exe, "ga10x_pcie")
 
 
 if __name__ == "__main__":

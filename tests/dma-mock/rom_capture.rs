@@ -5,6 +5,7 @@ mod dma;
 #[allow(dead_code)]
 mod gpu;
 #[path = "../../src/nvidia/kernel/rom.rs"]
+#[allow(dead_code)]
 mod rom;
 #[path = "../../src/nvidia/kernel/rom_cache.rs"]
 mod rom_cache;

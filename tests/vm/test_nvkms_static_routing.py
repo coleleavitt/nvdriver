@@ -5,6 +5,11 @@ import subprocess
 import tempfile
 import unittest
 
+if __package__:
+    from .cc_helper import cc_cmd, run_probe
+else:
+    from cc_helper import cc_cmd, run_probe
+
 ROOT = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-modeset"
 MOCK = r'''
 #include <assert.h>
@@ -59,9 +64,9 @@ class StaticRoutingTests(unittest.TestCase):
         handler = code[start:code.index('\n}', start) + 2]
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / 'probe'
-            subprocess.run(['cc', '-std=c11', '-Wall', '-Werror', '-x', 'c', '-', '-o', str(probe)],
+            subprocess.run([*cc_cmd(), '-std=c11', '-Wall', '-Werror', '-x', 'c', '-', '-o', str(probe)],
                            input='\n'.join((MOCK, connector, FIXTURE, handler, CASES)), text=True, check=True)
-            subprocess.run([probe], cwd=tmp, check=True)
+            run_probe(probe, 'return_cached_display_routing', cwd=tmp)
 
 
 if __name__ == "__main__":

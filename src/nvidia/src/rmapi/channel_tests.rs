@@ -165,6 +165,10 @@ impl Engine for RecordingEngine {
             .copied()
             .ok_or(status::NOT_SUPPORTED)
     }
+    fn write_bar0(&mut self, _: u32, register: u32, value: u32) -> Result<(), NvStatus> {
+        self.log.push(format!("bar0 {register:#x} = {value:#x}"));
+        Ok(())
+    }
     fn kernel_ids(&mut self, _: u32) -> KernelIds {
         self.kernel
     }

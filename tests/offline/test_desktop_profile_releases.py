@@ -94,7 +94,6 @@ class DesktopProfileReleaseTests(unittest.TestCase):
         """A checkout without the profile sources (scripts run against installed modules) takes a release of the
         profile form as it is and leaves the decision to nv_rs_check_core_profile; anything else is still refused."""
         with tempfile.TemporaryDirectory() as tmp:
-            d = _fake_profiles(Path(tmp), ["615.71.09"])
             none = {"NV_RS_PROFILE_RS": str(Path(tmp) / "absent.rs")}
             for env, profile_dir in [(none, Path(tmp) / "absent")]:
                 r = _bash(

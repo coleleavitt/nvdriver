@@ -245,13 +245,30 @@ impl MergedDwordTable {
     }
 }
 
+fn is_ascii_space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t'..=b'\r')
+}
+
 /// Iterates bytes of `input` with ASCII whitespace (`isspace`: space and `\t`..=`\r`)
 /// removed, matching stock `rm_remove_spaces`.
 pub fn strip_spaces(input: &[u8]) -> impl Iterator<Item = u8> + Clone + '_ {
-    input
-        .iter()
-        .copied()
-        .filter(|byte| !matches!(byte, b' ' | b'\t'..=b'\r'))
+    input.iter().copied().filter(|&byte| !is_ascii_space(byte))
+}
+
+fn eq_ignore_ascii_space_and_case(name: &[u8], key: &[u8]) -> bool {
+    let mut key_iter = key.iter();
+    for &byte in name {
+        if is_ascii_space(byte) {
+            continue;
+        }
+        let Some(&expected) = key_iter.next() else {
+            return false;
+        };
+        if !byte.eq_ignore_ascii_case(&expected) {
+            return false;
+        }
+    }
+    key_iter.next().is_none()
 }
 
 /// Splits a semicolon-separated option string into valid `(name, value)` slices.
@@ -420,10 +437,7 @@ pub fn device_dword(
 ) -> Option<u32> {
     let mut found = None;
     for_each_device_dword(global, per_device, device, |name, value| {
-        if strip_spaces(name)
-            .map(|byte| byte.to_ascii_lowercase())
-            .eq(key.iter().map(u8::to_ascii_lowercase))
-        {
+        if eq_ignore_ascii_space_and_case(name, key) {
             found = Some(value);
         }
     });

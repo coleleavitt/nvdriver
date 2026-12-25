@@ -6912,7 +6912,7 @@ fn pre_unmap_memory_dma(node: &Node, owner: u64, top: &[u8]) -> Option<u32> {
         effective_sz,
     )?;
     if unmap_dma_ga10x_no_flush(g, &unmap).is_err() {
-        let flush_ok = g.fb_flush().is_ok();
+        let flush_ok = g.flush_pt_writes().is_ok();
         let tlb_ok = g.mem.tlb_invalidate(unmap.root).is_ok();
         // tables the unmap detached are reused only once the GPU's TLB has dropped them
         g.mem.retire_detached_tables(unmap.root, flush_ok && tlb_ok);
@@ -7018,7 +7018,7 @@ fn post_alloc_mem_mapper(
 /// Flushes FB and invalidates `root`'s TLB after its entries changed, and settles the tables an unmap detached
 /// (`Ga10xMem::retire_detached_tables`): freed when both succeeded.
 fn sync_dma_vas(g: &mut Ga10xGpu, root: u64) -> Result<(), u32> {
-    let res = g.fb_flush().and_then(|()| g.mem.tlb_invalidate(root));
+    let res = g.flush_pt_writes().and_then(|()| g.mem.tlb_invalidate(root));
     g.mem.retire_detached_tables(root, res.is_ok());
     res.map_err(|_| ST_TIMEOUT)
 }
@@ -7715,7 +7715,7 @@ fn post_alloc_virtual_sparse(
         // entry has been cleared, flushed, and TLB-invalidated; otherwise keep the VA
         // range reserved so it cannot be reused while stale sparse PTEs remain live.
         let unsparsified = g.mem.unsparsify_range(root, range.base, len).is_ok();
-        let invalidated = g.fb_flush().is_ok() && g.mem.tlb_invalidate(root).is_ok();
+        let invalidated = g.flush_pt_writes().is_ok() && g.mem.tlb_invalidate(root).is_ok();
         g.mem.retire_detached_tables(root, invalidated);
         let safe_to_drop = unsparsified && invalidated;
         return Some((st, safe_to_drop));
@@ -7805,7 +7805,7 @@ fn pre_free_virtual_sparse(
     }
     let len = range.last.saturating_sub(range.base).saturating_add(1);
     let res = g.mem.unsparsify_range(root, range.base, len);
-    let flush_ok = g.fb_flush().is_ok();
+    let flush_ok = g.flush_pt_writes().is_ok();
     let tlb_ok = g.mem.tlb_invalidate(root).is_ok();
     // tables the free detached are reused only once the GPU's TLB has dropped them
     g.mem.retire_detached_tables(root, flush_ok && tlb_ok);
@@ -7815,7 +7815,7 @@ fn pre_free_virtual_sparse(
         // reservation remains live awaiting a retry.
         let _ = g.mem.sparsify_range(root, range.base, len);
         let reflushed = if flush_ok {
-            g.fb_flush().is_ok()
+            g.flush_pt_writes().is_ok()
         } else {
             g.mem.drain_bar1_wc();
             false
@@ -13546,12 +13546,12 @@ pub(crate) fn ga10x_unmap_root(
             g.mem.unsparsify_range(root, va, size).is_err()
         };
         if failed {
-            let flush_ok = g.fb_flush().is_ok();
+            let flush_ok = g.flush_pt_writes().is_ok();
             let tlb_ok = g.mem.tlb_invalidate(root).is_ok();
             g.mem.retire_detached_tables(root, flush_ok && tlb_ok);
             return Some(nv_rs_core::rmapi::status::NO_MEMORY);
         }
-        let invalidated = g.fb_flush().is_ok() && g.mem.tlb_invalidate(root).is_ok();
+        let invalidated = g.flush_pt_writes().is_ok() && g.mem.tlb_invalidate(root).is_ok();
         // tables the unsparsify detached are reused only once the GPU's TLB has dropped them
         g.mem.retire_detached_tables(root, invalidated);
         if !invalidated {
@@ -23776,6 +23776,89 @@ mod tests {
         drop(_cleanup);
         assert_eq!(mem_mappers_hi(), 0);
         assert_eq!(mm_pool_state().pending, 0);
+    }
+
+    #[test]
+    fn page_table_sync_flushes_with_reads_and_no_fb_flush_on_ampere() {
+        unsafe extern "C" {
+            fn fixture_gsp_regs(on: bool);
+            fn fixture_gsp_reg_touched(offset: u64) -> bool;
+            fn fixture_pci_create() -> *mut core::ffi::c_void;
+            fn fixture_pci_close(pci: *mut core::ffi::c_void) -> i32;
+        }
+        struct RegsReset(*mut core::ffi::c_void);
+        impl Drop for RegsReset {
+            fn drop(&mut self) {
+                // SAFETY: `fixture_gsp_regs` toggles test-only register fixture state, and
+                // `self.0` is the live fixture PCI handle created in this test.
+                unsafe {
+                    fixture_gsp_regs(false);
+                    if !self.0.is_null() {
+                        let _ = fixture_pci_close(self.0);
+                    }
+                }
+            }
+        }
+        let gpu = 0x7777_00f2u32;
+        // SAFETY: Test-only register and PCI fixture setup; torn down unconditionally by `_reset`.
+        let pci = unsafe {
+            fixture_gsp_regs(true);
+            fixture_pci_create()
+        };
+        assert!(!pci.is_null());
+        let _reset = RegsReset(pci);
+        let touched = |offset: u32| {
+            // SAFETY: a read of the fixture's register log.
+            unsafe { fixture_gsp_reg_touched(u64::from(offset)) }
+        };
+        let restart = || {
+            // SAFETY: a fixture switch without arguments; the kernel-unit tests run on one thread.
+            unsafe { fixture_gsp_regs(true) };
+        };
+        crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let g = ga10x::get(gpu).expect("test gpu");
+                g.sys.open(pci, 0x1000).expect("open test syspool");
+                g.mem
+                    .init_zero_fb_sized(
+                        core::ptr::null_mut(),
+                        fw::StaticInfo::default(),
+                        false,
+                        false,
+                        &mut g.sys,
+                        1 << 20,
+                    )
+                    .expect("init test page-table pool");
+                let root = g.mem.alloc(0x1000, 0x1000).expect("alloc test root pd3");
+
+                // Ampere with video memory: stock `kbusFlush_HAL` after a page-table update reads, writes no
+                // `NV_UFLUSH_FB_FLUSH`, and the TLB is invalidated (`dmaUpdateVASpace_GF100`).
+                g.mem.zero_fb = false;
+                g.mem.flush_mode = fw::SysmembarFlush::LegacyUflush;
+                restart();
+                assert_eq!(sync_dma_vas(g, root), Ok(()));
+                assert!(!touched(fw::UFLUSH_FB_FLUSH), "no FB flush");
+                assert!(touched(0x00b8_30b0), "TLB invalidated");
+
+                // Tables in system memory (`ZERO_FB`) keep the FB flush.
+                g.mem.zero_fb = true;
+                restart();
+                assert_eq!(sync_dma_vas(g, root), Ok(()));
+                assert!(touched(fw::UFLUSH_FB_FLUSH), "FB flush");
+                assert!(touched(0x00b8_30b0), "TLB invalidated");
+
+                // Chips past Ada keep their FB flush too (here the XAL one), until the read is tried on them.
+                g.mem.zero_fb = false;
+                g.mem.flush_mode = fw::SysmembarFlush::XalUflush;
+                restart();
+                assert_eq!(sync_dma_vas(g, root), Ok(()));
+                assert!(touched(fw::XAL_UFLUSH_FB_FLUSH), "XAL FB flush");
+                g.mem.zero_fb = true;
+                g.mem.fini();
+                g.mem.free_sys_pool_after_gsp_stop(&mut g.sys);
+                assert!(g.sys.close());
+            });
+        });
     }
 
     #[test]

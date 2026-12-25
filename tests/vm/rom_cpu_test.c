@@ -3,6 +3,7 @@
 #include <linux/kernel.h>
 #include <linux/string.h>
 #include "rom_buffer.h"
+int vm_rom_cpu_test(void);
 int vm_rom_cpu_test(void)
 {
     const size_t bytes=0x80001;

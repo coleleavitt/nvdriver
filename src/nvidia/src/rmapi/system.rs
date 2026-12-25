@@ -569,6 +569,31 @@ impl GpuTable {
         }
         facts.ce == super::gpu::CeState::Invalidated
     }
+    /// The runtime of `gpu_id` has ended, or the GPU was removed: its NVLinks are down, and so is
+    /// the other end of each on the GPUs that were linked to it. A link between two other GPUs
+    /// stays. Stock's unload also marks the other end as disconnected (`_nv042086rm`) and sets the
+    /// other GPU's link mask to this one to 0 (`_nv041934rm`). The link state then read as down is
+    /// stock divergence SD-164.
+    ///
+    /// `active_nvlink_mask` only selects the copy engine caps. The stopped GV100 starts again with
+    /// a CE map without NVLink, so its mask goes. The other GPUs keep theirs, because their CE map
+    /// stays as it was programmed, as on stock. A GP100 keeps the mask it read at its first open.
+    pub fn drop_nvlinks_of(&mut self, gpu_id: u32) {
+        for gpu in self.gpus.iter_mut().flatten() {
+            let own = gpu.card.gpu_id == gpu_id;
+            let Some(facts) = gpu.facts.as_mut() else {
+                continue;
+            };
+            for link in facts.nvlink_links.iter_mut() {
+                if own || (link.active && link.remote_gpu_id == gpu_id) {
+                    *link = crate::gpu::nvlink::NvlinkLiveLinkInfo::default();
+                }
+            }
+            if own && facts.arch()[0] == 0x140 {
+                facts.active_nvlink_mask = 0;
+            }
+        }
+    }
     /// Returns `true` if any registered GPU (active or parked) currently has
     /// `CeState::Invalidated`.
     pub fn any_ce_invalidated(&self) -> bool {
@@ -1152,6 +1177,86 @@ mod tests {
         assert!(!table.invalidate_gv100_ce_from_earlier_runtime(0x0400));
         assert_eq!(table.facts(0x0400).unwrap().ce, CeState::NotLoaded);
         assert!(!table.invalidate_gv100_ce_from_earlier_runtime(0x9900));
+    }
+
+    /// Four GPUs, A to D: A is linked to B and C, B also to C, and D is a GP100 on its own.
+    #[test]
+    fn only_the_nvlinks_of_the_stopped_gpu_go_down() {
+        use crate::gpu::nvlink::NvlinkLiveLinkInfo;
+        const A: u32 = 0x0400;
+        const B: u32 = 0x0500;
+        const C: u32 = 0x0600;
+        const D: u32 = 0x0700;
+        let to = |remote_gpu_id: u32, remote_link: u8| NvlinkLiveLinkInfo {
+            active: true,
+            remote_gpu_id,
+            remote_link,
+        };
+        let down = NvlinkLiveLinkInfo::default();
+        let mut table = GpuTable::new();
+        for (minor, (boot0, links, mask)) in [
+            (
+                0x1400_00a1u32,
+                [to(B, 0), to(B, 1), to(C, 5), down, down, down],
+                0x07u32,
+            ),
+            (
+                0x1400_00a1,
+                [to(A, 0), to(A, 1), to(C, 3), down, down, down],
+                0x07,
+            ),
+            (
+                0x1400_00a1,
+                [down, down, down, to(B, 2), down, to(A, 2)],
+                0x28,
+            ),
+            (0x1300_00a1, [down; 6], 0x0f),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut facts = GpuFacts::new(boot0, 0x1db5_10de, 0x1249_10de, 0xa1);
+            facts.nvlink_links = links;
+            facts.active_nvlink_mask = mask;
+            let gpu = Gpu {
+                card: card(0x04 + minor as u8, minor as u32),
+                extra: 0,
+                excluded: false,
+                attached: None,
+                facts: Some(facts),
+                opens: 0,
+            };
+            assert_eq!(table.add(gpu), Ok(minor));
+        }
+        let state = |table: &GpuTable, gpu_id: u32| {
+            let facts = table.facts(gpu_id).unwrap();
+            (facts.nvlink_links, facts.active_nvlink_mask)
+        };
+        let before_d = state(&table, D);
+
+        table.drop_nvlinks_of(A);
+        assert_eq!(state(&table, A), ([down; 6], 0));
+        assert_eq!(
+            state(&table, B),
+            ([down, down, to(C, 3), down, down, down], 0x07)
+        );
+        assert_eq!(
+            state(&table, C),
+            ([down, down, down, to(B, 2), down, down], 0x28)
+        );
+        assert_eq!(state(&table, D), before_d);
+
+        // The GP100 keeps its mask, and an unknown GPU changes nothing.
+        table.drop_nvlinks_of(D);
+        table.drop_nvlinks_of(0x9900);
+        assert_eq!(state(&table, D), before_d);
+        assert_eq!(table.nvlink_link_mask(B, C), 0x04);
+        assert_eq!(table.nvlink_link_mask(C, B), 0x08);
+
+        // B was removed: it has no facts any more, and C still loses its end.
+        table.remove(B).unwrap();
+        table.drop_nvlinks_of(B);
+        assert_eq!(state(&table, C), ([down; 6], 0x28));
     }
 
     /// Deferred modeset VRAM frees from a removed GPU instance must never match or free

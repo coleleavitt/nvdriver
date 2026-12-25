@@ -95,7 +95,7 @@ def main():
                 main_src = main_src.replace("printf(", "if(!(a==0 && n==3))printf(", 1)
         main_src = (
             main_src[:-1]
-            + f'for(int n=0;n<2;n++)printf("255 0 0 %llu %llu\\n",n?65536ULL:4096ULL,'
+            + 'for(int n=0;n<2;n++)printf("255 0 0 %llu %llu\\n",n?65536ULL:4096ULL,'
             + f'(unsigned long long)unmapped_pte_{unmapped_arch}(n?65536:4096));}}'
         )
         with tempfile.TemporaryDirectory() as tmp:

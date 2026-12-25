@@ -1,11 +1,15 @@
 """release_retained (pci_driver.c): what it refuses, and that memory is freed only after a successful reset."""
-import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+_VM_TESTS = str(ROOT / "tests/vm")
+if _VM_TESTS not in sys.path:
+    sys.path.insert(0, _VM_TESTS)
+from cc_helper import cc_cmd, run_probe  # noqa: E402
 PRELUDE = r"""
 #include <assert.h>
 #include <errno.h>
@@ -90,9 +94,9 @@ class ReleaseRetainedTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             c, exe = Path(d) / "fixture.c", Path(d) / "fixture"
             c.write_text(PRELUDE + store + MAIN)
-            subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", "-Wall", "-Werror", "-Wno-unused-function", str(c), "-o", str(exe)],
+            subprocess.run([*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-Wno-unused-function", str(c), "-o", str(exe)],
                            check=True)
-            subprocess.run([str(exe)], check=True)
+            run_probe(exe, "release_retained")
 
 
 if __name__ == "__main__":

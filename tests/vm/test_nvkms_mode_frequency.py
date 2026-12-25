@@ -5,6 +5,11 @@ import subprocess
 import tempfile
 import unittest
 
+if __package__:
+    from .cc_helper import cc_cmd, run_probe
+else:
+    from cc_helper import cc_cmd, run_probe
+
 DRIVER = Path(__file__).resolve().parents[2] / 'kernel-open/nvidia-modeset/nvidia_rs_modeset.c'
 MOCK = r'''
 #include <assert.h>
@@ -53,9 +58,9 @@ class FrequencyRangeTests(unittest.TestCase):
         end = c.index('/* Encode nv_rs_nvkms_mode_timing', start)
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / 'probe'
-            subprocess.run(['cc', '-std=c11', '-Wall', '-Werror', '-x', 'c', '-', '-o', str(probe)],
+            subprocess.run([*cc_cmd(), '-std=c11', '-Wall', '-Werror', '-x', 'c', '-', '-o', str(probe)],
                            input=MOCK + c[start:end] + TEST, text=True, check=True)
-            subprocess.run([probe], cwd=tmp, check=True)
+            run_probe(probe, 'explicit_ranges_and_overrides', cwd=tmp)
 
 
 if __name__ == "__main__":

@@ -6,7 +6,12 @@ import subprocess
 import tempfile
 import unittest
 
-from test_modeset_dp_dsc import MODESET_SOURCE, extract_function
+if __package__:
+    from .cc_helper import cc_cmd, run_probe
+    from .test_modeset_dp_dsc import MODESET_SOURCE, extract_function
+else:
+    from cc_helper import cc_cmd, run_probe
+    from test_modeset_dp_dsc import MODESET_SOURCE, extract_function
 
 HEADER = r"""
 #include <assert.h>
@@ -200,9 +205,9 @@ class DpAuxLockTests(unittest.TestCase):
         )]
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "dp_aux_lock"
-            subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
+            subprocess.run([*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
                            input="\n\n".join([HEADER, *funcs, MAIN]), text=True, check=True)
-            subprocess.run([probe], check=True, timeout=15)
+            run_probe(probe, "modeset_dp_aux_lock")
 
     def test_close_cancels_the_hotplug_work_after_its_callback(self):
         close = extract_function(MODESET_SOURCE.read_text(), "static void kms_put_device_locked(")

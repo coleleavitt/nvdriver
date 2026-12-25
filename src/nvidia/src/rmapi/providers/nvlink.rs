@@ -2,12 +2,15 @@
 
 use crate::gpu::bar0_poll::is_pri_fault_word;
 use crate::gpu::nvlink_gv100::{dlpl_base, DLPL_LINK_STATE, GV100_MAX_LINKS};
+use crate::rmapi::channel::Engine;
 use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
 
 /// `NV2080_CTRL_CMD_NVLINK_GET_COUNTERS_V2` (`0x20803050`) parameter size in 580.178.04: a `u32` link mask, a link mask
 /// structure with a `u64` at `+0x10`, a 128-bit counter mask at `+0x18`, and the counters of 64 links from `+0x28`.
 pub const COUNTERS_PARAMS: usize = 28_712;
+/// `NV2080_CTRL_CMD_NVLINK_CLEAR_COUNTERS_V2` (`0x20803051`) parameter size in 580.178.04: the masks of the control above.
+pub const CLEAR_PARAMS: usize = 40;
 const LINKS: usize = 0x28;
 /// Counters of one link, each an overflow byte and a `u64` at `+8`.
 const COUNTERS: u32 = 28;
@@ -24,6 +27,18 @@ const REPLAY: u32 = 17;
 /// Always 0 on GV100.
 const CRC_MASKED: u32 = 19;
 const CRC_FLIT: u32 = 20;
+
+/// Bits that nvdriver refuses. Stock clears throughput counters for bits 1 and 3 and sets a bit of `0x190` for bit 21,
+/// in registers that nvdriver does not use. It gives INVALID_ARGUMENT for bits 0 and 2.
+const NOT_CLEARED: u64 = 0x20_000f;
+/// The counters, their control register and its clear bits, in the order of stock. On LR10, bit 2 of `0x3280`
+/// clears the error rates and all these bits are write-only; for GV100 this is inferred.
+const CLEAR: [(u64, u32, u32); 4] = [
+    (0xff << LANE_CRC, 0x3280, 0b110),
+    (1 << CRC_FLIT, 0x3280, 0b101),
+    (1 << REPLAY, 0x2280, 0x100),
+    (1 << RECOVERY, 0x80, 0b100),
+];
 
 /// Registers of a link, from its DLPL base.
 const RECOVERY_COUNT: u32 = 0x8c;
@@ -83,6 +98,56 @@ pub fn counters_gv100(
             if links & (1 << link) != 0 && mask & (1 << bit) != 0 {
                 let at = LINKS + link * LINK_STRIDE + bit as usize * 16 + 8;
                 crate::le::idx::put_u64(params, at, value.into());
+            }
+        }
+    }
+    status::OK
+}
+
+/// `0x20803051` on GV100 (`_nv057508rm` -> `_nv057509rm` -> `_nv038425rm`): clears the counters that `counters_gv100`
+/// reads, with the register accesses of stock. Stock gives OK for a link or a counter that GV100 does not have.
+///
+/// A link that nvdriver has not started and the bits 0 to 3 and 21 give NOT_SUPPORTED with no write. A control register
+/// that cannot be read is not written and ends the control; registers before it are cleared by then (stock divergence
+/// SD-154).
+pub fn clear_counters_gv100(
+    engine: &mut dyn Engine,
+    gpu: u32,
+    active: impl Fn(usize) -> bool,
+    params: &[u8],
+) -> NvStatus {
+    if params.len() != CLEAR_PARAMS {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let links = u64::from(crate::le::idx::u32(params, 0)) | crate::le::idx::u64(params, 0x10);
+    let [mask, high] = [0x18, 0x20].map(|at| crate::le::idx::u64(params, at));
+    if links.count_ones() as usize > GV100_MAX_LINKS {
+        return status::INVALID_ARGUMENT;
+    }
+    if mask & KNOWN == 0 {
+        return status::OK;
+    }
+    if mask & !KNOWN != 0 || high != 0 {
+        return status::INVALID_ARGUMENT;
+    }
+    let asked = |link: &usize| links & (1 << link) != 0;
+    let mut wanted = (0..GV100_MAX_LINKS).filter(asked);
+    if wanted.any(|link| mask & NOT_CLEARED != 0 || !active(link)) {
+        return status::NOT_SUPPORTED;
+    }
+    for link in (0..GV100_MAX_LINKS).filter(asked) {
+        for (counters, register, clear) in CLEAR {
+            if mask & counters == 0 {
+                continue;
+            }
+            let register = dlpl_base(link as u8) + register;
+            let cleared = match engine.read_bar0(gpu, register) {
+                Ok(word) if is_pri_fault_word(word) => Err(status::NOT_SUPPORTED),
+                Ok(word) => engine.write_bar0(gpu, register, word | clear),
+                Err(status) => Err(status),
+            };
+            if let Err(status) = cleared {
+                return status;
             }
         }
     }

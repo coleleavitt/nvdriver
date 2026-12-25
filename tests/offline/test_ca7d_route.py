@@ -1,11 +1,16 @@
 """Compile the actual CA7D route helpers against a synthetic register file."""
-import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+_VM_TESTS = str(ROOT / "tests/vm")
+if _VM_TESTS not in sys.path:
+    sys.path.insert(0, _VM_TESTS)
+from cc_helper import cc_cmd, run_probe  # noqa: E402
+
 SOURCE = ROOT / 'kernel-open/nvidia-modeset/nvidia_rs_modeset.c'
 
 
@@ -30,10 +35,10 @@ class RouteTests(unittest.TestCase):
         functions += "\n" + helper(drm, "bool nv_rs_boot_topology_valid")
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / 'test'
-            subprocess.run([os.getenv('CC', 'cc'), '-std=gnu11', '-Wall', '-Werror',
+            subprocess.run([*cc_cmd(), '-std=gnu11', '-Wall', '-Werror',
                             '-x', 'c', '-', '-o', str(exe)], check=True, text=True,
                            input=FIXTURE.replace('HELPERS', functions))
-            subprocess.run([exe], check=True)
+            run_probe(exe, 'ca7d_route')
 
 
 FIXTURE = r"""

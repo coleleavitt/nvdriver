@@ -3048,6 +3048,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
 
     drop(guard);
 
+    #[cfg(nv_rs_edu_guest)]
+    let _ = (vram_bytes, userd_eligible, main_ctx_size);
+
     #[cfg(not(nv_rs_edu_guest))]
     if runtime {
         let vram_bytes = vram_bytes.ok_or(-5)?;
@@ -3596,6 +3599,8 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                     }
                     (pci_token, irq)
                 };
+                #[cfg(nv_rs_edu_guest)]
+                let _ = pci_token;
                 #[cfg(not(nv_rs_edu_guest))]
                 struct ColdIrqPublish(*mut core::ffi::c_void);
                 #[cfg(not(nv_rs_edu_guest))]

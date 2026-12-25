@@ -36,7 +36,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from analyze_mmiotrace import BLOCKS, block  # noqa: E402
+from analyze_mmiotrace import block  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 TRACE = ROOT / "target/trace/b3-bar0.txt"
