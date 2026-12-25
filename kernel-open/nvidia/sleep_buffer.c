@@ -14,6 +14,7 @@
 struct nv_rs_sleep_chunk {
 	struct page *page;
 	dma_addr_t dma;
+	u64 start; /* its offset in the buffer */
 	unsigned int order;
 };
 
@@ -93,7 +94,7 @@ int nv_rs_sleep_buffer_alloc(struct nv_rs_pci *pci, u64 bytes, void **out)
 {
 	struct nv_rs_sleep_buffer *b;
 	unsigned int order = NV_RS_SLEEP_MAX_ORDER;
-	u64 left = PAGE_ALIGN(bytes);
+	u64 total = PAGE_ALIGN(bytes), left = total;
 
 	if (!pci || !left || !out)
 		return -EINVAL;
@@ -127,6 +128,7 @@ int nv_rs_sleep_buffer_alloc(struct nv_rs_pci *pci, u64 bytes, void **out)
 			continue;
 		}
 		c->order = order;
+		c->start = total - left;
 		c->dma = dma_map_page(b->dev, c->page, 0, PAGE_SIZE << order, DMA_BIDIRECTIONAL);
 		if (dma_mapping_error(b->dev, c->dma)) {
 			__free_pages(c->page, order);
@@ -159,15 +161,19 @@ u64 nv_rs_sleep_buffer_chunk(const void *handle, size_t index, u64 *dma)
 void *nv_rs_sleep_buffer_at(const void *handle, u64 offset)
 {
 	const struct nv_rs_sleep_buffer *b = handle;
-	size_t i;
+	size_t low = 0, high = b ? b->count : 0;
 
 	cond_resched();
-	for (i = 0; b && i < b->count; ++i) {
-		size_t bytes = PAGE_SIZE << b->chunks[i].order;
+	while (low < high) {
+		size_t i = low + (high - low) / 2;
+		const struct nv_rs_sleep_chunk *c = &b->chunks[i];
 
-		if (offset < bytes)
-			return page_address(b->chunks[i].page) + offset;
-		offset -= bytes;
+		if (offset < c->start)
+			high = i;
+		else if (offset - c->start >= PAGE_SIZE << c->order)
+			low = i + 1;
+		else
+			return page_address(c->page) + (offset - c->start);
 	}
 	return NULL;
 }

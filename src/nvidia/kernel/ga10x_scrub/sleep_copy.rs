@@ -304,7 +304,8 @@ pub(crate) fn wake(g: &mut Ga10xGpu, powered: bool) -> i32 {
 }
 
 /// Writes a pattern to `bytes` of video memory at `vram` and reads it back into another buffer. The range must be free;
-/// its contents are lost. False when a copy did not end, so the channel may not be used further.
+/// its contents are lost. False when a copy did not end or the words that came back are wrong: the channel may not be
+/// used further.
 #[inline(never)]
 pub(crate) fn selftest(g: &mut Ga10xGpu, vram: u64, bytes: u64) -> bool {
     const SEED: u64 = 0x5afe_51ee_b000;
@@ -342,5 +343,5 @@ pub(crate) fn selftest(g: &mut Ga10xGpu, vram: u64, bytes: u64) -> bool {
         (t1 - t0) / 1000,
         (t2 - t1) / 1000,
     );
-    true
+    wrong == 0
 }

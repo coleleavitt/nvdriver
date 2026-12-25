@@ -58,16 +58,24 @@ static bool nv_rs_ga10x_gsp_alive(u32 id) { assert(id == 0x100); return !stopped
 static bool asleep; static int save_result, d3_error, power_error, restore_error, displays;
 static void nv_rs_modeset_notify_suspend(u32 id) { (void)id; --displays; }
 static void nv_rs_modeset_notify_resume(u32 id) { (void)id; ++displays; }
-static int nv_rs_ga10x_sleep_save(u32 id) { (void)id; asleep = save_result == 0; return save_result; }
+static bool gets_idle, mappings_away, channels_off, diagnostic_held; static int quiesces;
+/* the save stops the channels; only a restore or a teardown lets them run again */
+static int nv_rs_ga10x_sleep_save(u32 id)
+{ (void)id; asleep = channels_off = mappings_away = save_result == 0; return save_result; }
 static bool unsupported; static bool nv_rs_ga10x_sleep_supported(u32 id) { (void)id; return !unsupported; }
 static bool exported; static bool nv_rs_dmabuf_any_live(void) { return exported; }
 static bool nv_rs_ga10x_asleep(u32 id) { (void)id; return asleep; }
-static int nv_rs_ga10x_sleep_restore(u32 id, bool powered) { (void)id; asleep = false; return powered ? restore_error : -EIO; }
-static bool gets_idle, mappings_away; static int quiesces;
+static int nv_rs_ga10x_sleep_restore(u32 id, bool powered)
+{
+    int error = powered ? restore_error : -EIO;
+
+    (void)id; asleep = false;
+    if (!error) channels_off = mappings_away = false;
+    return error;
+}
 #define device_lock(d) ((void)(d))
 #define device_unlock(d) ((void)(d))
 static bool nv_rs_ga10x_sleep_quiesce(u32 id) { (void)id; ++quiesces; mappings_away = gets_idle; return gets_idle; }
-static bool channels_off, diagnostic_held;
 static bool nv_rs_ga10x_sleep_end(u32 id) { (void)id; if (!channels_off) mappings_away = false; return !channels_off; }
 static bool nv_rs_gpu_owner_wait_diagnostic_open(struct nv_rs_gpu_owner *o, unsigned int ms)
 { (void)o; assert(ms); return !diagnostic_held; }
@@ -179,8 +187,10 @@ int main(void) {
     assert(nv_rs_pmops_suspend(&pdev.dev) == 0 && asleep);
     restore_error = teardown_error = -EIO;
     assert(nv_rs_pmops_resume(&pdev.dev) == -EIO && gate_closed);
+    assert(teardowns == 1 && resumes == 0 && channels_off && mappings_away);
     teardown_error = 0;
-    assert(nv_rs_pm_quiesce(&pdev.dev, NULL) == 0 && !gate_closed);
+    assert(nv_rs_pm_quiesce(&pdev.dev, NULL) == 0 && teardowns == 2 && resumes == 1);
+    assert(!channels_off && !mappings_away && !gate_closed);
     /* D3 refused: the programs go on */
     reset(); sleep_save_vram = true; supplied = 0; d3_error = -EIO;
     assert(nv_rs_pmops_suspend(&pdev.dev) == -EIO && !asleep && teardowns == 0 && displays == 0 && !gate_closed);
